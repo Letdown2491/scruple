@@ -326,8 +326,14 @@ impl ChainStore {
         }
 
         let addr_tbl = r.open_table(ADDR_UTXOS_TABLE)?;
-        let mut out = Vec::new();
+        let mut unique_addrs = Vec::with_capacity(addrs.len());
         for addr in addrs {
+            if !unique_addrs.contains(addr) {
+                unique_addrs.push(*addr);
+            }
+        }
+        let mut out = Vec::new();
+        for addr in &unique_addrs {
             let mut start = [0u8; 48];
             start[..32].copy_from_slice(addr);
             let mut end = [0xffu8; 48];
@@ -753,7 +759,13 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
     let created_bytes = created_len
         .checked_mul(16)
         .ok_or_else(|| StorageError::Corrupt("undo created overflow".into()))?;
-    if pos + created_bytes + 4 > bytes.len() {
+    let spent_len_pos = pos
+        .checked_add(created_bytes)
+        .ok_or_else(|| StorageError::Corrupt("undo created truncated".into()))?;
+    let spent_hdr_end = spent_len_pos
+        .checked_add(4)
+        .ok_or_else(|| StorageError::Corrupt("undo created truncated".into()))?;
+    if spent_hdr_end > bytes.len() {
         return Err(StorageError::Corrupt("undo created truncated".into()));
     }
     let mut created = Vec::with_capacity(created_len);
@@ -768,7 +780,7 @@ fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
     let spent_bytes = spent_len
         .checked_mul(16 + UTXO_BYTES)
         .ok_or_else(|| StorageError::Corrupt("undo spent overflow".into()))?;
-    if pos + spent_bytes != bytes.len() {
+    if pos.checked_add(spent_bytes) != Some(bytes.len()) {
         return Err(StorageError::Corrupt("undo spent length mismatch".into()));
     }
     let mut spent = Vec::with_capacity(spent_len);
@@ -838,5 +850,60 @@ mod tests {
             store.ensure_initialized(&gen2),
             Err(StorageError::GenesisMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn corrupt_undo_bounds_and_addr_utxo_dedup() {
+        // Huge created_len in truncated buffer must fail cleanly without panicking/OOM.
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
+        corrupt.extend_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(decode_undo(&corrupt), Err(StorageError::Corrupt(_))));
+
+        // Duplicate addresses in `utxos_for_addresses` must not duplicate returned UTXOs.
+        let params = NetworkParams::for_network(Network::Devnet);
+        let gen = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&gen).unwrap();
+        let addr = [0x44; 32];
+        let op = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let utxo = Utxo {
+            txid: [0x55; 32],
+            output: Output::new_v1(addr, 100_000_000),
+            is_coinbase: true,
+        };
+        let mut h1 = gen.header.clone();
+        h1.prev_hash = gen.header.block_hash();
+        h1.timestamp += 300;
+        let entry = StoredHeaderEntry {
+            height: 1,
+            hash: h1.block_hash(),
+            cum_work: U256::from_u64(2),
+            header: h1,
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .commit_block(BlockCommit {
+                hash: entry.hash,
+                entry: entry.clone(),
+                raw_block: &[],
+                best_header_update: None,
+                active_update: Some(ActiveChainUpdate {
+                    old_tip_height: 0,
+                    new_tip_hash: entry.hash,
+                    new_tip_height: 1,
+                    active_height_updates: vec![(1, entry.hash)],
+                    undo_entries: vec![],
+                    utxos_removed: vec![],
+                    utxos_added: vec![(op, utxo)],
+                }),
+                prune_keep_blocks: None,
+            })
+            .unwrap();
+        assert_eq!(store.utxos_for_addresses(&[addr, addr]).unwrap().len(), 1);
     }
 }

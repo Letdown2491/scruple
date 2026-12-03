@@ -175,7 +175,7 @@ impl Transaction {
             }
             0 => {
                 let in_len = dec.read_varint_usize(MAX_TX_IO)?;
-                let mut inputs = Vec::with_capacity(in_len);
+                let mut inputs = Vec::with_capacity(in_len.min(dec.remaining() / 3));
                 for _ in 0..in_len {
                     inputs.push(OutPoint::decode(dec)?);
                 }
@@ -189,7 +189,7 @@ impl Transaction {
         };
 
         let out_len = dec.read_varint_usize(MAX_TX_IO)?;
-        let mut outputs = Vec::with_capacity(out_len);
+        let mut outputs = Vec::with_capacity(out_len.min(dec.remaining() / 34));
         for _ in 0..out_len {
             outputs.push(Output::decode(dec)?);
         }
@@ -198,7 +198,7 @@ impl Transaction {
             Vec::new()
         } else {
             let auth_len = dec.read_varint_usize(MAX_TX_IO)?;
-            let mut auth = Vec::with_capacity(auth_len);
+            let mut auth = Vec::with_capacity(auth_len.min(dec.remaining() / (PK_LEN + SIG_LEN)));
             for _ in 0..auth_len {
                 auth.push(TxAuth::decode(dec)?);
             }
@@ -331,7 +331,7 @@ impl Block {
     pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
         let header = BlockHeader::decode(dec)?;
         let tx_count = dec.read_varint_usize(10_000)?;
-        let mut transactions = Vec::with_capacity(tx_count);
+        let mut transactions = Vec::with_capacity(tx_count.min(dec.remaining() / 3));
         for _ in 0..tx_count {
             transactions.push(Transaction::decode(dec)?);
         }
@@ -346,5 +346,31 @@ impl Block {
         let block = Self::decode(&mut dec)?;
         dec.ensure_eof()?;
         Ok(block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_counts_reject_cleanly_without_large_prealloc() {
+        // Normal tx claiming 1024 inputs with no input bytes left.
+        let mut enc = Encoder::new();
+        enc.write_u8(0);
+        enc.write_varint(MAX_TX_IO as u64);
+        assert!(matches!(
+            Transaction::from_bytes(enc.as_slice()),
+            Err(CodecError::UnexpectedEof)
+        ));
+
+        // Block header (85 zero bytes) + tx_count = 10_000 with no tx bytes left.
+        let mut benc = Encoder::new();
+        benc.write_bytes(&[0u8; BlockHeader::BYTE_LEN]);
+        benc.write_varint(10_000);
+        assert!(matches!(
+            Block::from_bytes(benc.as_slice()),
+            Err(CodecError::UnexpectedEof)
+        ));
     }
 }

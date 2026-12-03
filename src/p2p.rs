@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::chain::{ChainError, ChainState};
 use crate::codec::Decoder;
 use crate::crypto::Hash32;
-use crate::params::{MAX_BLOCK_SIZE, P2P_MAGIC};
+use crate::params::{MAX_BLOCK_SIZE, MAX_TX_SIZE, P2P_MAGIC};
 use crate::pow::RandomXEngine;
 use crate::types::{Block, BlockHeader, Transaction};
 
@@ -39,6 +39,8 @@ pub const MAX_FRAME_LEN: usize = MAX_BLOCK_SIZE + 128;
 /// Bounded peer connection slots.
 pub const MAX_OUTBOUND: usize = 8;
 pub const MAX_INBOUND: usize = 32;
+const MAX_INBOUND_PER_IP: usize = 4;
+const MAX_CONNECTING_ADDRS: usize = MAX_OUTBOUND * 2;
 
 /// Protocol payload caps.
 pub const MAX_HEADERS_PER_MSG: usize = 512;
@@ -46,12 +48,18 @@ pub const MAX_LOCATOR_HASHES: usize = 64;
 pub const MAX_PEERS_PER_MSG: usize = 64;
 pub const MAX_KNOWN_ADDRS: usize = 1_024;
 pub const MAX_INFLIGHT_BLOCKS_PER_PEER: usize = 16;
-const PEER_SEND_QUEUE_CAP: usize = 256;
+const MAX_PENDING_BLOCKS: usize = 64;
+const MAX_STEM_POOL: usize = 1_024;
+const MAX_IP_SCORES: usize = 16_384;
+const MAX_BANNED_IPS: usize = 16_384;
+const MAX_PEERS_RECV_PER_SESSION: usize = MAX_PEERS_PER_MSG * 2;
+const PEER_SEND_QUEUE_CAP: usize = 64;
 const MAX_ADVERTISED_ADDR_LEN: usize = 128;
 
 /// Timeouts & keepalives.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PEER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const PEER_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -192,16 +200,158 @@ pub fn read_frame<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), FrameError> 
     Ok((kind, payload))
 }
 
-/// Extract the `/16` IPv4 subnet prefix for non-loopback IPv4 addresses (eclipse resistance).
+/// Read a frame on an active TCP session without desynchronizing on idle timeouts.
+/// Returns `Ok(None)` ONLY when 0 bytes of a new frame have been read before `SO_RCVTIMEO`.
+/// Once >= 1 byte of a frame arrives, enforces `PEER_FRAME_TIMEOUT` across the whole frame.
+fn read_frame_session(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, FrameError> {
+    let mut hdr = [0u8; 9];
+    loop {
+        match stream.read(&mut hdr[..1]) {
+            Ok(0) => {
+                return Err(FrameError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "peer closed connection",
+                )));
+            }
+            Ok(1) => break,
+            Ok(_) => unreachable!(),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Ok(None);
+            }
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+
+    let deadline = Instant::now() + PEER_FRAME_TIMEOUT;
+    read_exact_with_deadline(stream, &mut hdr[1..9], deadline)?;
+
+    let magic: [u8; 4] = hdr[0..4].try_into().unwrap();
+    if magic != P2P_MAGIC {
+        return Err(FrameError::BadMagic(magic));
+    }
+    let kind = hdr[4];
+    let len = u32::from_le_bytes(hdr[5..9].try_into().unwrap()) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err(FrameError::OversizedFrame(len));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        read_exact_with_deadline(stream, &mut payload, deadline)?;
+    }
+    Ok(Some((kind, payload)))
+}
+
+fn read_exact_with_deadline<R: Read>(
+    stream: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), FrameError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if Instant::now() > deadline {
+            return Err(FrameError::Io(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "P2P frame read deadline exceeded",
+            )));
+        }
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(FrameError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "unexpected EOF mid-frame",
+                )));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err(FrameError::Io(e));
+            }
+            Err(e) => return Err(FrameError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubnetKey {
+    V4(u8, u8),
+    V6([u8; 4]),
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+        }
+    }
+}
+
+/// Extract the `/16` IPv4 subnet prefix for non-loopback IPv4 addresses (including IPv4-mapped IPv6).
 /// Loopback (`127.0.0.0/8`) returns `None` so local multi-node setups are not blocked.
 pub fn ipv4_subnet_key(ip: IpAddr) -> Option<(u8, u8)> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped()?,
+    };
+    if v4.is_loopback() {
+        return None;
+    }
+    let o = v4.octets();
+    Some((o[0], o[1]))
+}
+
+/// Unified subnet diversity key: `/16` for IPv4 (and IPv4-mapped IPv6) and `/32` for native IPv6.
+fn peer_subnet_key(ip: IpAddr) -> Option<SubnetKey> {
+    if let Some((a, b)) = ipv4_subnet_key(ip) {
+        return Some(SubnetKey::V4(a, b));
+    }
     match ip {
-        IpAddr::V4(v4) if !v4.is_loopback() => {
-            let o = v4.octets();
-            Some((o[0], o[1]))
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() && !v6.is_loopback() => {
+            let b = v6.octets();
+            Some(SubnetKey::V6([b[0], b[1], b[2], b[3]]))
         }
         _ => None,
     }
+}
+
+fn is_valid_gossip_addr(addr: &str, remote_ip: IpAddr) -> bool {
+    if addr.is_empty()
+        || addr.len() > MAX_ADVERTISED_ADDR_LEN
+        || addr.contains(char::is_whitespace)
+        || addr.contains("://")
+        || addr.contains('/')
+        || addr.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
+            return false;
+        }
+        if !is_loopback_ip(remote_ip) && is_loopback_ip(sa.ip()) {
+            return false;
+        }
+        return true;
+    }
+    let Some((host, port_str)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty() || host.contains(':') {
+        return false;
+    }
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    if !is_loopback_ip(remote_ip) && host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 fn unix_now_secs() -> u64 {
@@ -222,6 +372,8 @@ struct PeerSession {
     remote_addr: SocketAddr,
     dial_addr: Option<String>,
     advertised_addr: Option<String>,
+    hello_received: bool,
+    peers_received: usize,
     direction: PeerDirection,
     tx: SyncSender<Frame>,
     shutdown_stream: TcpStream,
@@ -245,6 +397,10 @@ impl PeerSession {
     fn send(&self, kind: u8, payload: Vec<u8>) -> bool {
         self.tx.try_send((kind, payload)).is_ok()
     }
+
+    fn try_send_checked(&self, kind: u8, payload: Vec<u8>) -> Result<(), TrySendError<Frame>> {
+        self.tx.try_send((kind, payload))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +413,21 @@ struct BanEntry {
 }
 
 #[derive(Debug, Clone)]
+struct KnownAddrInfo {
+    is_seed: bool,
+    failures: u32,
+    next_retry: Instant,
+    last_added: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBlockEntry {
+    block: Block,
+    source_ip: IpAddr,
+    session_id: u64,
+}
+
+#[derive(Debug, Clone)]
 struct StemEntry {
     tx: Transaction,
     embargo_deadline: Instant,
@@ -266,6 +437,7 @@ struct DandelionState {
     config: DandelionConfig,
     epoch_started: Instant,
     stem_relay_peer: Option<u64>,
+    per_sender_stem_peers: HashMap<u64, u64>,
     stem_pool: HashMap<Hash32, StemEntry>,
     fluffed_txids: HashSet<Hash32>,
     fluffed_order: VecDeque<Hash32>,
@@ -277,6 +449,7 @@ impl DandelionState {
             config,
             epoch_started: Instant::now(),
             stem_relay_peer: None,
+            per_sender_stem_peers: HashMap::new(),
             stem_pool: HashMap::new(),
             fluffed_txids: HashSet::new(),
             fluffed_order: VecDeque::new(),
@@ -295,7 +468,8 @@ impl DandelionState {
         }
     }
 
-    /// Select or retain the current epoch's stem relay peer, optionally excluding `exclude_peer`.
+    /// Select or retain the current epoch's stem relay peer, with deterministic per-inbound-peer
+    /// routing for the duration of the epoch.
     fn select_stem_peer(
         &mut self,
         sessions: &HashMap<u64, PeerSession>,
@@ -308,18 +482,33 @@ impl DandelionState {
             .map(|id| sessions.contains_key(&id))
             .unwrap_or(false);
 
-        if epoch_expired || !current_valid {
+        if epoch_expired {
             self.epoch_started = now;
+            self.per_sender_stem_peers.clear();
+            self.stem_relay_peer = pick_random_peer(sessions, None);
+        } else if !current_valid {
             self.stem_relay_peer = pick_random_peer(sessions, None);
         }
 
-        if let Some(id) = self.stem_relay_peer {
-            if Some(id) != exclude_peer && sessions.contains_key(&id) {
-                return Some(id);
+        if let Some(sender_id) = exclude_peer {
+            if let Some(id) = self.stem_relay_peer {
+                if id != sender_id && sessions.contains_key(&id) {
+                    return Some(id);
+                }
             }
+            if let Some(&mapped) = self.per_sender_stem_peers.get(&sender_id) {
+                if mapped != sender_id && sessions.contains_key(&mapped) {
+                    return Some(mapped);
+                }
+            }
+            if let Some(chosen) = pick_random_peer(sessions, Some(sender_id)) {
+                self.per_sender_stem_peers.insert(sender_id, chosen);
+                return Some(chosen);
+            }
+            return None;
         }
-        // Fallback when the epoch peer happens to be the sender of this stem hop.
-        pick_random_peer(sessions, exclude_peer)
+
+        self.stem_relay_peer.filter(|id| sessions.contains_key(id))
     }
 }
 
@@ -355,10 +544,12 @@ struct P2pState {
     effective_listen_addr: String,
     bound_sock_addr: Option<SocketAddr>,
     sessions: HashMap<u64, PeerSession>,
-    known_addrs: HashSet<String>,
+    known_addrs: HashMap<String, KnownAddrInfo>,
     seed_addrs: Vec<String>,
     connecting_addrs: HashSet<String>,
-    ip_scores: HashMap<IpAddr, u32>,
+    pending_blocks: HashMap<Hash32, PendingBlockEntry>,
+    pending_block_order: VecDeque<Hash32>,
+    ip_scores: HashMap<IpAddr, (u32, Instant)>,
     banned_ips: HashMap<IpAddr, BanEntry>,
     ban_duration: Duration,
     dandelion: DandelionState,
@@ -398,21 +589,53 @@ impl P2pState {
             .count()
     }
 
-    /// Check whether dialing `ip` as a new outbound peer satisfies slot bounds and `/16` diversity.
+    fn can_accept_inbound(&self, ip: IpAddr) -> bool {
+        if self.inbound_count() >= MAX_INBOUND {
+            return false;
+        }
+        if !is_loopback_ip(ip) {
+            let per_ip = self
+                .sessions
+                .values()
+                .filter(|s| s.direction == PeerDirection::Inbound && s.remote_addr.ip() == ip)
+                .count();
+            if per_ip >= MAX_INBOUND_PER_IP {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check whether dialing `ip` as a new outbound peer satisfies slot bounds and subnet diversity
+    /// (`/16` for IPv4, `/32` for native IPv6).
     fn can_add_outbound_ip(&self, ip: IpAddr) -> bool {
         if self.outbound_count() >= MAX_OUTBOUND {
             return false;
         }
-        if let Some(subnet) = ipv4_subnet_key(ip) {
+        if let Some(subnet) = peer_subnet_key(ip) {
             let clash = self.sessions.values().any(|s| {
                 s.direction == PeerDirection::Outbound
-                    && ipv4_subnet_key(s.remote_addr.ip()) == Some(subnet)
+                    && peer_subnet_key(s.remote_addr.ip()) == Some(subnet)
             });
             if clash {
                 return false;
             }
         }
         true
+    }
+
+    fn is_self_target(&self, addr_str: &str, sock: Option<SocketAddr>) -> bool {
+        if addr_str == self.effective_listen_addr {
+            return true;
+        }
+        let (Some(bound), Some(sa)) = (self.bound_sock_addr, sock) else {
+            return false;
+        };
+        if bound == sa {
+            return true;
+        }
+        bound.port() == sa.port()
+            && (bound.ip() == sa.ip() || (bound.ip().is_unspecified() && is_loopback_ip(sa.ip())))
     }
 
     fn is_already_connected(&self, addr_str: &str, sock: Option<SocketAddr>) -> bool {
@@ -423,17 +646,106 @@ impl P2pState {
         })
     }
 
-    fn add_known_addr(&mut self, addr: String) -> bool {
+    fn add_known_addr(&mut self, addr: String, is_seed: bool) -> bool {
         if addr.is_empty()
             || addr.len() > MAX_ADVERTISED_ADDR_LEN
-            || addr == self.effective_listen_addr
+            || self.is_self_target(&addr, addr.parse::<SocketAddr>().ok())
         {
             return false;
         }
-        if self.known_addrs.len() >= MAX_KNOWN_ADDRS && !self.known_addrs.contains(&addr) {
+        let now = Instant::now();
+        if let Some(existing) = self.known_addrs.get_mut(&addr) {
+            if is_seed {
+                existing.is_seed = true;
+            }
             return false;
         }
-        self.known_addrs.insert(addr)
+        if self.known_addrs.len() >= MAX_KNOWN_ADDRS {
+            // Prefer evicting non-seed addresses with dial failures, then oldest non-seed.
+            let victim = self
+                .known_addrs
+                .iter()
+                .filter(|(_, info)| !info.is_seed)
+                .max_by(|a, b| {
+                    a.1.failures
+                        .cmp(&b.1.failures)
+                        .then_with(|| b.1.last_added.cmp(&a.1.last_added))
+                })
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.known_addrs.remove(&k);
+                }
+                None => return false,
+            }
+        }
+        self.known_addrs.insert(
+            addr,
+            KnownAddrInfo {
+                is_seed,
+                failures: 0,
+                next_retry: now,
+                last_added: now,
+            },
+        );
+        true
+    }
+
+    fn record_dial_failure(&mut self, addr: &str) {
+        let now = Instant::now();
+        let remove = if let Some(info) = self.known_addrs.get_mut(addr) {
+            info.failures = info.failures.saturating_add(1);
+            let shift = info.failures.min(5);
+            info.next_retry = now + Duration::from_secs(15 * (1u64 << shift));
+            !info.is_seed && info.failures >= 3
+        } else {
+            false
+        };
+        if remove {
+            self.known_addrs.remove(addr);
+        }
+    }
+
+    fn record_dial_success(&mut self, addr: &str) {
+        if let Some(info) = self.known_addrs.get_mut(addr) {
+            info.failures = 0;
+            info.next_retry = Instant::now();
+        }
+    }
+
+    fn buffer_pending_block(&mut self, hash: Hash32, entry: PendingBlockEntry) {
+        if self.pending_blocks.contains_key(&hash) {
+            return;
+        }
+        while self.pending_blocks.len() >= MAX_PENDING_BLOCKS {
+            if let Some(oldest) = self.pending_block_order.pop_front() {
+                self.pending_blocks.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.pending_block_order.push_back(hash);
+        self.pending_blocks.insert(hash, entry);
+    }
+
+    fn take_pending_children(&mut self, parent_hash: &Hash32) -> Vec<(Hash32, PendingBlockEntry)> {
+        let child_hashes: Vec<Hash32> = self
+            .pending_blocks
+            .iter()
+            .filter(|(_, e)| &e.block.header.prev_hash == parent_hash)
+            .map(|(h, _)| *h)
+            .collect();
+        let mut out = Vec::with_capacity(child_hashes.len());
+        for h in child_hashes {
+            if let Some(e) = self.pending_blocks.remove(&h) {
+                out.push((h, e));
+            }
+        }
+        if !out.is_empty() {
+            let pending = &self.pending_blocks;
+            self.pending_block_order.retain(|h| pending.contains_key(h));
+        }
+        out
     }
 }
 
@@ -456,12 +768,21 @@ pub struct NodeContext {
 
 impl NodeContext {
     pub fn new(chain: ChainState, listen_addr: String, initial_peers: Vec<String>) -> Arc<Self> {
-        let mut known_addrs = HashSet::new();
+        let now = Instant::now();
+        let mut known_addrs = HashMap::new();
         let mut seed_addrs = Vec::new();
         for p in initial_peers {
             let trimmed = p.trim().to_string();
             if !trimmed.is_empty() && trimmed != listen_addr {
-                known_addrs.insert(trimmed.clone());
+                known_addrs.insert(
+                    trimmed.clone(),
+                    KnownAddrInfo {
+                        is_seed: true,
+                        failures: 0,
+                        next_retry: now,
+                        last_added: now,
+                    },
+                );
                 seed_addrs.push(trimmed);
             }
         }
@@ -472,6 +793,8 @@ impl NodeContext {
             known_addrs,
             seed_addrs,
             connecting_addrs: HashSet::new(),
+            pending_blocks: HashMap::new(),
+            pending_block_order: VecDeque::new(),
             ip_scores: HashMap::new(),
             banned_ips: HashMap::new(),
             ban_duration: DEFAULT_BAN_DURATION,
@@ -527,7 +850,7 @@ impl NodeContext {
             .values()
             .map(PeerSession::display_addr)
             .collect();
-        for k in &st.known_addrs {
+        for k in st.known_addrs.keys() {
             set.insert(k.clone());
         }
         let mut out: Vec<String> = set.into_iter().collect();
@@ -556,7 +879,7 @@ impl NodeContext {
                 misbehavior_score: st
                     .ip_scores
                     .get(&s.remote_addr.ip())
-                    .copied()
+                    .map(|(score, _)| *score)
                     .unwrap_or(0),
                 connected_secs: now.duration_since(s.connected_at).as_secs(),
                 last_seen_secs: now.duration_since(s.last_seen).as_secs(),
@@ -585,7 +908,7 @@ impl NodeContext {
         let sock = resolve_first_addr(&addr)?;
         {
             let mut st = self.state.lock().unwrap();
-            if addr == st.effective_listen_addr || st.bound_sock_addr == Some(sock) {
+            if st.is_self_target(&addr, Some(sock)) {
                 return Err("cannot connect to self".into());
             }
             if st.is_banned(sock.ip()) {
@@ -593,10 +916,10 @@ impl NodeContext {
             }
             if !st.can_add_outbound_ip(sock.ip()) && !st.is_already_connected(&addr, Some(sock)) {
                 return Err(
-                    "outbound peer slot limit or /16 IPv4 subnet diversity limit reached".into(),
+                    "outbound peer slot limit or subnet diversity limit reached".into(),
                 );
             }
-            st.add_known_addr(addr.clone());
+            st.add_known_addr(addr.clone(), false);
         }
         self.spawn_outbound_connect(addr);
         Ok(())
@@ -606,13 +929,42 @@ impl NodeContext {
     pub fn record_misbehavior(&self, ip: IpAddr, delta: u32, reason: &str) -> bool {
         let mut st = self.state.lock().unwrap();
         st.prune_expired_bans();
-        let entry = st.ip_scores.entry(ip).or_insert(0);
-        *entry = entry.saturating_add(delta);
-        let score = *entry;
+        let now = Instant::now();
+        if !st.ip_scores.contains_key(&ip) && st.ip_scores.len() >= MAX_IP_SCORES {
+            if let Some(evict_ip) = st
+                .ip_scores
+                .iter()
+                .filter(|(k, _)| !st.banned_ips.contains_key(*k))
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| *k)
+                .or_else(|| {
+                    st.ip_scores
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(k, _)| *k)
+                })
+            {
+                st.ip_scores.remove(&evict_ip);
+            }
+        }
+        let entry = st.ip_scores.entry(ip).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(delta);
+        entry.1 = now;
+        let score = entry.0;
         if score >= BAN_THRESHOLD {
             let now_unix = unix_now_secs();
             let dur = st.ban_duration;
             let expires_unix = now_unix.saturating_add(dur.as_secs());
+            if !st.banned_ips.contains_key(&ip) && st.banned_ips.len() >= MAX_BANNED_IPS {
+                if let Some(oldest_ban) = st
+                    .banned_ips
+                    .iter()
+                    .min_by_key(|(_, b)| b.expires_at)
+                    .map(|(k, _)| *k)
+                {
+                    st.banned_ips.remove(&oldest_ban);
+                }
+            }
             st.banned_ips.insert(
                 ip,
                 BanEntry {
@@ -620,7 +972,7 @@ impl NodeContext {
                     reason: reason.to_string(),
                     banned_at_unix: now_unix,
                     expires_at_unix: expires_unix,
-                    expires_at: Instant::now() + dur,
+                    expires_at: now + dur,
                 },
             );
             eprintln!(
@@ -651,7 +1003,7 @@ impl NodeContext {
     pub fn misbehavior_score(&self, ip: IpAddr) -> u32 {
         let mut st = self.state.lock().unwrap();
         st.prune_expired_bans();
-        st.ip_scores.get(&ip).copied().unwrap_or(0)
+        st.ip_scores.get(&ip).map(|(s, _)| *s).unwrap_or(0)
     }
 
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
@@ -735,6 +1087,7 @@ impl NodeContext {
         // Rotate epoch stem peer when the 10-minute epoch expires.
         if now.duration_since(dandelion.epoch_started) >= dandelion.config.epoch_duration {
             dandelion.epoch_started = now;
+            dandelion.per_sender_stem_peers.clear();
             dandelion.stem_relay_peer = pick_random_peer(sessions, None);
         }
 
@@ -816,7 +1169,13 @@ impl NodeContext {
         };
 
         if do_stem {
-            let target_id = dandelion.select_stem_peer(sessions, exclude_sender);
+            let can_queue_stem = dandelion.stem_pool.len() < MAX_STEM_POOL
+                || dandelion.stem_pool.contains_key(&txid);
+            let target_id = if can_queue_stem {
+                dandelion.select_stem_peer(sessions, exclude_sender)
+            } else {
+                None
+            };
             if let Some(tid) = target_id {
                 let embargo = dandelion.config.embargo_duration;
                 dandelion.stem_pool.entry(txid).or_insert(StemEntry {
@@ -829,7 +1188,7 @@ impl NodeContext {
                 return;
             }
             // No connected peers yet during local origination: keep in stem pool so embargo fluffs once connected.
-            if exclude_sender.is_none() {
+            if exclude_sender.is_none() && can_queue_stem {
                 let embargo = dandelion.config.embargo_duration;
                 dandelion.stem_pool.entry(txid).or_insert(StemEntry {
                     tx: tx.clone(),
@@ -938,7 +1297,10 @@ impl NodeContext {
     fn spawn_outbound_connect(self: &Arc<Self>, addr: String) {
         {
             let mut st = self.state.lock().unwrap();
-            if st.connecting_addrs.contains(&addr) || st.is_already_connected(&addr, None) {
+            if st.connecting_addrs.len() >= MAX_CONNECTING_ADDRS
+                || st.connecting_addrs.contains(&addr)
+                || st.is_already_connected(&addr, None)
+            {
                 return;
             }
             st.connecting_addrs.insert(addr.clone());
@@ -947,11 +1309,12 @@ impl NodeContext {
         let ctx = Arc::clone(self);
         thread::spawn(move || {
             let res = connect_outbound(Arc::clone(&ctx), &addr);
-            if let Err(e) = res {
-                // Keep log quiet on expected offline seed retries, only log real errors if needed.
-                let _ = e;
+            let mut st = ctx.state.lock().unwrap();
+            st.connecting_addrs.remove(&addr);
+            match res {
+                Ok(()) => st.record_dial_success(&addr),
+                Err(_) => st.record_dial_failure(&addr),
             }
-            ctx.state.lock().unwrap().connecting_addrs.remove(&addr);
         });
     }
 }
@@ -1041,11 +1404,11 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
-                        let inbound_full = {
+                        let inbound_allowed = {
                             let st = accept_ctx.state.lock().unwrap();
-                            st.inbound_count() >= MAX_INBOUND
+                            st.can_accept_inbound(remote_addr.ip())
                         };
-                        if inbound_full {
+                        if !inbound_allowed {
                             let _ = stream.shutdown(Shutdown::Both);
                             continue;
                         }
@@ -1098,8 +1461,13 @@ fn maintain_peers(ctx: &Arc<NodeContext>) {
                 }
             } else if now.duration_since(sess.last_seen) >= PING_INTERVAL {
                 let nonce: u64 = rand::thread_rng().gen();
-                if sess.send(MSG_PING, nonce.to_le_bytes().to_vec()) {
-                    sess.pending_ping = Some((nonce, now));
+                match sess.try_send_checked(MSG_PING, nonce.to_le_bytes().to_vec()) {
+                    Ok(()) => {
+                        sess.pending_ping = Some((nonce, now));
+                    }
+                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                        to_disconnect.push(sess.id);
+                    }
                 }
             }
         }
@@ -1110,16 +1478,21 @@ fn maintain_peers(ctx: &Arc<NodeContext>) {
             }
         }
 
-        // Fill outbound slots up to MAX_OUTBOUND from known_addrs.
+        // Fill outbound slots up to MAX_OUTBOUND from known_addrs (respecting dial backoff).
         let deficit = MAX_OUTBOUND.saturating_sub(st.outbound_count());
         if deficit > 0 {
-            let candidates: Vec<String> = st
+            let mut candidates: Vec<(bool, u32, Instant, String)> = st
                 .known_addrs
                 .iter()
-                .filter(|a| !st.connecting_addrs.contains(*a) && !st.is_already_connected(a, None))
-                .cloned()
+                .filter(|(a, info)| {
+                    now >= info.next_retry
+                        && !st.connecting_addrs.contains(*a)
+                        && !st.is_already_connected(a, None)
+                })
+                .map(|(a, info)| (!info.is_seed, info.failures, info.last_added, a.clone()))
                 .collect();
-            for addr in candidates.into_iter().take(deficit) {
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            for (_, _, _, addr) in candidates.into_iter().take(deficit) {
                 to_dial.push(addr);
             }
         }
@@ -1148,7 +1521,7 @@ fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
     let sock = resolve_first_addr(addr)?;
     {
         let mut st = ctx.state.lock().unwrap();
-        if st.bound_sock_addr == Some(sock) || addr == st.effective_listen_addr {
+        if st.is_self_target(addr, Some(sock)) {
             return Err("self address".into());
         }
         if st.is_banned(sock.ip()) {
@@ -1158,12 +1531,30 @@ fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
             return Ok(());
         }
         if !st.can_add_outbound_ip(sock.ip()) {
-            return Err("outbound slot or /16 subnet limit".into());
+            return Err("outbound slot or subnet diversity limit".into());
         }
     }
 
     let stream = TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT)
         .map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let is_self_local = {
+        let st = ctx.state.lock().unwrap();
+        st.bound_sock_addr
+            .map(|b| {
+                b.port() == sock.port()
+                    && b.ip().is_unspecified()
+                    && stream
+                        .local_addr()
+                        .ok()
+                        .map(|l| l.ip() == sock.ip())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    };
+    if is_self_local {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Err("self address".into());
+    }
     let sid = register_session(
         Arc::clone(&ctx),
         stream,
@@ -1228,7 +1619,7 @@ fn register_session(
                 }
             }
             PeerDirection::Inbound => {
-                if st.inbound_count() >= MAX_INBOUND {
+                if !st.can_accept_inbound(remote_addr.ip()) {
                     let _ = shutdown_stream.shutdown(Shutdown::Both);
                     return Err(std::io::Error::new(
                         ErrorKind::Other,
@@ -1244,6 +1635,8 @@ fn register_session(
                 remote_addr,
                 dial_addr,
                 advertised_addr: None,
+                hello_received: false,
+                peers_received: 0,
                 direction,
                 tx,
                 shutdown_stream,
@@ -1280,8 +1673,8 @@ fn register_session(
             if reader_ctx.is_shutdown() {
                 break;
             }
-            match read_frame(&mut read_stream) {
-                Ok((kind, payload)) => {
+            match read_frame_session(&mut read_stream) {
+                Ok(Some((kind, payload))) => {
                     {
                         let mut st = reader_ctx.state.lock().unwrap();
                         if let Some(sess) = st.sessions.get_mut(&session_id) {
@@ -1295,9 +1688,7 @@ fn register_session(
                         break;
                     }
                 }
-                Err(FrameError::Io(e))
-                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
-                {
+                Ok(None) => {
                     if reader_ctx.is_shutdown() {
                         break;
                     }
@@ -1334,9 +1725,17 @@ fn register_session(
         }
 
         // Clean up session on disconnect (dropping `tx` also terminates writer thread).
-        let mut st = reader_ctx.state.lock().unwrap();
-        if let Some(sess) = st.sessions.remove(&session_id) {
-            let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+        let next_peer = {
+            let mut st = reader_ctx.state.lock().unwrap();
+            if let Some(sess) = st.sessions.remove(&session_id) {
+                let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+            }
+            st.sessions.keys().next().copied()
+        };
+        if !reader_ctx.is_shutdown() {
+            if let Some(other_sid) = next_peer {
+                reader_ctx.request_missing_blocks_from_session(other_sid);
+            }
         }
     });
 
@@ -1490,17 +1889,23 @@ fn handle_frame(
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed HELLO");
                 return;
             };
+            let valid_addr = !peer_addr.is_empty() && is_valid_gossip_addr(&peer_addr, remote_ip);
             {
                 let mut st = ctx.state.lock().unwrap();
-                if let Some(sess) = st.sessions.get_mut(&session_id) {
-                    sess.best_height = peer_height;
-                    sess.best_hash = peer_tip;
-                    if !peer_addr.is_empty() {
-                        sess.advertised_addr = Some(peer_addr.clone());
-                    }
+                let Some(sess) = st.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                if sess.hello_received {
+                    return;
                 }
-                if !peer_addr.is_empty() {
-                    st.add_known_addr(peer_addr);
+                sess.hello_received = true;
+                sess.best_height = peer_height;
+                sess.best_hash = peer_tip;
+                if valid_addr {
+                    sess.advertised_addr = Some(peer_addr.clone());
+                }
+                if valid_addr {
+                    st.add_known_addr(peer_addr, false);
                 }
             }
             let my_height = ctx.chain.lock().unwrap().height();
@@ -1555,7 +1960,7 @@ fn handle_frame(
                         }
                     }
                 }
-                for a in &st.known_addrs {
+                for a in st.known_addrs.keys() {
                     if a != &st.effective_listen_addr {
                         let banned = a
                             .parse::<SocketAddr>()
@@ -1581,10 +1986,18 @@ fn handle_frame(
                 return;
             };
             let mut st = ctx.state.lock().unwrap();
-            for addr in peers {
-                // Only store syntactically plausible host:port addresses.
-                if addr.contains(':') && !addr.contains(char::is_whitespace) {
-                    st.add_known_addr(addr);
+            let remaining = {
+                let Some(sess) = st.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                let avail = MAX_PEERS_RECV_PER_SESSION.saturating_sub(sess.peers_received);
+                let take = avail.min(peers.len());
+                sess.peers_received = sess.peers_received.saturating_add(take);
+                take
+            };
+            for addr in peers.into_iter().take(remaining) {
+                if is_valid_gossip_addr(&addr, remote_ip) {
+                    st.add_known_addr(addr, false);
                 }
             }
         }
@@ -1633,11 +2046,7 @@ fn handle_frame(
                         any_new_or_known = true;
                     }
                     Err(ChainError::UnknownParent) => {
-                        ctx.record_misbehavior(
-                            remote_ip,
-                            SCORE_ORPHAN_HEADER_SPAM,
-                            "disconnected header batch (unknown parent)",
-                        );
+                        // Do not ban on unknown parent (e.g. reorg/fork race or unsolicited batch).
                         return;
                     }
                     Err(ChainError::InvalidPow) => {
@@ -1646,6 +2055,10 @@ fn handle_frame(
                             SCORE_INVALID_POW,
                             "invalid RandomX PoW in header",
                         );
+                        return;
+                    }
+                    Err(ChainError::BadTimestamp(ref msg)) if msg.contains("too far in future") => {
+                        // Do not ban on mild clock skew; reject header quietly.
                         return;
                     }
                     Err(
@@ -1727,24 +2140,7 @@ fn handle_frame(
 
             match ctx.add_block_validated(block.clone()) {
                 Ok((h, became_tip)) => {
-                    let header_h = ctx.chain.lock().unwrap().header_height();
-                    {
-                        let mut st = ctx.state.lock().unwrap();
-                        if let Some(sess) = st.sessions.get_mut(&session_id) {
-                            if h > sess.best_height {
-                                sess.best_height = h;
-                                sess.best_hash = block_hash;
-                            }
-                        }
-                    }
-                    eprintln!(
-                        "[p2p] accepted block height={h} hash={}.. (tip={became_tip})",
-                        hex::encode(&block_hash[..6])
-                    );
-                    // Only gossip newly mined tip blocks (avoid flooding peers during IBD).
-                    if became_tip && h >= header_h {
-                        ctx.broadcast_block_except(&block, Some(session_id));
-                    }
+                    accept_block_and_drain(ctx, session_id, &block, block_hash, h, became_tip);
                     // Pipeline the next batch of missing blocks if still syncing.
                     ctx.request_missing_blocks_from_session(session_id);
                 }
@@ -1752,8 +2148,21 @@ fn handle_frame(
                     ctx.request_missing_blocks_from_session(session_id);
                 }
                 Err(ChainError::UnknownParent) => {
-                    // Missing ancestor -> request headers-first sync from this peer!
-                    ctx.request_headers_from_session(session_id);
+                    // If the header is already consensus-validated (out-of-order block delivery),
+                    // buffer it until its parent arrives; otherwise request headers-first sync.
+                    let header_known = ctx.chain.lock().unwrap().get_header(&block_hash).is_some();
+                    if header_known {
+                        ctx.state.lock().unwrap().buffer_pending_block(
+                            block_hash,
+                            PendingBlockEntry {
+                                block,
+                                source_ip: remote_ip,
+                                session_id,
+                            },
+                        );
+                    } else {
+                        ctx.request_headers_from_session(session_id);
+                    }
                 }
                 Err(ChainError::InvalidPow) => {
                     ctx.record_misbehavior(
@@ -1761,6 +2170,9 @@ fn handle_frame(
                         SCORE_INVALID_POW,
                         "invalid RandomX PoW in block",
                     );
+                }
+                Err(ChainError::BadTimestamp(ref msg)) if msg.contains("too far in future") => {
+                    // Do not ban on mild clock skew.
                 }
                 Err(
                     ChainError::BlockTooLarge(_)
@@ -1784,6 +2196,14 @@ fn handle_frame(
         }
 
         MSG_TX_STEM | MSG_TX_FLUFF => {
+            if payload.len() > MAX_TX_SIZE {
+                ctx.record_misbehavior(
+                    remote_ip,
+                    SCORE_MALFORMED_PAYLOAD,
+                    "transaction exceeds MAX_TX_SIZE",
+                );
+                return;
+            }
             let tx = match Transaction::from_bytes(&payload) {
                 Ok(t) => t,
                 Err(_) => {
@@ -1798,33 +2218,35 @@ fn handle_frame(
             let txid = tx.txid();
             let is_fluff = kind == MSG_TX_FLUFF;
 
-            let already_in_mempool = ctx.chain.lock().unwrap().mempool_contains(&txid);
-            if already_in_mempool {
-                if is_fluff {
-                    // Observing a fluff for a tx in our stem pool cancels its embargo timer!
-                    let was_in_stem = {
-                        let mut st = ctx.state.lock().unwrap();
-                        let in_stem = st.dandelion.stem_pool.contains_key(&txid);
-                        st.dandelion.mark_fluffed(txid);
-                        in_stem
-                    };
-                    if was_in_stem {
-                        // Help finish propagation to peers other than the sender.
-                        let raw = tx.to_bytes();
-                        let st = ctx.state.lock().unwrap();
-                        for sess in st.sessions.values() {
-                            if sess.id != session_id {
-                                let _ = sess.send(MSG_TX_FLUFF, raw.clone());
-                            }
-                        }
-                    }
-                }
-                return;
-            }
-
-            let res = ctx.chain.lock().unwrap().add_to_mempool(tx.clone());
+            let (already_in_mempool, res) = {
+                let mut chain = ctx.chain.lock().unwrap();
+                let existed = chain.mempool_contains(&txid);
+                let res = chain.add_to_mempool(tx.clone());
+                (existed, res)
+            };
             match res {
                 Ok((id, fee)) => {
+                    if already_in_mempool {
+                        if is_fluff {
+                            // Observing a valid fluff for a tx in our stem pool cancels its embargo timer!
+                            let was_in_stem = {
+                                let mut st = ctx.state.lock().unwrap();
+                                let in_stem = st.dandelion.stem_pool.contains_key(&txid);
+                                st.dandelion.mark_fluffed(txid);
+                                in_stem
+                            };
+                            if was_in_stem {
+                                let raw = tx.to_bytes();
+                                let st = ctx.state.lock().unwrap();
+                                for sess in st.sessions.values() {
+                                    if sess.id != session_id {
+                                        let _ = sess.send(MSG_TX_FLUFF, raw.clone());
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
                     let phase = if is_fluff { "fluff" } else { "stem" };
                     eprintln!(
                         "[p2p] accepted tx {}.. (fee={fee}, dandelion={phase})",
@@ -1853,6 +2275,83 @@ fn handle_frame(
                 SCORE_MALFORMED_PAYLOAD,
                 &format!("unknown P2P message kind {kind}"),
             );
+        }
+    }
+}
+
+fn accept_block_and_drain(
+    ctx: &Arc<NodeContext>,
+    session_id: u64,
+    first_block: &Block,
+    first_hash: Hash32,
+    first_height: u64,
+    first_became_tip: bool,
+) {
+    let mut queue = VecDeque::new();
+    let header_h = ctx.chain.lock().unwrap().header_height();
+    {
+        let mut st = ctx.state.lock().unwrap();
+        if let Some(sess) = st.sessions.get_mut(&session_id) {
+            if first_height > sess.best_height {
+                sess.best_height = first_height;
+                sess.best_hash = first_hash;
+            }
+        }
+    }
+    eprintln!(
+        "[p2p] accepted block height={first_height} hash={}.. (tip={first_became_tip})",
+        hex::encode(&first_hash[..6])
+    );
+    if first_became_tip && first_height >= header_h {
+        ctx.broadcast_block_except(first_block, Some(session_id));
+    }
+    queue.push_back(first_hash);
+
+    while let Some(parent_hash) = queue.pop_front() {
+        let children = ctx.state.lock().unwrap().take_pending_children(&parent_hash);
+        for (child_hash, entry) in children {
+            match ctx.add_block_validated(entry.block.clone()) {
+                Ok((h, became_tip)) => {
+                    let cur_header_h = ctx.chain.lock().unwrap().header_height();
+                    {
+                        let mut st = ctx.state.lock().unwrap();
+                        if let Some(sess) = st.sessions.get_mut(&entry.session_id) {
+                            if h > sess.best_height {
+                                sess.best_height = h;
+                                sess.best_hash = child_hash;
+                            }
+                        }
+                    }
+                    if became_tip && h >= cur_header_h {
+                        ctx.broadcast_block_except(&entry.block, Some(entry.session_id));
+                    }
+                    queue.push_back(child_hash);
+                }
+                Err(ChainError::InvalidPow) => {
+                    ctx.record_misbehavior(
+                        entry.source_ip,
+                        SCORE_INVALID_POW,
+                        "invalid RandomX PoW in block",
+                    );
+                }
+                Err(ChainError::BadTimestamp(ref msg)) if msg.contains("too far in future") => {}
+                Err(
+                    ChainError::BlockTooLarge(_)
+                    | ChainError::BadVersion(_)
+                    | ChainError::BadTargetBits { .. }
+                    | ChainError::BadMerkleRoot
+                    | ChainError::BadCoinbase(_)
+                    | ChainError::InvalidTx(_)
+                    | ChainError::BadTimestamp(_),
+                ) => {
+                    ctx.record_misbehavior(
+                        entry.source_ip,
+                        SCORE_INVALID_BLOCK,
+                        "invalid consensus block",
+                    );
+                }
+                Err(_) => {}
+            }
         }
     }
 }
@@ -1955,6 +2454,8 @@ mod tests {
                     remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 10, 1)), 18333),
                     dial_addr: Some("198.51.10.1:18333".into()),
                     advertised_addr: None,
+                    hello_received: false,
+                    peers_received: 0,
                     direction: PeerDirection::Outbound,
                     tx,
                     shutdown_stream: client,
@@ -2033,6 +2534,8 @@ mod tests {
                         remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
                         dial_addr: Some(format!("127.0.0.1:{port}")),
                         advertised_addr: None,
+                        hello_received: false,
+                        peers_received: 0,
                         direction: PeerDirection::Outbound,
                         tx,
                         shutdown_stream: stream,
@@ -2191,6 +2694,307 @@ mod tests {
         }
         assert!(ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert_eq!(ctx.ban_count(), 1);
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn partial_frame_timeout_does_not_desync_or_ban() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut writer = TcpStream::connect(addr).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
+
+        // 1) Idle timeout with 0 bytes read returns Ok(None) and keeps stream synchronized.
+        assert!(matches!(read_frame_session(&mut reader), Ok(None)));
+        write_frame(&mut writer, MSG_PING, &7u64.to_le_bytes()).unwrap();
+        let frame = read_frame_session(&mut reader).unwrap().unwrap();
+        assert_eq!(frame.0, MSG_PING);
+        assert_eq!(frame.1, 7u64.to_le_bytes());
+
+        // 2) Partial frame followed by timeout returns Err(FrameError::Io) instead of
+        // silently discarding bytes and misinterpreting the tail as BadMagic.
+        writer.write_all(&P2P_MAGIC).unwrap();
+        writer.flush().unwrap();
+        assert!(matches!(
+            read_frame_session(&mut reader),
+            Err(FrameError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_parent_headers_and_future_timestamp_do_not_ban() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain = ChainState::new_in_memory(params);
+        let genesis_hash = chain.tip_hash();
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+
+        // Unknown-parent header batch must not incur ban points.
+        let orphan_hdr = BlockHeader {
+            version: crate::params::BLOCK_VERSION,
+            prev_hash: [0x99; 32],
+            merkle_root: [0xaa; 32],
+            timestamp: unix_now_secs(),
+            target_bits: params.initial_target_bits,
+            nonce: 0,
+        };
+        for _ in 0..6 {
+            write_frame(&mut stream, MSG_HEADERS, &encode_headers(&[orphan_hdr.clone()])).unwrap();
+        }
+
+        // Mildly future timestamp header (> now + MAX_FUTURE_BLOCK_TIME) must not instant-ban.
+        let future_hdr = BlockHeader {
+            version: crate::params::BLOCK_VERSION,
+            prev_hash: genesis_hash,
+            merkle_root: [0xbb; 32],
+            timestamp: unix_now_secs() + crate::params::MAX_FUTURE_BLOCK_TIME + 120,
+            target_bits: params.initial_target_bits,
+            nonce: 0,
+        };
+        write_frame(&mut stream, MSG_HEADERS, &encode_headers(&[future_hdr])).unwrap();
+
+        write_frame(&mut stream, MSG_PING, &99u64.to_le_bytes()).unwrap();
+        let (kind, payload) = read_frame(&mut stream).unwrap();
+        assert_eq!(kind, MSG_PONG);
+        assert_eq!(payload, 99u64.to_le_bytes());
+        assert_eq!(ctx.misbehavior_score(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
+        assert!(!ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn out_of_order_blocks_buffered_and_accepted_in_order() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain_a = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut blocks = Vec::new();
+        for _ in 0..3 {
+            let (b, _, _) = chain_a.mine_one_block([0x22; 32], &mut pow).unwrap();
+            blocks.push(b);
+        }
+        let expected_tip = chain_a.tip_hash();
+
+        let chain_b = ChainState::new_in_memory(params);
+        let ctx_b = NodeContext::new(chain_b, "127.0.0.1:0".into(), vec![]);
+        let addr_b = start_p2p_with_addr(Arc::clone(&ctx_b)).unwrap();
+
+        let mut stream = TcpStream::connect(addr_b).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+
+        // Send all 3 validated headers first.
+        let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
+        write_frame(&mut stream, MSG_HEADERS, &encode_headers(&headers)).unwrap();
+
+        // Deliver blocks in reverse order: 3, 2, then 1!
+        write_frame(&mut stream, MSG_BLOCK, &blocks[2].to_bytes()).unwrap();
+        write_frame(&mut stream, MSG_BLOCK, &blocks[1].to_bytes()).unwrap();
+        write_frame(&mut stream, MSG_BLOCK, &blocks[0].to_bytes()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && ctx_b.chain.lock().unwrap().height() < 3 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(ctx_b.chain.lock().unwrap().height(), 3);
+        assert_eq!(ctx_b.chain.lock().unwrap().tip_hash(), expected_tip);
+        assert!(ctx_b.state.lock().unwrap().pending_blocks.is_empty());
+        ctx_b.shutdown();
+    }
+
+    #[test]
+    fn ipv6_subnet_diversity_inbound_per_ip_and_self_connect() {
+        use std::net::Ipv6Addr;
+
+        // IPv4-mapped IPv6 unwraps cleanly to /16; mapped loopback is exempted.
+        let mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 1).to_ipv6_mapped());
+        assert_eq!(ipv4_subnet_key(mapped), Some((198, 51)));
+        let mapped_lo = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        assert_eq!(ipv4_subnet_key(mapped_lo), None);
+
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "0.0.0.0:18333".into(), vec![]);
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.bound_sock_addr = Some("0.0.0.0:18333".parse().unwrap());
+            assert!(st.is_self_target("127.0.0.1:18333", Some("127.0.0.1:18333".parse().unwrap())));
+            assert!(!st.is_self_target("127.0.0.1:18334", Some("127.0.0.1:18334".parse().unwrap())));
+        }
+
+        // Simulate an active IPv6 outbound session in 2001:db8:1::/32.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let _server = listener.accept().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                1,
+                PeerSession {
+                    id: 1,
+                    remote_addr: SocketAddr::new(
+                        IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().unwrap()),
+                        18333,
+                    ),
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: false,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    tx,
+                    shutdown_stream: client,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: Instant::now(),
+                    last_seen: Instant::now(),
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+        }
+        // Same IPv6 /32 (2001:db8::/32) rejected; different IPv6 /32 (2001:db9::/32) allowed.
+        assert!(!ctx.can_add_outbound_ip(IpAddr::V6("2001:db8:1:ffff::2".parse().unwrap())));
+        assert!(!ctx.can_add_outbound_ip(IpAddr::V6("2001:db8:2::1".parse().unwrap())));
+        assert!(ctx.can_add_outbound_ip(IpAddr::V6("2001:db9:2::1".parse().unwrap())));
+
+        // Per-IP inbound cap enforced for non-loopback IPs.
+        let ext_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44));
+        for i in 10..(10 + MAX_INBOUND_PER_IP as u64) {
+            let c = TcpStream::connect(addr).unwrap();
+            let _s = listener.accept().unwrap();
+            let (tx, _rx) = mpsc::sync_channel(4);
+            let mut st = ctx.state.lock().unwrap();
+            assert!(st.can_accept_inbound(ext_ip));
+            st.sessions.insert(
+                i,
+                PeerSession {
+                    id: i,
+                    remote_addr: SocketAddr::new(ext_ip, 40000 + i as u16),
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: false,
+                    peers_received: 0,
+                    direction: PeerDirection::Inbound,
+                    tx,
+                    shutdown_stream: c,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: Instant::now(),
+                    last_seen: Instant::now(),
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+        }
+        assert!(!ctx.state.lock().unwrap().can_accept_inbound(ext_ip));
+        assert!(ctx.state.lock().unwrap().can_accept_inbound(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn gossip_addr_validation_dandelion_per_sender_and_mutated_auth_fluff() {
+        let ext = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(!is_valid_gossip_addr("0.0.0.0:18333", lo));
+        assert!(!is_valid_gossip_addr("127.0.0.1:0", lo));
+        assert!(!is_valid_gossip_addr("foo:bar", lo));
+        assert!(!is_valid_gossip_addr("http://evil.com:80", lo));
+        assert!(!is_valid_gossip_addr("127.0.0.1:18333", ext));
+        assert!(is_valid_gossip_addr("127.0.0.1:18333", lo));
+        assert!(is_valid_gossip_addr("198.51.100.2:18333", ext));
+
+        // Dandelion per-sender stem routing stays deterministic within an epoch.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut sessions = HashMap::new();
+        for id in [1u64, 2, 3] {
+            let s = TcpStream::connect(addr).unwrap();
+            let _a = listener.accept().unwrap();
+            let (tx, _rx) = mpsc::sync_channel(4);
+            sessions.insert(
+                id,
+                PeerSession {
+                    id,
+                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19000 + id as u16),
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: false,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    tx,
+                    shutdown_stream: s,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: Instant::now(),
+                    last_seen: Instant::now(),
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+        }
+        let mut ds = DandelionState::new(DandelionConfig::default());
+        ds.stem_relay_peer = Some(1);
+        let first = ds.select_stem_peer(&sessions, Some(1)).unwrap();
+        assert_ne!(first, 1);
+        for _ in 0..10 {
+            assert_eq!(ds.select_stem_peer(&sessions, Some(1)), Some(first));
+        }
+
+        // Mutated-auth MSG_TX_FLUFF with an existing mempool txid must NOT cancel stem embargo
+        // and MUST ban the peer (non-SUF-CMA protection).
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let (mut alice, _) = crate::wallet::Wallet::create_new();
+        let alice_hash = alice.keys[0].addr_hash().unwrap();
+        for _ in 0..3 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let utxos = chain.utxos_for_addresses(&[alice_hash]);
+        let tx = alice
+            .build_and_sign_tx(&utxos, [0x55; 32], 40_000_000, 100_000)
+            .unwrap();
+        let txid = tx.txid();
+        chain.add_to_mempool(tx.clone()).unwrap();
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        ctx.set_dandelion_config(DandelionConfig {
+            epoch_duration: Duration::from_secs(600),
+            embargo_duration: Duration::from_secs(60),
+            stem_probability: 1.0,
+        });
+        ctx.relay_tx(&tx, true);
+        assert_eq!(ctx.dandelion_stem_pool_len(), 1);
+        assert!(!ctx.dandelion_is_fluffed(&txid));
+
+        let p2p_addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+        let mut peer_stream = TcpStream::connect(p2p_addr).unwrap();
+        peer_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(read_frame(&mut peer_stream).unwrap().0, MSG_HELLO);
+
+        let mut bad_fluff = tx;
+        bad_fluff.auth[0].sig[0] ^= 0xff;
+        assert_eq!(bad_fluff.txid(), txid);
+        write_frame(&mut peer_stream, MSG_TX_FLUFF, &bad_fluff.to_bytes()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(ctx.dandelion_stem_pool_len(), 1);
+        assert!(!ctx.dandelion_is_fluffed(&txid));
         ctx.shutdown();
     }
 }

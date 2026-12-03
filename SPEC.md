@@ -288,8 +288,10 @@ Difficulty is recalculated for every block using an integer Linearly Weighted Mo
 
 1. If `headers.len() < 2` (i.e. mining Block 1 on top of Genesis): return `params.initial_target_bits`.
 2. Let `N = min(headers.len() - 1, 60)` and `T = 300`.
-3. For `k = 1 ..= N`:
-   - `dt_k = clamp(H[k].timestamp.saturating_sub(H[k-1].timestamp), 1, 6 * T)`  (clamped to `[1, 1800]` seconds to resist timestamp manipulation).
+3. Initialize `prev_ts = H[0].timestamp`. For `k = 1 ..= N`:
+   - `this_ts_k = max(H[k].timestamp, prev_ts.saturating_add(1))`
+   - `dt_k = clamp(this_ts_k - prev_ts, 1, 6 * T)`  (clamped to `[1, 1800]` seconds with monotonic `prev_ts` to resist timestamp-alternation manipulation).
+   - `prev_ts = this_ts_k`
    - `weighted_solvetimes += k * dt_k` (saturating `u64`).
    - `sum_work += work_from_bits(H[k].target_bits)` (saturating `U256`).
 4. Compute target work using exact 320-bit intermediate multiplication (`U256::mul_div_u64`) to prevent intermediate overflow:
@@ -377,7 +379,7 @@ The following rules are **local node/network policy** (not consensus-critical, s
   - Bounded mempool memory cap: `50,000,000` bytes (`MAX_MEMPOOL_BYTES`), evicting lowest fee-rate transactions when full.
 - **Persistent Storage & Pruning:**
   - Disk-backed embedded database (`redb`) storing headers, height index, cumulative work, active UTXO set, raw block bytes, and per-block undo logs (for fast, bounded-RAM restarts and reorgs).
-  - Optional pruning (`--prune <N>`) retains all headers and the full active UTXO set while discarding raw block bodies and undo logs older than the most recent `N` blocks.
+  - Optional pruning (`--prune <N>`, CLI/GUI minimum `288` blocks) retains all headers and the full active UTXO set while discarding raw block bodies and undo logs older than the most recent `N` blocks.
 - **P2P Transport & Privacy:**
   - Framed TCP (`[4B magic "XSL1"][1B kind][4B len_le][payload]`, `MAX_FRAME_LEN = MAX_BLOCK_SIZE + 128`) over persistent peer connections with `Ping`/`Pong` keepalives, bounded slots (`MAX_OUTBOUND = 8`, `MAX_INBOUND = 32`), `/16` IPv4 outbound subnet diversity, `GetPeers`/`Peers` gossip, headers-first sync (`GetHeaders` → `Headers` → `GetBlock` → `Block`), and misbehavior ban scoring (threshold `100` → 1-hour IP ban).
   - **Dandelion++:** Originated transactions enter a stem phase routed along a per-epoch (10-minute) relay peer with an embargo timer (20 seconds) that automatically falls back to fluff broadcast if the transaction is not observed fluffed, protecting against both source-IP snooping and black-hole peers.

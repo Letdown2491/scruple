@@ -15,3 +15,4 @@ eframe = { version = "0.38", default-features = false, features = [
 ] }
 hex = "0.4"
 scruple = { path = ".." }
+zeroize = "1"

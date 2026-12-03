@@ -1,32 +1,37 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use eframe::egui;
+use zeroize::{Zeroize, Zeroizing};
 
 use scruple::chain::ChainState;
 use scruple::crypto::{parse_address, Hash32};
-use scruple::p2p::{start_p2p, NodeContext, PeerDirection};
+use scruple::p2p::{start_p2p, BanInfo, NodeContext, PeerDirection, PeerInfo};
 use scruple::params::{
     Network, NetworkParams, BLOCK_REWARD, DUST_FLOOR, GRAINS_PER_SCRUPLE, MAX_BLOCK_SIZE,
     MAX_MEMPOOL_BYTES, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine, RandomXMiner, RandomXMode};
 use scruple::rpc::start_rpc;
+use scruple::types::OutPoint;
 use scruple::wallet::{Wallet, WalletBalance, DEFAULT_GAP_LIMIT};
+
+const MIN_PRUNE_KEEP: u64 = 288;
 
 #[derive(Parser)]
 #[command(
     name = "scruple-gui",
-    version = "1.0.0",
+    version,
     about = "Scruple (XSL / ℈) — minimalist pure-Rust desktop node & wallet"
 )]
 struct Args {
-    #[arg(long, default_value = "devnet")]
+    /// mainnet refuses to start on the all-zero placeholder anchor; use devnet for local testing
+    #[arg(long, default_value = "mainnet")]
     network: Network,
     #[arg(long, default_value = "./data")]
     data_dir: PathBuf,
@@ -42,13 +47,13 @@ struct Args {
     /// Seed peer addresses for bootstrapping (repeatable)
     #[arg(long = "seed")]
     seeds: Vec<String>,
-    /// Optional block pruning: keep only the most recent N full blocks
+    /// Optional block pruning: keep only the most recent N (>= 288) full blocks
     #[arg(long)]
     prune: Option<u64>,
     /// Nostr fair-launch 32-byte event ID (64 hex chars) anchoring genesis & RandomX epoch-0 seed
     #[arg(long)]
     nostr_anchor: Option<String>,
-    /// Genesis Unix timestamp (typically the Nostr launch announcement `created_at`)
+    /// Genesis Unix timestamp (required with --nostr-anchor on mainnet)
     #[arg(long)]
     genesis_time: Option<u64>,
 }
@@ -72,10 +77,44 @@ enum WalletModal {
 
 struct MinerControl {
     running: AtomicBool,
+    single_running: AtomicBool,
+    single_cancel: Arc<AtomicBool>,
     hashrate: AtomicU64,
     blocks_found: AtomicU64,
     total_hashes: AtomicU64,
     initializing_dataset: AtomicBool,
+}
+
+#[derive(Clone)]
+struct StaticChainInfo {
+    genesis_hash: String,
+    anchor_hex: String,
+    is_placeholder_anchor: bool,
+    genesis_ts: u64,
+    epoch0_seed: String,
+    prune_keep: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct UiSnapshot {
+    height: u64,
+    header_height: u64,
+    tip_hash: String,
+    mempool_len: usize,
+    mempool_bytes: usize,
+    utxo_count: usize,
+    target_bits: u32,
+    pruned_below: u64,
+    chain_busy: bool,
+    wallet_balance: Option<WalletBalance>,
+    owned_outpoints: Option<(u64, HashSet<OutPoint>)>,
+    recent_blocks: Vec<(u64, String, usize, usize, u64)>,
+    mempool_rows: Vec<String>,
+    effective_listen_addr: String,
+    peer_infos: Vec<PeerInfo>,
+    known_peers: Vec<String>,
+    ban_list: Vec<BanInfo>,
+    dandelion_stem_len: usize,
 }
 
 struct ScrupleApp {
@@ -83,10 +122,17 @@ struct ScrupleApp {
     wallet: Arc<Mutex<Option<Wallet>>>,
     wallet_path: PathBuf,
     wallet_encrypted_on_disk: bool,
-    active_passphrase: Option<String>,
+    active_passphrase: Option<Zeroizing<String>>,
     network: Network,
     rpc_addr: String,
+    static_info: StaticChainInfo,
+    snapshot: Arc<Mutex<UiSnapshot>>,
+    wallet_dirty: Arc<AtomicBool>,
+    snapshot_stop: Arc<AtomicBool>,
+    snapshot_handle: Option<JoinHandle<()>>,
     miner: Arc<MinerControl>,
+    miner_handle: Option<JoinHandle<()>>,
+    single_handle: Option<JoinHandle<()>>,
 
     // Mining configuration
     max_threads: usize,
@@ -102,12 +148,12 @@ struct ScrupleApp {
     status_msg: Option<(bool, String)>, // (is_error, message)
 
     // Wallet unlock / create / recover / backup modal state
-    unlock_passphrase: String,
+    unlock_passphrase: Zeroizing<String>,
     wallet_modal: WalletModal,
-    modal_passphrase: String,
-    modal_passphrase_confirm: String,
-    recover_mnemonic: String,
-    backup_mnemonic: Option<String>,
+    modal_passphrase: Zeroizing<String>,
+    modal_passphrase_confirm: Zeroizing<String>,
+    recover_mnemonic: Zeroizing<String>,
+    backup_mnemonic: Option<Zeroizing<String>>,
     last_reconciled_height: u64,
 }
 
@@ -120,6 +166,31 @@ impl ScrupleApp {
         network: Network,
         rpc_addr: String,
     ) -> Self {
+        let static_info = {
+            let c = ctx.chain.lock().unwrap();
+            StaticChainInfo {
+                genesis_hash: hex::encode(c.genesis_hash()),
+                anchor_hex: c.params.genesis_anchor_hex(),
+                is_placeholder_anchor: c.params.is_placeholder_anchor(),
+                genesis_ts: c.params.genesis_timestamp,
+                epoch0_seed: hex::encode(genesis_randomx_seed(&c.params)),
+                prune_keep: c.prune_keep_blocks(),
+            }
+        };
+        let wallet = Arc::new(Mutex::new(wallet));
+        let snapshot = Arc::new(Mutex::new(UiSnapshot {
+            effective_listen_addr: ctx.effective_listen_addr(),
+            ..UiSnapshot::default()
+        }));
+        let wallet_dirty = Arc::new(AtomicBool::new(true));
+        let snapshot_stop = Arc::new(AtomicBool::new(false));
+        let snapshot_handle = spawn_snapshot_worker(
+            Arc::clone(&ctx),
+            Arc::clone(&wallet),
+            Arc::clone(&snapshot),
+            Arc::clone(&wallet_dirty),
+            Arc::clone(&snapshot_stop),
+        );
         let max_threads = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -127,19 +198,28 @@ impl ScrupleApp {
         let default_threads = (max_threads / 2).max(1);
         Self {
             ctx,
-            wallet: Arc::new(Mutex::new(wallet)),
+            wallet,
             wallet_path,
             wallet_encrypted_on_disk,
             active_passphrase: None,
             network,
             rpc_addr,
+            static_info,
+            snapshot,
+            wallet_dirty,
+            snapshot_stop,
+            snapshot_handle: Some(snapshot_handle),
             miner: Arc::new(MinerControl {
                 running: AtomicBool::new(false),
+                single_running: AtomicBool::new(false),
+                single_cancel: Arc::new(AtomicBool::new(false)),
                 hashrate: AtomicU64::new(0),
                 blocks_found: AtomicU64::new(0),
                 total_hashes: AtomicU64::new(0),
                 initializing_dataset: AtomicBool::new(false),
             }),
+            miner_handle: None,
+            single_handle: None,
             max_threads,
             miner_threads: default_threads,
             miner_full_mem: false,
@@ -149,14 +229,36 @@ impl ScrupleApp {
             send_fee: "0.001".to_string(),
             new_peer: String::new(),
             status_msg: None,
-            unlock_passphrase: String::new(),
+            unlock_passphrase: Zeroizing::new(String::new()),
             wallet_modal: WalletModal::None,
-            modal_passphrase: String::new(),
-            modal_passphrase_confirm: String::new(),
-            recover_mnemonic: String::new(),
+            modal_passphrase: Zeroizing::new(String::new()),
+            modal_passphrase_confirm: Zeroizing::new(String::new()),
+            recover_mnemonic: Zeroizing::new(String::new()),
             backup_mnemonic: None,
             last_reconciled_height: u64::MAX,
         }
+    }
+
+    fn clear_modal_secrets(&mut self) {
+        self.modal_passphrase.zeroize();
+        self.modal_passphrase_confirm.zeroize();
+        self.recover_mnemonic.zeroize();
+    }
+
+    fn zeroize_all_secrets(&mut self) {
+        self.unlock_passphrase.zeroize();
+        self.clear_modal_secrets();
+        if let Some(mut p) = self.active_passphrase.take() {
+            p.zeroize();
+        }
+        if let Some(mut m) = self.backup_mnemonic.take() {
+            m.zeroize();
+        }
+        *self.wallet.lock().unwrap() = None;
+    }
+
+    fn mark_wallet_dirty(&self) {
+        self.wallet_dirty.store(true, Ordering::Release);
     }
 
     fn set_ok(&mut self, msg: impl Into<String>) {
@@ -172,31 +274,49 @@ impl ScrupleApp {
     }
 
     fn save_wallet_locked(&self, w: &Wallet) -> Result<(), String> {
-        w.save_with_passphrase(&self.wallet_path, self.active_passphrase.as_deref())
-            .map_err(|e| e.to_string())
+        if self.wallet_encrypted_on_disk && self.active_passphrase.is_none() {
+            return Err("Refusing to save encrypted wallet without active passphrase.".into());
+        }
+        w.save_with_passphrase(
+            &self.wallet_path,
+            self.active_passphrase.as_ref().map(|s| s.as_str()),
+        )
+        .map_err(|e| e.to_string())
     }
 
-    fn maybe_reconcile_wallet(&mut self, current_height: u64) {
-        if self.last_reconciled_height == current_height {
-            return;
-        }
-        let mut guard = self.wallet.lock().unwrap();
-        let Some(w) = guard.as_mut() else {
+    fn maybe_reconcile_wallet(&mut self, snap_height: u64, owned: &Option<(u64, HashSet<OutPoint>)>) {
+        let Some((owned_height, live_outpoints)) = owned else {
             return;
         };
-        if !w.pending_spent.is_empty() || w.tx_history.iter().any(|e| !e.confirmed) {
-            let utxos = self.ctx.chain.lock().unwrap().utxos();
-            let before = w.pending_spent.len();
-            w.reconcile_with_utxos(&utxos);
-            if w.pending_spent.len() != before {
-                let _ = self.save_wallet_locked(w);
-            }
+        if *owned_height != snap_height || self.last_reconciled_height == snap_height {
+            return;
         }
-        self.last_reconciled_height = current_height;
+        let changed = {
+            let mut guard = self.wallet.lock().unwrap();
+            let Some(w) = guard.as_mut() else {
+                return;
+            };
+            if !w.pending_spent.is_empty() || w.tx_history.iter().any(|e| !e.confirmed) {
+                let before = w.pending_spent.len();
+                w.reconcile_with_owned_outpoints(live_outpoints);
+                if w.pending_spent.len() != before {
+                    let _ = self.save_wallet_locked(w);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        self.last_reconciled_height = snap_height;
+        if changed {
+            self.mark_wallet_dirty();
+        }
     }
 
     fn unlock_wallet(&mut self) {
-        let pass = self.unlock_passphrase.clone();
+        let pass = Zeroizing::new((*self.unlock_passphrase).clone());
         if pass.is_empty() {
             self.set_err("Enter your wallet passphrase to unlock.");
             return;
@@ -205,8 +325,9 @@ impl ScrupleApp {
             Ok(w) => {
                 *self.wallet.lock().unwrap() = Some(w);
                 self.active_passphrase = Some(pass);
-                self.unlock_passphrase.clear();
+                self.unlock_passphrase.zeroize();
                 self.last_reconciled_height = u64::MAX;
+                self.mark_wallet_dirty();
                 self.set_ok("Wallet unlocked.");
             }
             Err(e) => {
@@ -222,25 +343,36 @@ impl ScrupleApp {
         }
         self.stop_background_miner();
         *self.wallet.lock().unwrap() = None;
-        self.active_passphrase = None;
-        self.backup_mnemonic = None;
+        if let Some(mut p) = self.active_passphrase.take() {
+            p.zeroize();
+        }
+        if let Some(mut m) = self.backup_mnemonic.take() {
+            m.zeroize();
+        }
+        self.mark_wallet_dirty();
         self.set_ok("Wallet locked.");
     }
 
     fn create_new_hd_wallet(&mut self) {
-        if !self.modal_passphrase.is_empty()
-            && self.modal_passphrase != self.modal_passphrase_confirm
-        {
+        if self.wallet_path.exists() {
+            self.set_err(format!(
+                "Wallet file {} already exists; move it or choose another --wallet path.",
+                self.wallet_path.display()
+            ));
+            return;
+        }
+        if *self.modal_passphrase != *self.modal_passphrase_confirm {
             self.set_err("Passphrases do not match.");
             return;
         }
         let pass_opt = if self.modal_passphrase.is_empty() {
             None
         } else {
-            Some(self.modal_passphrase.clone())
+            Some(Zeroizing::new((*self.modal_passphrase).clone()))
         };
         let (w, mnemonic) = Wallet::create_new();
-        if let Err(e) = w.save_with_passphrase(&self.wallet_path, pass_opt.as_deref()) {
+        let mnemonic = Zeroizing::new(mnemonic);
+        if let Err(e) = w.save_with_passphrase(&self.wallet_path, pass_opt.as_ref().map(|s| s.as_str())) {
             self.set_err(format!("Failed to save new wallet: {e}"));
             return;
         }
@@ -248,24 +380,29 @@ impl ScrupleApp {
         self.active_passphrase = pass_opt;
         *self.wallet.lock().unwrap() = Some(w);
         self.backup_mnemonic = Some(mnemonic);
-        self.modal_passphrase.clear();
-        self.modal_passphrase_confirm.clear();
+        self.clear_modal_secrets();
         self.wallet_modal = WalletModal::None;
         self.last_reconciled_height = u64::MAX;
+        self.mark_wallet_dirty();
         self.set_ok("Created new SQIsign HD wallet — write down your 24-word recovery phrase!");
     }
 
     fn recover_hd_wallet(&mut self) {
-        if !self.modal_passphrase.is_empty()
-            && self.modal_passphrase != self.modal_passphrase_confirm
-        {
+        if self.wallet_path.exists() {
+            self.set_err(format!(
+                "Wallet file {} already exists; move it or choose another --wallet path.",
+                self.wallet_path.display()
+            ));
+            return;
+        }
+        if *self.modal_passphrase != *self.modal_passphrase_confirm {
             self.set_err("Passphrases do not match.");
             return;
         }
         let pass_opt = if self.modal_passphrase.is_empty() {
             None
         } else {
-            Some(self.modal_passphrase.clone())
+            Some(Zeroizing::new((*self.modal_passphrase).clone()))
         };
         let mut w = match Wallet::from_mnemonic(&self.recover_mnemonic, DEFAULT_GAP_LIMIT) {
             Ok(w) => w,
@@ -274,26 +411,26 @@ impl ScrupleApp {
                 return;
             }
         };
-        let utxos = self.ctx.chain.lock().unwrap().utxos();
-        let summary = match w.rescan_utxos(&utxos, DEFAULT_GAP_LIMIT) {
+        let summary = match w.rescan_with_query(DEFAULT_GAP_LIMIT, |hashes| {
+            Ok(self.ctx.chain.lock().unwrap().utxos_for_addresses(hashes))
+        }) {
             Ok(s) => s,
             Err(e) => {
                 self.set_err(e.to_string());
                 return;
             }
         };
-        if let Err(e) = w.save_with_passphrase(&self.wallet_path, pass_opt.as_deref()) {
+        if let Err(e) = w.save_with_passphrase(&self.wallet_path, pass_opt.as_ref().map(|s| s.as_str())) {
             self.set_err(format!("Failed to save recovered wallet: {e}"));
             return;
         }
         self.wallet_encrypted_on_disk = pass_opt.is_some();
         self.active_passphrase = pass_opt;
         *self.wallet.lock().unwrap() = Some(w);
-        self.recover_mnemonic.clear();
-        self.modal_passphrase.clear();
-        self.modal_passphrase_confirm.clear();
+        self.clear_modal_secrets();
         self.wallet_modal = WalletModal::None;
         self.last_reconciled_height = u64::MAX;
+        self.mark_wallet_dirty();
         self.set_ok(format!(
             "Recovered HD wallet ({} UTXOs found, balance {SYMBOL}{} {TICKER}).",
             summary.matched_utxos,
@@ -306,11 +443,11 @@ impl ScrupleApp {
             self.set_err("Passphrase cannot be empty.");
             return;
         }
-        if self.modal_passphrase != self.modal_passphrase_confirm {
+        if *self.modal_passphrase != *self.modal_passphrase_confirm {
             self.set_err("Passphrases do not match.");
             return;
         }
-        let pass = self.modal_passphrase.clone();
+        let pass = Zeroizing::new((*self.modal_passphrase).clone());
         let res = {
             let guard = self.wallet.lock().unwrap();
             match guard.as_ref() {
@@ -322,8 +459,7 @@ impl ScrupleApp {
             Ok(()) => {
                 self.wallet_encrypted_on_disk = true;
                 self.active_passphrase = Some(pass);
-                self.modal_passphrase.clear();
-                self.modal_passphrase_confirm.clear();
+                self.clear_modal_secrets();
                 self.wallet_modal = WalletModal::None;
                 self.set_ok("Wallet encrypted at rest with Argon2id + ChaCha20-Poly1305.");
             }
@@ -332,19 +468,21 @@ impl ScrupleApp {
     }
 
     fn rescan_wallet(&mut self) {
-        let utxos = self.ctx.chain.lock().unwrap().utxos();
         let res = {
             let mut guard = self.wallet.lock().unwrap();
             let Some(w) = guard.as_mut() else {
                 return;
             };
-            match w.rescan_utxos(&utxos, DEFAULT_GAP_LIMIT) {
+            match w.rescan_with_query(DEFAULT_GAP_LIMIT, |hashes| {
+                Ok(self.ctx.chain.lock().unwrap().utxos_for_addresses(hashes))
+            }) {
                 Ok(summary) => self.save_wallet_locked(w).map(|()| summary),
                 Err(e) => Err(e.to_string()),
             }
         };
         match res {
             Ok(summary) => {
+                self.mark_wallet_dirty();
                 self.set_ok(format!(
                     "Rescan done: +{} derived keys, {} UTXOs, {SYMBOL}{} {TICKER} total.",
                     summary.derived_keys,
@@ -371,8 +509,15 @@ impl ScrupleApp {
     }
 
     fn start_background_miner(&mut self) {
+        if self.miner.single_running.load(Ordering::SeqCst) {
+            self.set_err("A single-block mine is currently running.");
+            return;
+        }
         if self.miner.running.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(h) = self.miner_handle.take() {
+            let _ = h.join();
         }
         let reward_hash = match self.mining_reward_hash() {
             Ok(h) => h,
@@ -393,21 +538,22 @@ impl ScrupleApp {
 
         let ctx = Arc::clone(&self.ctx);
         let miner_ctrl = Arc::clone(&self.miner);
+        let wallet_dirty = Arc::clone(&self.wallet_dirty);
         miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
 
-        thread::spawn(move || {
+        self.miner_handle = Some(thread::spawn(move || {
             let mut rx_miner = RandomXMiner::new(mode);
             let hash_counter = Arc::new(AtomicU64::new(0));
 
             // Background hashrate sampler (updates every second while mining).
-            {
+            let sampler_handle = {
                 let ctrl = Arc::clone(&miner_ctrl);
                 let hc = Arc::clone(&hash_counter);
                 thread::spawn(move || {
                     let mut last_hashes = 0u64;
                     let mut last_tick = Instant::now();
                     while ctrl.running.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(500));
+                        thread::sleep(Duration::from_millis(250));
                         let elapsed = last_tick.elapsed();
                         if elapsed >= Duration::from_secs(1) {
                             let now_hashes = hc.load(Ordering::Relaxed);
@@ -420,8 +566,8 @@ impl ScrupleApp {
                         }
                     }
                     ctrl.hashrate.store(0, Ordering::Relaxed);
-                });
-            }
+                })
+            };
 
             while miner_ctrl.running.load(Ordering::Relaxed) {
                 let (mut block, seed, _h) = {
@@ -449,7 +595,7 @@ impl ScrupleApp {
                 // Per-template cancel flag triggered either by Stop button or when tip changes.
                 let template_cancel = Arc::new(AtomicBool::new(false));
                 let watcher_done = Arc::new(AtomicBool::new(false));
-                {
+                let watcher_handle = {
                     let cancel_w = Arc::clone(&template_cancel);
                     let done_w = Arc::clone(&watcher_done);
                     let ctrl_w = Arc::clone(&miner_ctrl);
@@ -460,14 +606,16 @@ impl ScrupleApp {
                                 cancel_w.store(true, Ordering::SeqCst);
                                 break;
                             }
-                            if ctx_w.chain.lock().unwrap().tip_hash() != tip_at_start {
-                                cancel_w.store(true, Ordering::SeqCst);
-                                break;
+                            if let Ok(c) = ctx_w.chain.try_lock() {
+                                if c.tip_hash() != tip_at_start {
+                                    cancel_w.store(true, Ordering::SeqCst);
+                                    break;
+                                }
                             }
                             thread::sleep(Duration::from_millis(200));
                         }
-                    });
-                }
+                    })
+                };
 
                 let solved = rx_miner.mine_header(
                     seed,
@@ -477,22 +625,25 @@ impl ScrupleApp {
                     Arc::clone(&hash_counter),
                 );
                 watcher_done.store(true, Ordering::SeqCst);
+                let _ = watcher_handle.join();
 
                 if let Ok(Some((hdr, _hash))) = solved {
                     block.header = hdr;
                     if let Ok((_h, became_tip)) = ctx.add_block_validated(block.clone()) {
                         miner_ctrl.blocks_found.fetch_add(1, Ordering::Relaxed);
+                        wallet_dirty.store(true, Ordering::Release);
                         if became_tip {
                             ctx.broadcast_block(&block);
                         }
                     }
                 }
             }
+            let _ = sampler_handle.join();
             miner_ctrl
                 .initializing_dataset
                 .store(false, Ordering::Relaxed);
             miner_ctrl.hashrate.store(0, Ordering::Relaxed);
-        });
+        }));
 
         let mode_label = if full_mem {
             "Full-Memory 2 GB"
@@ -506,22 +657,35 @@ impl ScrupleApp {
 
     fn stop_background_miner(&mut self) {
         self.miner.running.store(false, Ordering::SeqCst);
-        self.set_ok("RandomX CPU solo miner stopped.");
+        self.miner.single_cancel.store(true, Ordering::SeqCst);
+        self.set_ok("Stopping RandomX CPU solo miner...");
     }
 
     fn mine_single_block(&mut self) {
+        if self.miner.running.load(Ordering::SeqCst)
+            || self.miner.single_running.swap(true, Ordering::SeqCst)
+        {
+            self.set_err("Miner is already running.");
+            return;
+        }
+        if let Some(h) = self.single_handle.take() {
+            let _ = h.join();
+        }
         let reward_hash = match self.mining_reward_hash() {
             Ok(h) => h,
             Err(e) => {
+                self.miner.single_running.store(false, Ordering::SeqCst);
                 self.set_err(e);
                 return;
             }
         };
+        self.miner.single_cancel.store(false, Ordering::SeqCst);
         let threads = self.miner_threads.clamp(1, self.max_threads);
         let full_mem = self.miner_full_mem;
         let ctx = Arc::clone(&self.ctx);
         let miner_ctrl = Arc::clone(&self.miner);
-        thread::spawn(move || {
+        let wallet_dirty = Arc::clone(&self.wallet_dirty);
+        self.single_handle = Some(thread::spawn(move || {
             let mode = if full_mem {
                 RandomXMode::FullMemory
             } else {
@@ -529,20 +693,25 @@ impl ScrupleApp {
             };
             let (mut block, seed, _h) = ctx.chain.lock().unwrap().build_block_template(reward_hash);
             let mut rx = RandomXMiner::new(mode);
-            let cancel = Arc::new(AtomicBool::new(false));
             let counter = Arc::new(AtomicU64::new(0));
-            if let Ok(Some((hdr, _hash))) =
-                rx.mine_header(seed, block.header.clone(), threads, cancel, counter)
-            {
+            if let Ok(Some((hdr, _hash))) = rx.mine_header(
+                seed,
+                block.header.clone(),
+                threads,
+                Arc::clone(&miner_ctrl.single_cancel),
+                counter,
+            ) {
                 block.header = hdr;
                 if let Ok((_h, became_tip)) = ctx.add_block_validated(block.clone()) {
                     miner_ctrl.blocks_found.fetch_add(1, Ordering::Relaxed);
+                    wallet_dirty.store(true, Ordering::Release);
                     if became_tip {
                         ctx.broadcast_block(&block);
                     }
                 }
             }
-        });
+            miner_ctrl.single_running.store(false, Ordering::SeqCst);
+        }));
         self.set_ok(format!(
             "Mining 1 RandomX block in background ({threads} threads, {})...",
             if full_mem { "Full-Memory" } else { "Light" }
@@ -557,41 +726,64 @@ impl ScrupleApp {
                 return;
             }
         };
-        let amount_f: f64 = match self.send_amount.trim().parse::<f64>() {
-            Ok(v) if v.is_finite() && v > 0.0 => v,
-            _ => {
-                self.set_err("Invalid send amount");
+        let amount = match parse_scruples(&self.send_amount) {
+            Ok(v) if v > 0 => v,
+            Ok(_) => {
+                self.set_err("Send amount must be greater than zero");
+                return;
+            }
+            Err(e) => {
+                self.set_err(e);
                 return;
             }
         };
-        let fee_f: f64 = match self.send_fee.trim().parse::<f64>() {
-            Ok(v) if v.is_finite() && v >= 0.0 => v,
-            _ => {
-                self.set_err("Invalid fee amount");
+        let fee = match parse_scruples(&self.send_fee) {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_err(e);
                 return;
             }
         };
-        let amount = (amount_f * GRAINS_PER_SCRUPLE as f64).round() as u64;
-        let fee = (fee_f * GRAINS_PER_SCRUPLE as f64).round() as u64;
 
-        let (utxo_map, mature_utxos) = {
+        let addr_hashes_res: Result<Vec<Hash32>, String> = {
+            let guard = self.wallet.lock().unwrap();
+            match guard.as_ref() {
+                Some(w) => w.address_hashes().map_err(|e| e.to_string()),
+                None => Err("Unlock or create a wallet before sending.".into()),
+            }
+        };
+        let addr_hashes = match addr_hashes_res {
+            Ok(h) => h,
+            Err(e) => {
+                self.set_err(e);
+                return;
+            }
+        };
+
+        if addr_hashes.is_empty() {
+            self.set_err("Wallet has no addresses yet.");
+            return;
+        }
+
+        let (owned_utxos, mature_utxos) = {
             let chain = self.ctx.chain.lock().unwrap();
             let next_h = chain.height() + 1;
             let maturity = chain.params.coinbase_maturity;
-            let map = chain.utxos();
-            let mature = map
+            let owned = chain.utxos_for_addresses(&addr_hashes);
+            let mature = owned
                 .iter()
                 .filter(|(op, u)| !u.is_coinbase || next_h >= op.height.saturating_add(maturity))
-                .map(|(op, u)| (*op, u.clone()))
+                .cloned()
                 .collect::<Vec<_>>();
-            (map, mature)
+            (owned, mature)
         };
+        let live_outpoints: HashSet<OutPoint> = owned_utxos.iter().map(|(op, _)| *op).collect();
 
         let tx_res = {
             let mut guard = self.wallet.lock().unwrap();
             match guard.as_mut() {
                 Some(w) => {
-                    w.reconcile_with_utxos(&utxo_map);
+                    w.reconcile_with_owned_outpoints(&live_outpoints);
                     w.build_and_sign_tx(&mature_utxos, recipient_hash, amount, fee)
                         .map_err(|e| e.to_string())
                 }
@@ -617,6 +809,7 @@ impl ScrupleApp {
                         let _ = self.save_wallet_locked(w);
                     }
                 }
+                self.mark_wallet_dirty();
                 self.ctx.relay_tx(&tx, true);
                 self.set_ok(format!(
                     "Broadcasted SQIsign tx {}.. ({size} B, fee {SYMBOL}{} {TICKER} / {paid_fee} grains)",
@@ -629,18 +822,9 @@ impl ScrupleApp {
         }
     }
 
-    fn wallet_balance(&self) -> Option<WalletBalance> {
-        let guard = self.wallet.lock().unwrap();
-        let w = guard.as_ref()?;
-        let (utxos, height, maturity) = {
-            let chain = self.ctx.chain.lock().unwrap();
-            (chain.utxos(), chain.height(), chain.params.coinbase_maturity)
-        };
-        w.available_balance(&utxos, height, maturity).ok()
-    }
-
     fn render_wallet_modals(&mut self, ctx: &egui::Context) {
-        if let Some(mnemonic) = self.backup_mnemonic.clone() {
+        let mut dismiss_backup = false;
+        if let Some(mnemonic) = self.backup_mnemonic.as_ref() {
             egui::Window::new("24-Word HD Recovery Phrase Backup")
                 .collapsible(false)
                 .resizable(false)
@@ -656,19 +840,24 @@ impl ScrupleApp {
                     ui.add_space(8.0);
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.monospace(&mnemonic);
+                        ui.monospace(mnemonic.as_str());
                     });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Copy 24 Words").clicked() {
-                            ctx.copy_text(mnemonic.clone());
-                            self.set_ok("24-word mnemonic copied to clipboard.");
-                        }
-                        if ui.button("I Have Safely Backed This Up").clicked() {
-                            self.backup_mnemonic = None;
-                        }
-                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Clipboard copy is disabled to avoid leaking your seed phrase to clipboard history.")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.add_space(6.0);
+                    if ui.button("I Have Safely Backed This Up").clicked() {
+                        dismiss_backup = true;
+                    }
                 });
+        }
+        if dismiss_backup {
+            if let Some(mut m) = self.backup_mnemonic.take() {
+                m.zeroize();
+            }
         }
 
         match self.wallet_modal {
@@ -697,14 +886,14 @@ impl ScrupleApp {
                             .show(ui, |ui| {
                                 ui.label("Passphrase (optional):");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.modal_passphrase)
+                                    egui::TextEdit::singleline(&mut *self.modal_passphrase)
                                         .password(true)
                                         .desired_width(220.0),
                                 );
                                 ui.end_row();
                                 ui.label("Confirm passphrase:");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.modal_passphrase_confirm)
+                                    egui::TextEdit::singleline(&mut *self.modal_passphrase_confirm)
                                         .password(true)
                                         .desired_width(220.0),
                                 );
@@ -717,8 +906,7 @@ impl ScrupleApp {
                             }
                             if ui.button("Cancel").clicked() {
                                 self.wallet_modal = WalletModal::None;
-                                self.modal_passphrase.clear();
-                                self.modal_passphrase_confirm.clear();
+                                self.clear_modal_secrets();
                             }
                         });
                     });
@@ -732,7 +920,7 @@ impl ScrupleApp {
                         ui.set_width(500.0);
                         ui.label("Enter your 24-word BIP-39 recovery phrase:");
                         ui.add(
-                            egui::TextEdit::multiline(&mut self.recover_mnemonic)
+                            egui::TextEdit::multiline(&mut *self.recover_mnemonic)
                                 .desired_rows(3)
                                 .desired_width(480.0),
                         );
@@ -742,14 +930,14 @@ impl ScrupleApp {
                             .show(ui, |ui| {
                                 ui.label("New passphrase (optional):");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.modal_passphrase)
+                                    egui::TextEdit::singleline(&mut *self.modal_passphrase)
                                         .password(true)
                                         .desired_width(240.0),
                                 );
                                 ui.end_row();
                                 ui.label("Confirm passphrase:");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.modal_passphrase_confirm)
+                                    egui::TextEdit::singleline(&mut *self.modal_passphrase_confirm)
                                         .password(true)
                                         .desired_width(240.0),
                                 );
@@ -762,9 +950,7 @@ impl ScrupleApp {
                             }
                             if ui.button("Cancel").clicked() {
                                 self.wallet_modal = WalletModal::None;
-                                self.recover_mnemonic.clear();
-                                self.modal_passphrase.clear();
-                                self.modal_passphrase_confirm.clear();
+                                self.clear_modal_secrets();
                             }
                         });
                     });
@@ -783,14 +969,14 @@ impl ScrupleApp {
                             .show(ui, |ui| {
                                 ui.label("Passphrase:");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.modal_passphrase)
+                                    egui::TextEdit::singleline(&mut *self.modal_passphrase)
                                         .password(true)
                                         .desired_width(220.0),
                                 );
                                 ui.end_row();
                                 ui.label("Confirm:");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.modal_passphrase_confirm)
+                                    egui::TextEdit::singleline(&mut *self.modal_passphrase_confirm)
                                         .password(true)
                                         .desired_width(220.0),
                                 );
@@ -803,8 +989,7 @@ impl ScrupleApp {
                             }
                             if ui.button("Cancel").clicked() {
                                 self.wallet_modal = WalletModal::None;
-                                self.modal_passphrase.clear();
-                                self.modal_passphrase_confirm.clear();
+                                self.clear_modal_secrets();
                             }
                         });
                     });
@@ -814,51 +999,50 @@ impl ScrupleApp {
 }
 
 impl eframe::App for ScrupleApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.miner.running.store(false, Ordering::SeqCst);
+        self.miner.single_cancel.store(true, Ordering::SeqCst);
+        self.snapshot_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.snapshot_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.miner_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.single_handle.take() {
+            let _ = h.join();
+        }
+        self.ctx.shutdown();
+        self.zeroize_all_secrets();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Refresh live stats twice per second.
+        // Refresh live stats twice per second from the lock-free/non-blocking background snapshot.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
-        let (
-            height,
-            header_height,
-            tip_hash,
-            genesis_hash,
-            mempool_len,
-            mempool_bytes,
-            utxo_count,
-            target_bits,
-            pruned_below,
-            prune_keep,
-            anchor_hex,
-            is_placeholder_anchor,
-            genesis_ts,
-            epoch0_seed,
-        ) = {
-            let c = self.ctx.chain.lock().unwrap();
-            (
-                c.height(),
-                c.header_height(),
-                hex::encode(c.tip_hash()),
-                hex::encode(c.genesis_hash()),
-                c.mempool_len(),
-                c.mempool_bytes(),
-                c.utxo_count(),
-                c.next_target_bits(),
-                c.pruned_below_height(),
-                c.prune_keep_blocks(),
-                c.params.genesis_anchor_hex(),
-                c.params.is_placeholder_anchor(),
-                c.params.genesis_timestamp,
-                hex::encode(genesis_randomx_seed(&c.params)),
-            )
-        };
+        let snap = self.snapshot.lock().unwrap().clone();
+        self.maybe_reconcile_wallet(snap.height, &snap.owned_outpoints);
 
-        self.maybe_reconcile_wallet(height);
+        let height = snap.height;
+        let header_height = snap.header_height;
+        let tip_hash = snap.tip_hash;
+        let mempool_len = snap.mempool_len;
+        let mempool_bytes = snap.mempool_bytes;
+        let utxo_count = snap.utxo_count;
+        let target_bits = snap.target_bits;
+        let pruned_below = snap.pruned_below;
+        let genesis_hash = self.static_info.genesis_hash.clone();
+        let prune_keep = self.static_info.prune_keep;
+        let anchor_hex = self.static_info.anchor_hex.clone();
+        let is_placeholder_anchor = self.static_info.is_placeholder_anchor;
+        let genesis_ts = self.static_info.genesis_ts;
+        let epoch0_seed = self.static_info.epoch0_seed.clone();
 
-        let peer_infos = self.ctx.peer_infos();
-        let known_peers = self.ctx.peer_list();
-        let ban_list = self.ctx.ban_list();
-        let dandelion_stem_len = self.ctx.dandelion_stem_pool_len();
+        let peer_infos = snap.peer_infos;
+        let known_peers = snap.known_peers;
+        let ban_list = snap.ban_list;
+        let dandelion_stem_len = snap.dandelion_stem_len;
+        let effective_listen_addr = snap.effective_listen_addr;
         let is_mining = self.miner.running.load(Ordering::Relaxed);
         let hps = self.miner.hashrate.load(Ordering::Relaxed);
         let found = self.miner.blocks_found.load(Ordering::Relaxed);
@@ -893,10 +1077,12 @@ impl eframe::App for ScrupleApp {
                         "INIT 2GB DATASET...".into()
                     } else if is_mining {
                         format!("MINING · {hps} H/s")
+                    } else if snap.chain_busy {
+                        "VALIDATING...".into()
                     } else {
                         "IDLE".into()
                     };
-                    let color = if init_dataset {
+                    let color = if init_dataset || snap.chain_busy {
                         egui::Color32::from_rgb(235, 195, 95)
                     } else if is_mining {
                         egui::Color32::from_rgb(120, 230, 140)
@@ -921,8 +1107,7 @@ impl eframe::App for ScrupleApp {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "P2P {}  |  RPC {} (.cookie)  |  SQIsign-L1 + RandomX",
-                        self.ctx.effective_listen_addr(),
+                        "P2P {effective_listen_addr}  |  RPC {} (.cookie)  |  SQIsign-L1 + RandomX",
                         self.rpc_addr
                     ))
                     .small()
@@ -979,7 +1164,7 @@ impl eframe::App for ScrupleApp {
                                 );
                             });
 
-                            if let Some(bal) = self.wallet_balance() {
+                            if let Some(bal) = snap.wallet_balance {
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{SYMBOL}{} {TICKER}",
@@ -1020,6 +1205,7 @@ impl eframe::App for ScrupleApp {
                                                     let _ = self.save_wallet_locked(w);
                                                 }
                                             }
+                                            self.mark_wallet_dirty();
                                             self.set_ok("Cleared pending outgoing UTXO locks.");
                                         }
                                     }
@@ -1029,7 +1215,7 @@ impl eframe::App for ScrupleApp {
                                 ui.horizontal(|ui| {
                                     ui.label("Wallet is encrypted:");
                                     let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.unlock_passphrase)
+                                        egui::TextEdit::singleline(&mut *self.unlock_passphrase)
                                             .password(true)
                                             .hint_text("Enter passphrase...")
                                             .desired_width(240.0),
@@ -1312,7 +1498,10 @@ impl eframe::App for ScrupleApp {
                                     }
                                 };
                                 match res {
-                                    Ok(addr) => self.set_ok(format!("Derived {addr}")),
+                                    Ok(addr) => {
+                                        self.mark_wallet_dirty();
+                                        self.set_ok(format!("Derived {addr}"));
+                                    }
                                     Err(e) => self.set_err(e),
                                 }
                             }
@@ -1378,36 +1567,8 @@ impl eframe::App for ScrupleApp {
                 Tab::Blocks => {
                     ui.heading("Recent Blocks & Mempool");
                     ui.add_space(6.0);
-                    let (recent_blocks, mempool_rows) = {
-                        let c = self.ctx.chain.lock().unwrap();
-                        let blocks: Vec<_> = c
-                            .recent_blocks(30)
-                            .into_iter()
-                            .map(|(h, b)| {
-                                (
-                                    h,
-                                    hex::encode(b.header.block_hash()),
-                                    b.transactions.len(),
-                                    b.to_bytes().len(),
-                                    b.header.timestamp,
-                                )
-                            })
-                            .collect();
-                        let m: Vec<String> = c
-                            .mempool_entries()
-                            .iter()
-                            .map(|e| {
-                                format!(
-                                    "{}  ({} B, fee {} grains, {:.1} gr/B)",
-                                    hex::encode(e.tx.txid()),
-                                    e.size,
-                                    e.fee,
-                                    e.fee as f64 / e.size.max(1) as f64
-                                )
-                            })
-                            .collect();
-                        (blocks, m)
-                    };
+                    let recent_blocks = snap.recent_blocks;
+                    let mempool_rows = snap.mempool_rows;
 
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         egui::Grid::new("blocks_tbl")
@@ -1577,6 +1738,198 @@ impl eframe::App for ScrupleApp {
     }
 }
 
+fn spawn_snapshot_worker(
+    ctx: Arc<NodeContext>,
+    wallet: Arc<Mutex<Option<Wallet>>>,
+    snapshot: Arc<Mutex<UiSnapshot>>,
+    wallet_dirty: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last_tip: Option<Hash32> = None;
+        let mut last_mempool_key: Option<(usize, usize, Hash32)> = None;
+        let mut last_wallet_tip: Option<Hash32> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            let effective_listen_addr = ctx.effective_listen_addr();
+            let peer_infos = ctx.peer_infos();
+            let known_peers = ctx.peer_list();
+            let ban_list = ctx.ban_list();
+            let dandelion_stem_len = ctx.dandelion_stem_pool_len();
+
+            let wallet_query = {
+                let guard = wallet.lock().unwrap();
+                guard.as_ref().and_then(|w| {
+                    w.address_hashes()
+                        .ok()
+                        .map(|hashes| (hashes, w.pending_spent.clone()))
+                })
+            };
+
+            let has_wallet = wallet_query.is_some();
+            let mut updated_chain = false;
+            let mut next_snap = snapshot.lock().unwrap().clone();
+            next_snap.effective_listen_addr = effective_listen_addr;
+            next_snap.peer_infos = peer_infos;
+            next_snap.known_peers = known_peers;
+            next_snap.ban_list = ban_list;
+            next_snap.dandelion_stem_len = dandelion_stem_len;
+
+            match ctx.chain.try_lock() {
+                Ok(c) => {
+                    updated_chain = true;
+                    let tip = c.tip_hash();
+                    let height = c.height();
+                    let mempool_len = c.mempool_len();
+                    let mempool_bytes = c.mempool_bytes();
+
+                    next_snap.chain_busy = false;
+                    next_snap.height = height;
+                    next_snap.header_height = c.header_height();
+                    next_snap.mempool_len = mempool_len;
+                    next_snap.mempool_bytes = mempool_bytes;
+                    next_snap.utxo_count = c.utxo_count();
+                    next_snap.target_bits = c.next_target_bits();
+                    next_snap.pruned_below = c.pruned_below_height();
+
+                    if last_tip != Some(tip) {
+                        next_snap.tip_hash = hex::encode(tip);
+                        next_snap.recent_blocks = c
+                            .recent_blocks(30)
+                            .into_iter()
+                            .map(|(h, b)| {
+                                (
+                                    h,
+                                    hex::encode(b.header.block_hash()),
+                                    b.transactions.len(),
+                                    b.to_bytes().len(),
+                                    b.header.timestamp,
+                                )
+                            })
+                            .collect();
+                        last_tip = Some(tip);
+                    }
+
+                    let mempool_key = (mempool_len, mempool_bytes, tip);
+                    if last_mempool_key != Some(mempool_key) {
+                        next_snap.mempool_rows = c
+                            .mempool_entries()
+                            .iter()
+                            .map(|e| {
+                                format!(
+                                    "{}  ({} B, fee {} grains, {:.1} gr/B)",
+                                    hex::encode(e.tx.txid()),
+                                    e.size,
+                                    e.fee,
+                                    e.fee as f64 / e.size.max(1) as f64
+                                )
+                            })
+                            .collect();
+                        last_mempool_key = Some(mempool_key);
+                    }
+
+                    let dirty = wallet_dirty.swap(false, Ordering::AcqRel);
+                    match wallet_query {
+                        Some((addrs, pending_spent)) => {
+                            if dirty || last_wallet_tip != Some(tip) {
+                                let owned = if addrs.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    c.utxos_for_addresses(&addrs)
+                                };
+                                let next_h = height.saturating_add(1);
+                                let maturity = c.params.coinbase_maturity;
+                                let mut bal = WalletBalance::default();
+                                let mut live_outpoints = HashSet::with_capacity(owned.len());
+                                for (op, u) in &owned {
+                                    live_outpoints.insert(*op);
+                                    bal.utxo_count += 1;
+                                    if pending_spent.contains(op) {
+                                        bal.pending_outgoing =
+                                            bal.pending_outgoing.saturating_add(u.output.amount);
+                                    } else if !u.is_coinbase
+                                        || next_h >= op.height.saturating_add(maturity)
+                                    {
+                                        bal.spendable =
+                                            bal.spendable.saturating_add(u.output.amount);
+                                    } else {
+                                        bal.immature =
+                                            bal.immature.saturating_add(u.output.amount);
+                                    }
+                                }
+                                next_snap.wallet_balance = Some(bal);
+                                next_snap.owned_outpoints = Some((height, live_outpoints));
+                                last_wallet_tip = Some(tip);
+                            }
+                        }
+                        None => {
+                            next_snap.wallet_balance = None;
+                            next_snap.owned_outpoints = None;
+                            last_wallet_tip = None;
+                        }
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {
+                    next_snap.chain_busy = true;
+                }
+                Err(TryLockError::Poisoned(p)) => {
+                    drop(p);
+                    next_snap.chain_busy = true;
+                }
+            }
+
+            if !updated_chain && !has_wallet {
+                next_snap.wallet_balance = None;
+                next_snap.owned_outpoints = None;
+            }
+
+            *snapshot.lock().unwrap() = next_snap;
+
+            // Sleep in short slices so window close or wallet mutation reacts promptly.
+            for _ in 0..5 {
+                if stop.load(Ordering::Relaxed) || wallet_dirty.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    })
+}
+
+fn parse_scruples(input: &str) -> Result<u64, String> {
+    let s = input.trim();
+    let (int_part, frac_part) = s.split_once('.').unwrap_or((s, ""));
+    let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
+    {
+        return Err(format!(
+            "invalid amount {input:?}: expected a plain decimal XSL value like 0.5"
+        ));
+    }
+    if frac_part.len() > 8 {
+        return Err(format!(
+            "invalid amount {input:?}: at most 8 decimal places (1 grain = 0.00000001 XSL)"
+        ));
+    }
+    let too_large = || format!("invalid amount {input:?}: too large");
+    let whole: u64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part.parse().map_err(|_| too_large())?
+    };
+    let mut frac: u64 = 0;
+    for i in 0..8 {
+        let digit = frac_part.as_bytes().get(i).map_or(0, |b| u64::from(b - b'0'));
+        frac = frac * 10 + digit;
+    }
+    whole
+        .checked_mul(GRAINS_PER_SCRUPLE)
+        .and_then(|g| g.checked_add(frac))
+        .ok_or_else(too_large)
+}
+
 fn format_scruples(grains: u64) -> String {
     format!(
         "{}.{:08}",
@@ -1616,37 +1969,84 @@ fn install_unicode_symbol_font(ctx: &egui::Context) {
     }
 }
 
-fn build_params(args: &Args) -> NetworkParams {
+fn build_params(args: &Args) -> Result<NetworkParams, String> {
     let mut params = match &args.nostr_anchor {
         Some(anchor) => {
+            if args.network == Network::Mainnet && args.genesis_time.is_none() {
+                return Err(
+                    "--nostr-anchor on mainnet requires --genesis-time <Nostr created_at unix ts>"
+                        .into(),
+                );
+            }
             let ts = args
                 .genesis_time
                 .unwrap_or_else(|| NetworkParams::for_network(args.network).genesis_timestamp);
-            NetworkParams::with_nostr_anchor(args.network, anchor, ts)
-                .expect("invalid --nostr-anchor")
+            NetworkParams::with_nostr_anchor(args.network, anchor, ts)?
         }
         None => NetworkParams::for_network(args.network),
     };
     if let Some(ts) = args.genesis_time {
         params.genesis_timestamp = ts;
     }
-    params
+    Ok(params)
 }
 
-fn main() -> eframe::Result {
+fn ensure_launchable(params: &NetworkParams) -> Result<(), String> {
+    if params.is_placeholder_anchor() {
+        return Err("refusing to start mainnet on the pre-launch placeholder genesis anchor: pass \
+             --nostr-anchor <64-hex event id> --genesis-time <unix ts> from the published Nostr \
+             launch note (verify with `scruple genesis` first), or use --network devnet for local testing"
+            .into());
+    }
+    Ok(())
+}
+
+fn check_prune(prune: Option<u64>) -> Result<(), String> {
+    match prune {
+        Some(n) if n < MIN_PRUNE_KEEP => Err(format!(
+            "--prune {n} is too small: must be >= {MIN_PRUNE_KEEP} blocks (deeper reorgs would be impossible)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn run_gui() -> Result<(), String> {
     let args = Args::parse();
-    let params = build_params(&args);
+    let params = build_params(&args)?;
+    ensure_launchable(&params)?;
+    check_prune(args.prune)?;
+
+    if let Ok(addr) = args.rpc.parse::<std::net::SocketAddr>() {
+        if !addr.ip().is_loopback() {
+            eprintln!(
+                "[warn] JSON-RPC is bound to non-loopback address {addr}; RPC traffic is plaintext HTTP"
+            );
+        }
+    }
+
     let mut pow = RandomXEngine::new();
     let chain = ChainState::open_with_options(params, &args.data_dir, args.prune, &mut pow)
-        .expect("failed to open chain state");
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("Database already open") {
+                format!(
+                    "data directory {} is already locked by another running scruple/scruple-gui process ({msg})",
+                    args.data_dir.display()
+                )
+            } else {
+                format!("failed to open chain state in {}: {msg}", args.data_dir.display())
+            }
+        })?;
 
     // Inspect wallet on disk: unlock automatically if unencrypted, prompt if encrypted, or offer setup if absent.
     let (initial_wallet, encrypted_on_disk) = if args.wallet.exists() {
-        let is_enc = Wallet::is_encrypted_file(&args.wallet).unwrap_or(false);
+        let is_enc = Wallet::is_encrypted_file(&args.wallet)
+            .map_err(|e| format!("failed to inspect wallet {}: {e}", args.wallet.display()))?;
         if is_enc {
             (None, true)
         } else {
-            let w = Wallet::load(&args.wallet, None).expect("failed to open unencrypted wallet");
+            let w = Wallet::load(&args.wallet, None)
+                .map_err(|e| format!("failed to open unencrypted wallet {}: {e}", args.wallet.display()))?;
             (Some(w), false)
         }
     } else {
@@ -1663,8 +2063,14 @@ fn main() -> eframe::Result {
     }
 
     let ctx = NodeContext::new(chain, args.p2p, initial_peers);
-    start_p2p(ctx.clone()).expect("failed to start P2P listener");
-    start_rpc(ctx.clone(), args.rpc.clone(), &args.data_dir).expect("failed to start RPC server");
+    if let Err(e) = start_p2p(ctx.clone()) {
+        ctx.shutdown();
+        return Err(format!("failed to start P2P listener: {e}"));
+    }
+    if let Err(e) = start_rpc(ctx.clone(), args.rpc.clone(), &args.data_dir) {
+        ctx.shutdown();
+        return Err(format!("failed to start RPC server: {e}"));
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1690,4 +2096,34 @@ fn main() -> eframe::Result {
             )))
         }),
     )
+    .map_err(|e| format!("GUI error: {e}"))
+}
+
+fn main() {
+    if let Err(e) = run_gui() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_parse_scruples_and_launch_guards() {
+        assert_eq!(parse_scruples("0.1").unwrap(), 10_000_000);
+        assert_eq!(parse_scruples("0.00000001").unwrap(), 1);
+        assert!(parse_scruples("-1").is_err());
+        assert!(parse_scruples("NaN").is_err());
+        assert!(parse_scruples("1e20").is_err());
+        assert!(parse_scruples("0.000000001").is_err());
+
+        let args = Args::try_parse_from(["scruple-gui"]).unwrap();
+        assert_eq!(args.network, Network::Mainnet);
+        let params = build_params(&args).unwrap();
+        assert!(ensure_launchable(&params).is_err());
+        assert!(check_prune(Some(10)).is_err());
+        assert!(check_prune(Some(MIN_PRUNE_KEEP)).is_ok());
+    }
 }

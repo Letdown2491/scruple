@@ -312,11 +312,13 @@ pub fn next_target_bits(params: &NetworkParams, recent_headers: &[BlockHeader]) 
 
     let mut weighted_solvetimes: u64 = 0;
     let mut sum_work = U256::ZERO;
+    // Zawy LWMA-1 monotonic `previous_ts` rule: prevents miners from collapsing difficulty
+    // by alternating max-future timestamps (`now + 600`) with backdated `MTP + 1` timestamps.
+    let mut previous_ts = slice[0].timestamp;
     for k in 1..slice.len() {
-        let prev_ts = slice[k - 1].timestamp;
-        let cur_ts = slice[k].timestamp;
-        // Clamp solve time to [1, 6*T] to prevent timestamp manipulation & out-of-order underflow.
-        let dt = cur_ts.saturating_sub(prev_ts).clamp(1, max_dt);
+        let this_ts = slice[k].timestamp.max(previous_ts.saturating_add(1));
+        let dt = (this_ts - previous_ts).clamp(1, max_dt);
+        previous_ts = this_ts;
         weighted_solvetimes = weighted_solvetimes.saturating_add((k as u64).saturating_mul(dt));
         let w = work_from_bits(slice[k].target_bits).unwrap_or(U256::ONE);
         sum_work = sum_work.saturating_add(w);
@@ -564,7 +566,7 @@ impl RandomXMiner {
     ) -> Result<Option<(BlockHeader, Hash32)>, PowError> {
         // Validate target_bits up front before spawning workers.
         let target = bits_to_target(template_header.target_bits)?;
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
 
@@ -575,7 +577,7 @@ impl RandomXMiner {
         if worker_count == 1 {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
-            while !cancel.load(Ordering::Relaxed) {
+            while !cancel.load(Ordering::Acquire) {
                 let bytes = hdr.to_bytes();
                 let out = vm
                     .calculate_hash(&bytes)
@@ -637,7 +639,7 @@ impl RandomXMiner {
                     }
                 };
 
-                while !cancel_w.load(Ordering::Relaxed) && !found_w.load(Ordering::Relaxed) {
+                while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
                     let bytes = hdr.to_bytes();
                     let out = match vm.calculate_hash(&bytes) {
                         Ok(v) => v,
@@ -924,5 +926,61 @@ mod tests {
         // Switching back to Light drops dataset cleanly.
         full_miner.set_mode(RandomXMode::Light);
         assert_eq!(full_miner.mode(), RandomXMode::Light);
+    }
+
+    #[test]
+    fn lwma_resists_timestamp_alternation_attack() {
+        let params = NetworkParams::for_network(Network::Mainnet);
+        let max_target = bits_to_target(params.max_target_bits).unwrap();
+        let initial_target = bits_to_target(params.initial_target_bits).unwrap();
+
+        let make_hdr = |ts: u64, bits: u32| BlockHeader {
+            version: 1,
+            prev_hash: [0; 32],
+            merkle_root: [0; 32],
+            timestamp: ts,
+            target_bits: bits,
+            nonce: 0,
+        };
+
+        // Simulate 420 blocks mined at constant 300s real intervals where an attacker
+        // alternates `now + 600` (max future) and `MTP_11 + 1` (minimum valid timestamp).
+        let t0 = params.genesis_timestamp;
+        let mut headers = vec![make_hdr(t0, params.initial_target_bits)];
+        for h in 1..=420u64 {
+            let real_now = t0 + h * params.target_block_time_secs;
+            let recent_start = headers.len().saturating_sub(LWMA_WINDOW + 1);
+            let bits = next_target_bits(&params, &headers[recent_start..]);
+
+            let mtp_start = headers.len().saturating_sub(11);
+            let mut times: Vec<u64> = headers[mtp_start..].iter().map(|x| x.timestamp).collect();
+            times.sort_unstable();
+            let mtp = times[times.len() / 2];
+
+            let ts = if h % 2 == 1 {
+                real_now + 600
+            } else {
+                mtp + 1
+            };
+            headers.push(make_hdr(ts, bits));
+        }
+
+        let final_bits = next_target_bits(&params, &headers[headers.len() - (LWMA_WINDOW + 1)..]);
+        let final_target = bits_to_target(final_bits).unwrap();
+
+        // With the monotonic `previous_ts` rule, target must stay close to honest (~initial_target)
+        // and MUST NOT collapse toward `max_target` (which is >500,000x easier on mainnet).
+        assert!(
+            final_target < max_target,
+            "target collapsed to max_target under timestamp alternation"
+        );
+        assert!(
+            final_target <= initial_target.saturating_mul_u64(2),
+            "target drifted more than 2x easier under timestamp alternation: final={final_bits:#010x}"
+        );
+        assert!(
+            final_target.saturating_mul_u64(2) >= initial_target,
+            "target drifted more than 2x harder under timestamp alternation: final={final_bits:#010x}"
+        );
     }
 }

@@ -88,6 +88,10 @@ pub struct MempoolEntry {
     pub tx: Transaction,
     pub fee: u64,
     pub size: usize,
+    /// Exact UTXOs (in input order) this tx was validated against. Because the sighash commits
+    /// to every spent UTXO's `txid` and `Output`, a mempool tx whose inputs still resolve to these
+    /// exact UTXOs remains signature-valid without re-running SQIsign verification.
+    pub spent_utxos: Vec<Utxo>,
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -462,7 +466,7 @@ impl ChainState {
         } else {
             0
         };
-        let mut out = Vec::with_capacity(limit.min((tip_h - min_h + 1) as usize));
+        let mut out = Vec::with_capacity(limit.min(tip_h.saturating_sub(min_h).saturating_add(1) as usize));
         let mut h = tip_h;
         loop {
             if let Some(b) = self.get_block_by_height(h) {
@@ -587,7 +591,7 @@ impl ChainState {
                 if self.store.get_best_header_hash_at(entry.height).ok().flatten()
                     == Some(*hash)
                 {
-                    start_height = entry.height + 1;
+                    start_height = entry.height.saturating_add(1);
                     break;
                 }
             }
@@ -718,21 +722,23 @@ impl ChainState {
     fn ancestor_hash(&self, mut cursor: Hash32, target_height: u64) -> Option<Hash32> {
         // Fast path if cursor is on the active chain or best header chain.
         if let Ok(Some(entry)) = self.store.get_header_entry(&cursor) {
-            if self.store.get_active_hash_at(entry.height).ok().flatten() == Some(cursor) {
-                return self.store.get_active_hash_at(target_height).ok().flatten();
-            }
-            if self
-                .store
-                .get_best_header_hash_at(entry.height)
-                .ok()
-                .flatten()
-                == Some(cursor)
-            {
-                return self
+            if target_height <= entry.height {
+                if self.store.get_active_hash_at(entry.height).ok().flatten() == Some(cursor) {
+                    return self.store.get_active_hash_at(target_height).ok().flatten();
+                }
+                if self
                     .store
-                    .get_best_header_hash_at(target_height)
+                    .get_best_header_hash_at(entry.height)
                     .ok()
-                    .flatten();
+                    .flatten()
+                    == Some(cursor)
+                {
+                    return self
+                        .store
+                        .get_best_header_hash_at(target_height)
+                        .ok()
+                        .flatten();
+                }
             }
         }
         while let Ok(Some(entry)) = self.store.get_header_entry(&cursor) {
@@ -902,19 +908,40 @@ impl ChainState {
         params: &NetworkParams,
         tx: &Transaction,
         spend_height: u64,
-        mut lookup: F,
+        lookup: F,
     ) -> Result<u64, ChainError>
+    where
+        F: FnMut(&OutPoint) -> Result<Option<Utxo>, ChainError>,
+    {
+        let (fee, spent_utxos) = Self::check_tx_without_sigs(params, tx, spend_height, lookup)?;
+        Self::verify_tx_sigs(tx, &spent_utxos)?;
+        Ok(fee)
+    }
+
+    /// Verify every compressed SQIsign Round-3 signature over the reorg-safe sighash.
+    fn verify_tx_sigs(tx: &Transaction, spent_utxos: &[Utxo]) -> Result<(), ChainError> {
+        let sighash = tx.sighash(spent_utxos);
+        for a in &tx.auth {
+            verify_signature(&a.pubkey, &sighash, &a.sig).map_err(|e| {
+                ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// All consensus transaction checks EXCEPT the (expensive) SQIsign verification.
+    /// Returns `(fee, spent_utxos)`; callers must run `verify_tx_sigs` before accepting the tx.
+    fn check_tx_without_sigs<F>(
+        params: &NetworkParams,
+        tx: &Transaction,
+        spend_height: u64,
+        mut lookup: F,
+    ) -> Result<(u64, Vec<Utxo>), ChainError>
     where
         F: FnMut(&OutPoint) -> Result<Option<Utxo>, ChainError>,
     {
         if tx.is_coinbase() {
             return Err(ChainError::InvalidTx("unexpected coinbase tx".into()));
-        }
-        let encoded_len = tx.to_bytes().len();
-        if encoded_len > MAX_TX_SIZE {
-            return Err(ChainError::InvalidTx(format!(
-                "tx size {encoded_len} exceeds max {MAX_TX_SIZE}"
-            )));
         }
         if tx.inputs.is_empty() || tx.inputs.len() > MAX_TX_IO {
             return Err(ChainError::InvalidTx("invalid input count".into()));
@@ -924,6 +951,12 @@ impl ChainState {
         }
         if tx.auth.is_empty() || tx.auth.len() > tx.inputs.len() {
             return Err(ChainError::InvalidTx("invalid auth count".into()));
+        }
+        let encoded_len = tx.to_bytes().len();
+        if encoded_len > MAX_TX_SIZE {
+            return Err(ChainError::InvalidTx(format!(
+                "tx size {encoded_len} exceeds max {MAX_TX_SIZE}"
+            )));
         }
 
         // Canonical strict ascending order of inputs (also guarantees zero duplicate inputs).
@@ -1011,15 +1044,29 @@ impl ChainState {
             ));
         }
 
-        // Verify every compressed SQIsign Round-3 signature over the reorg-safe sighash.
-        let sighash = tx.sighash(&spent_utxos);
-        for a in &tx.auth {
-            verify_signature(&a.pubkey, &sighash, &a.sig).map_err(|e| {
-                ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
-            })?;
-        }
+        Ok((total_in - total_out, spent_utxos))
+    }
 
-        Ok(total_in - total_out)
+    /// Cheap re-check of an already-admitted mempool entry against the current UTXO set:
+    /// every input must still resolve to the exact UTXO it was signed over (so the SQIsign
+    /// signatures remain valid without re-verification) and coinbase maturity must hold at
+    /// `spend_height` (a reorg to a heavier-but-shorter chain can lower the height).
+    fn mempool_entry_still_valid(&self, entry: &MempoolEntry, spend_height: u64) -> bool {
+        if entry.spent_utxos.len() != entry.tx.inputs.len() {
+            return false;
+        }
+        for (op, recorded) in entry.tx.inputs.iter().zip(entry.spent_utxos.iter()) {
+            match self.store.get_utxo(op) {
+                Ok(Some(cur)) if cur == *recorded => {}
+                _ => return false,
+            }
+            if recorded.is_coinbase
+                && spend_height < op.height.saturating_add(self.params.coinbase_maturity)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Submit a transaction to the local DoS-hardened mempool.
@@ -1034,6 +1081,17 @@ impl ChainState {
     pub fn add_to_mempool(&mut self, tx: Transaction) -> Result<(Hash32, u64), ChainError> {
         let txid = tx.txid();
         if let Some(existing) = self.mempool.get(&txid) {
+            if existing.tx == tx {
+                return Ok((txid, existing.fee));
+            }
+            // Same txid with different auth (non-SUF-CMA): verify full auth before returning Ok
+            // so garbage-signature mutations are rejected rather than treated as valid.
+            let next_height = self.height() + 1;
+            let (_fee, spent) =
+                Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
+                    Ok(self.store.get_utxo(op)?)
+                })?;
+            Self::verify_tx_sigs(&tx, &spent)?;
             return Ok((txid, existing.fee));
         }
         for op in &tx.inputs {
@@ -1049,9 +1107,12 @@ impl ChainState {
         }
 
         let next_height = self.height() + 1;
-        let fee = Self::validate_tx_with_lookup(&self.params, &tx, next_height, |op| {
-            Ok(self.store.get_utxo(op)?)
-        })?;
+        // Cheap structural/UTXO/fee checks first; expensive SQIsign verification runs only after
+        // the tx is known to pay the relay fee and fit in (or displace entries from) the mempool.
+        let (fee, spent_utxos) =
+            Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })?;
 
         // Enforce minimum relay fee rate (anti-spam / mempool DoS protection).
         let min_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
@@ -1060,6 +1121,7 @@ impl ChainState {
         }
 
         // Enforce bounded mempool byte cap with lowest fee-rate eviction.
+        let mut to_evict = Vec::new();
         if self.mempool_bytes.saturating_add(size) > self.max_mempool_bytes {
             let needed = self.mempool_bytes.saturating_add(size) - self.max_mempool_bytes;
             // Collect candidates whose fee-per-byte is strictly lower than the incoming tx.
@@ -1081,7 +1143,6 @@ impl ChainState {
             });
 
             let mut freed = 0usize;
-            let mut to_evict = Vec::new();
             for (vid, _vfee, vsize) in victims {
                 to_evict.push(vid);
                 freed = freed.saturating_add(vsize);
@@ -1092,12 +1153,15 @@ impl ChainState {
             if freed < needed {
                 return Err(ChainError::MempoolFull);
             }
-            for vid in to_evict {
-                if let Some(evicted) = self.mempool.remove(&vid) {
-                    self.mempool_bytes = self.mempool_bytes.saturating_sub(evicted.size);
-                    for op in &evicted.tx.inputs {
-                        self.mempool_spent.remove(op);
-                    }
+        }
+
+        Self::verify_tx_sigs(&tx, &spent_utxos)?;
+
+        for vid in to_evict {
+            if let Some(evicted) = self.mempool.remove(&vid) {
+                self.mempool_bytes = self.mempool_bytes.saturating_sub(evicted.size);
+                for op in &evicted.tx.inputs {
+                    self.mempool_spent.remove(op);
                 }
             }
         }
@@ -1106,7 +1170,15 @@ impl ChainState {
             self.mempool_spent.insert(*op);
         }
         self.mempool_bytes = self.mempool_bytes.saturating_add(size);
-        self.mempool.insert(txid, MempoolEntry { tx, fee, size });
+        self.mempool.insert(
+            txid,
+            MempoolEntry {
+                tx,
+                fee,
+                size,
+                spent_utxos,
+            },
+        );
         Ok((txid, fee))
     }
 
@@ -1161,6 +1233,16 @@ impl ChainState {
         let computed_root = Block::compute_merkle_root(&block.transactions);
         if block.header.merkle_root != computed_root {
             return Err(ChainError::BadMerkleRoot);
+        }
+        // Reject duplicate txids up front (closes CVE-2012-2459 odd-leaf Merkle mutation where a
+        // mutated tx list with duplicated trailing leaves produces the identical block_hash).
+        {
+            let mut seen_txids = HashSet::with_capacity(block.transactions.len());
+            for tx in &block.transactions {
+                if !seen_txids.insert(tx.txid()) {
+                    return Err(ChainError::InvalidTx("duplicate txid in block".into()));
+                }
+            }
         }
 
         let extends_tip = parent.hash == self.tip_hash();
@@ -1416,11 +1498,9 @@ impl ChainState {
             if conflict {
                 continue;
             }
-            let valid = Self::validate_tx_with_lookup(&self.params, &entry.tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })
-            .is_ok();
-            if valid {
+            // Cheap exact-UTXO re-check (no SQIsign re-verification of the whole mempool on
+            // every block while the chain lock is held).
+            if self.mempool_entry_still_valid(&entry, next_height) {
                 for op in &entry.tx.inputs {
                     self.mempool_spent.insert(*op);
                 }
@@ -1466,18 +1546,20 @@ impl ChainState {
             if entry.tx.inputs.iter().any(|op| used_utxos.contains(op)) {
                 continue;
             }
-            let valid = Self::validate_tx_with_lookup(&self.params, &entry.tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })
-            .is_ok();
-            if !valid {
+            if !self.mempool_entry_still_valid(entry, next_height) {
+                continue;
+            }
+            let Some(new_total_fees) = total_fees.checked_add(entry.fee) else {
+                continue;
+            };
+            if BLOCK_REWARD.checked_add(new_total_fees).is_none() {
                 continue;
             }
             for op in &entry.tx.inputs {
                 used_utxos.insert(*op);
             }
             running_size += entry.size;
-            total_fees = total_fees.saturating_add(entry.fee);
+            total_fees = new_total_fees;
             selected.push(entry.tx.clone());
         }
 
@@ -1850,5 +1932,192 @@ mod tests {
         assert!(chain_a.get_utxo(&spent_op).is_some());
         assert_eq!(chain_a.utxos_for_addresses(&[bob_hash]).len(), 0);
         assert!(chain_a.mempool_contains(&txid));
+    }
+
+    /// Helper to solve PoW on a custom-built block against `chain`'s current tip.
+    fn solve_custom_block(
+        chain: &ChainState,
+        mut block: Block,
+        pow: &mut RandomXEngine,
+    ) -> Block {
+        let next_h = chain.height() + 1;
+        let seed = chain.randomx_seed_for(next_h, block.header.prev_hash);
+        loop {
+            if pow.verify_header(seed, &block.header).unwrap() {
+                return block;
+            }
+            block.header.nonce = block.header.nonce.wrapping_add(1);
+        }
+    }
+
+    #[test]
+    fn cve_2012_2459_duplicate_txid_merkle_mutation_rejected() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x55; 32];
+
+        // Mine 4 blocks so blocks 1 and 2 coinbases are mature at height 5.
+        for _ in 0..4 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let tx1 = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 50_000_000, 10_000)
+            .unwrap();
+        let tx2 = alice
+            .build_and_sign_tx(&[utxos[1].clone()], bob_hash, 50_000_000, 10_000)
+            .unwrap();
+        chain.add_to_mempool(tx1.clone()).unwrap();
+        chain.add_to_mempool(tx2.clone()).unwrap();
+
+        let (mut genuine, _seed, _h) = chain.build_block_template(alice_hash);
+        assert_eq!(genuine.transactions.len(), 3);
+        genuine = solve_custom_block(&chain, genuine, &mut pow);
+
+        // Mutate [cb, A, B] -> [cb, A, B, B]: odd-leaf Merkle duplication keeps the
+        // exact same merkle_root and block_hash (same PoW)!
+        let mut mutated = genuine.clone();
+        let last_tx = mutated.transactions.last().unwrap().clone();
+        mutated.transactions.push(last_tx);
+        assert_eq!(
+            Block::compute_merkle_root(&mutated.transactions),
+            genuine.header.merkle_root
+        );
+        assert_eq!(mutated.header.block_hash(), genuine.header.block_hash());
+
+        assert!(matches!(
+            chain.add_block(mutated, &mut pow),
+            Err(ChainError::InvalidTx(_))
+        ));
+        // Genuine block must still be accepted cleanly afterward.
+        let (h, is_tip) = chain.add_block(genuine, &mut pow).unwrap();
+        assert_eq!(h, 5);
+        assert!(is_tip);
+    }
+
+    #[test]
+    fn mempool_rejects_mutated_auth_for_existing_txid_and_checks_maturity() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x66; 32];
+
+        for _ in 0..3 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        // Build tx spending block 1's coinbase (mature at spend_height=4 since 1+2 <= 4).
+        let tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 50_000_000, 10_000)
+            .unwrap();
+        let (txid, fee) = chain.add_to_mempool(tx.clone()).unwrap();
+
+        // Identical re-submission is idempotent.
+        assert_eq!(chain.add_to_mempool(tx.clone()).unwrap(), (txid, fee));
+
+        // Same txid with corrupted signature bytes must be rejected (not falsely Ok).
+        let mut corrupted = tx.clone();
+        corrupted.auth[0].sig[0] ^= 0xff;
+        assert_eq!(corrupted.txid(), txid);
+        assert!(matches!(
+            chain.add_to_mempool(corrupted),
+            Err(ChainError::InvalidTx(_))
+        ));
+
+        // Verify mempool_entry_still_valid rejects an entry if tip height drops below maturity
+        // (e.g., on a shorter-but-heavier reorg).
+        let entry = chain.mempool.get(&txid).unwrap().clone();
+        assert!(chain.mempool_entry_still_valid(&entry, 3)); // 1 + 2 == 3
+        assert!(!chain.mempool_entry_still_valid(&entry, 2)); // immature at spend_height 2
+    }
+
+    #[test]
+    fn block_validation_enforces_canonical_coinbase_and_no_intrablock_spend() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let alice_hash2 = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x33; 32];
+
+        for _ in 0..3 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        let valid_tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], alice_hash2, 40_000_000, 10_000)
+            .unwrap();
+
+        // Helper to build a candidate block at height 4 with custom txs & solve PoW.
+        let make_block = |c: &ChainState, txs: Vec<Transaction>, pow: &mut RandomXEngine| {
+            let (mut blk, _, _) = c.build_block_template(alice_hash);
+            blk.transactions = txs;
+            blk.header.merkle_root = Block::compute_merkle_root(&blk.transactions);
+            solve_custom_block(c, blk, pow)
+        };
+
+        // 1) Second coinbase at tx[1] must fail.
+        let cb = Transaction::new_coinbase(4, alice_hash, BLOCK_REWARD);
+        let second_cb = Transaction::new_coinbase(4, alice_hash, BLOCK_REWARD);
+        let blk = make_block(&chain, vec![cb.clone(), second_cb], &mut pow);
+        assert!(matches!(
+            chain.add_block(blk, &mut pow),
+            Err(ChainError::InvalidTx(_))
+        ));
+
+        // 2) Intra-block unconfirmed spend (tx2 spends tx1's output in same block) must fail.
+        let intra_op = OutPoint {
+            height: 4,
+            tx_index: 1,
+            out_index: 0,
+        };
+        let intra_utxo = Utxo {
+            txid: valid_tx.txid(),
+            output: valid_tx.outputs[0].clone(),
+            is_coinbase: false,
+        };
+        let tx_intra = alice
+            .build_and_sign_tx(&[(intra_op, intra_utxo)], bob_hash, 10_000_000, 10_000)
+            .unwrap();
+        let cb_with_fees = Transaction::new_coinbase(4, alice_hash, BLOCK_REWARD + 20_000);
+        let blk_intra = make_block(&chain, vec![cb_with_fees, valid_tx.clone(), tx_intra], &mut pow);
+        assert!(matches!(
+            chain.add_block(blk_intra, &mut pow),
+            Err(ChainError::InvalidTx(_))
+        ));
+
+        // 3) Unsorted outputs in a mined block must fail.
+        let mut unsorted_tx = valid_tx;
+        assert!(unsorted_tx.outputs.len() >= 2);
+        assert!(unsorted_tx.outputs[0] < unsorted_tx.outputs[1]);
+        unsorted_tx.outputs.swap(0, 1);
+        let cb2 = Transaction::new_coinbase(4, alice_hash, BLOCK_REWARD + 10_000);
+        let blk_unsorted = make_block(&chain, vec![cb2, unsorted_tx], &mut pow);
+        assert!(matches!(
+            chain.add_block(blk_unsorted, &mut pow),
+            Err(ChainError::InvalidTx(_))
+        ));
+
+        // 4) Coinbase inflation (BLOCK_REWARD + 1 with 0 fees) must fail.
+        let inflated_cb = Transaction::new_coinbase(4, alice_hash, BLOCK_REWARD + 1);
+        let blk_infl = make_block(&chain, vec![inflated_cb], &mut pow);
+        assert!(matches!(
+            chain.add_block(blk_infl, &mut pow),
+            Err(ChainError::BadCoinbase(_))
+        ));
     }
 }

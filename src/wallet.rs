@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::codec::Encoder;
 use crate::crypto::{
     address_hash_from_pubkey, derive_child_seed, format_address, generate_keypair,
-    generate_keypair_from_seed, sign_message, Hash32, PK_LEN,
+    generate_keypair_from_seed, sign_message, Hash32, PK_LEN, SIG_LEN,
 };
-use crate::params::{ADDR_VERSION_SQISIGN_L1, DUST_FLOOR};
+use crate::params::{ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_TX_IO, MAX_TX_SIZE};
 use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo};
 
 /// On-disk wallet envelope format version.
@@ -229,7 +230,7 @@ impl Wallet {
         let mut wallet = Self {
             master_seed_hex: Some(hex::encode(&*seed)),
             next_index: 0,
-            keys: Vec::with_capacity(gap_limit as usize),
+            keys: Vec::with_capacity((gap_limit as usize).min(1024)),
             pending_spent: HashSet::new(),
             tx_history: Vec::new(),
         };
@@ -360,6 +361,9 @@ impl Wallet {
 
             // Keep deriving new addresses until `gap_limit` consecutive unused addresses exist.
             while consecutive_unused < gap_limit {
+                if self.next_index == u32::MAX {
+                    return Err(WalletError::Msg("HD derivation index overflow".into()));
+                }
                 let rec = self.next_address();
                 derived_keys += 1;
                 let hash = rec.addr_hash()?;
@@ -438,9 +442,12 @@ impl Wallet {
 
             while consecutive_unused < gap_limit {
                 let need = (gap_limit - consecutive_unused) as usize;
-                let mut batch_records = Vec::with_capacity(need);
-                let mut batch_hashes = Vec::with_capacity(need);
+                let mut batch_records = Vec::with_capacity(need.min(1024));
+                let mut batch_hashes = Vec::with_capacity(need.min(1024));
                 for _ in 0..need {
+                    if self.next_index == u32::MAX {
+                        return Err(WalletError::Msg("HD derivation index overflow".into()));
+                    }
                     let rec = self.next_address();
                     derived_keys += 1;
                     let hash = rec.addr_hash()?;
@@ -504,14 +511,25 @@ impl Wallet {
     /// Unified wallet loader: handles encrypted envelopes (when `passphrase` is `Some`),
     /// unencrypted envelopes (`"encrypted": false`), and legacy raw JSON wallet files.
     pub fn load(path: &Path, passphrase: Option<&str>) -> Result<Self, WalletError> {
-        let data = fs::read_to_string(path)?;
-        let val: serde_json::Value = serde_json::from_str(&data)?;
+        #[derive(Deserialize)]
+        struct EnvelopeProbe {
+            encrypted: Option<serde_json::Value>,
+        }
 
-        if val.get("encrypted").is_some() {
-            let env: WalletFileEnvelope = serde_json::from_value(val)?;
+        let data = Zeroizing::new(fs::read_to_string(path)?);
+        let probe: EnvelopeProbe = serde_json::from_str(&data)?;
+
+        if probe.encrypted.is_some() {
+            let env: WalletFileEnvelope = serde_json::from_str(&data)?;
             if env.encrypted {
                 let pass = passphrase.ok_or(WalletError::EncryptedWalletRequiresPassphrase)?;
                 return Self::decrypt_envelope(&env, pass);
+            }
+            if env.version != WALLET_FORMAT_VERSION {
+                return Err(WalletError::Msg(format!(
+                    "unsupported wallet format version {}",
+                    env.version
+                )));
             }
             let mut wallet = env
                 .wallet
@@ -521,7 +539,7 @@ impl Wallet {
         }
 
         // Backward compatibility: legacy unencrypted wallet JSON with top-level `keys`.
-        let mut wallet: Wallet = serde_json::from_value(val)?;
+        let mut wallet: Wallet = serde_json::from_str(&data)?;
         wallet.validate_and_normalize()?;
         Ok(wallet)
     }
@@ -833,10 +851,18 @@ impl Wallet {
             key_map.insert(k.addr_hash()?, k.clone());
         }
 
-        // Select UTXOs owned by this wallet, excluding any already locked in `pending_spent`.
+        // Deduplicate spendable UTXOs by OutPoint, filter to owned valid v1 outputs,
+        // and exclude any already locked in `pending_spent`.
         let mut pending_locked_total: u64 = 0;
+        let mut seen_ops: HashSet<OutPoint> = HashSet::new();
         let mut owned: Vec<(OutPoint, Utxo)> = Vec::new();
         for (op, u) in spendable {
+            if !seen_ops.insert(*op) {
+                continue;
+            }
+            if u.output.addr_version != ADDR_VERSION_SQISIGN_L1 || u.output.amount == 0 {
+                continue;
+            }
             if key_map.contains_key(&u.output.addr_hash) {
                 if self.pending_spent.contains(op) {
                     pending_locked_total = pending_locked_total.saturating_add(u.output.amount);
@@ -845,7 +871,13 @@ impl Wallet {
                 }
             }
         }
-        owned.sort_by_key(|(op, _)| *op);
+        // Largest-first selection minimizes input count (tie-broken by OutPoint ascending).
+        owned.sort_by(|(op_a, ua), (op_b, ub)| {
+            ub.output
+                .amount
+                .cmp(&ua.output.amount)
+                .then_with(|| op_a.cmp(op_b))
+        });
 
         let mut selected: Vec<(OutPoint, Utxo)> = Vec::new();
         let mut total_in: u64 = 0;
@@ -868,15 +900,53 @@ impl Wallet {
                 "insufficient mature funds: have {total_in}, need {target_total}"
             )));
         }
+        if selected.len() > MAX_TX_IO {
+            return Err(WalletError::Msg(format!(
+                "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                selected.len()
+            )));
+        }
 
         // Canonical ascending sort of inputs (required by consensus).
         selected.sort_by_key(|(op, _)| *op);
         let inputs: Vec<OutPoint> = selected.iter().map(|(op, _)| *op).collect();
         let spent_utxos: Vec<Utxo> = selected.iter().map(|(_, u)| u.clone()).collect();
 
+        // Deduplicate required signers and enforce MAX_TX_SIZE BEFORE deriving a new
+        // change address or running expensive SQIsign signing.
+        let mut unique_signers: BTreeMap<Hash32, KeyRecord> = BTreeMap::new();
+        for u in &spent_utxos {
+            let rec = key_map
+                .get(&u.output.addr_hash)
+                .ok_or_else(|| WalletError::Msg("missing key for selected UTXO".into()))?;
+            unique_signers.insert(u.output.addr_hash, rec.clone());
+        }
+
+        let change = total_in - target_total;
+        let mut preview_outputs = vec![Output::new_v1(recipient_hash, amount)];
+        if change >= DUST_FLOOR {
+            preview_outputs.push(Output::new_v1([0u8; 32], change));
+        }
+        preview_outputs.sort();
+        let preview_tx = Transaction {
+            coinbase_height: None,
+            inputs: inputs.clone(),
+            outputs: preview_outputs,
+            auth: Vec::new(),
+        };
+        let mut size_enc = Encoder::with_capacity(256);
+        preview_tx.encode_body(&mut size_enc);
+        size_enc.write_varint(unique_signers.len() as u64);
+        let exact_tx_size =
+            size_enc.as_slice().len() + unique_signers.len() * (PK_LEN + SIG_LEN);
+        if exact_tx_size > MAX_TX_SIZE {
+            return Err(WalletError::Msg(format!(
+                "transaction size {exact_tx_size} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+            )));
+        }
+
         // Build outputs; derive a fresh HD change address if change >= DUST_FLOOR (otherwise donate to fee).
         let mut outputs = vec![Output::new_v1(recipient_hash, amount)];
-        let change = total_in - target_total;
         if change >= DUST_FLOOR {
             let change_rec = self.next_address();
             outputs.push(Output::new_v1(change_rec.addr_hash()?, change));
@@ -892,15 +962,6 @@ impl Wallet {
             auth: Vec::new(),
         };
         let sighash = tx.sighash(&spent_utxos);
-
-        // Deduplicate required signers and sort strictly ascending by addr_hash.
-        let mut unique_signers: BTreeMap<Hash32, KeyRecord> = BTreeMap::new();
-        for u in &spent_utxos {
-            let rec = key_map
-                .get(&u.output.addr_hash)
-                .ok_or_else(|| WalletError::Msg("missing key for selected UTXO".into()))?;
-            unique_signers.insert(u.output.addr_hash, rec.clone());
-        }
 
         let mut auth = Vec::with_capacity(unique_signers.len());
         for (_addr_hash, rec) in unique_signers {
@@ -1313,5 +1374,91 @@ mod tests {
         // Finds both op2 (at index 0) and change_op (at index 1)!
         assert_eq!(rescan.matched_utxos, 2);
         assert_eq!(rescan.total_balance, GRAINS_PER_SCRUPLE + 59_900_000);
+    }
+
+    #[test]
+    fn build_and_sign_tx_deduplicates_inputs_and_enforces_limits() {
+        let (mut wallet, _phrase) = Wallet::create_new();
+        let addr0 = wallet.keys[0].addr_hash().unwrap();
+        let recipient = [0xCDu8; 32];
+
+        // 1. Duplicate OutPoint entries in `spendable` must not inflate balance or emit duplicate inputs.
+        let op0 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let u0 = make_utxo(addr0, 50_000_000, 1);
+        let dup_spendable = vec![(op0, u0.clone()), (op0, u0.clone())];
+        let err = wallet
+            .build_and_sign_tx(&dup_spendable, recipient, 80_000_000, 100_000)
+            .unwrap_err();
+        assert!(err.to_string().contains("insufficient"));
+        assert_eq!(wallet.next_index, 1, "failed build must not advance next_index");
+
+        // 2. Largest-first picks 1 large UTXO over 1,100 small UTXOs (avoiding MAX_TX_IO failure).
+        let mut mixed = Vec::new();
+        for i in 0..1_100u64 {
+            mixed.push((
+                OutPoint {
+                    height: 10 + i,
+                    tx_index: 0,
+                    out_index: 0,
+                },
+                make_utxo(addr0, DUST_FLOOR, (i & 0xff) as u8),
+            ));
+        }
+        let big_op = OutPoint {
+            height: 5_000,
+            tx_index: 0,
+            out_index: 0,
+        };
+        mixed.push((big_op, make_utxo(addr0, 200_000_000, 99)));
+        let tx = wallet
+            .build_and_sign_tx(&mixed, recipient, 150_000_000, 100_000)
+            .expect("largest-first should succeed with single large UTXO");
+        assert_eq!(tx.inputs, vec![big_op]);
+        let idx_before_limit_err = wallet.next_index;
+
+        // 3. Exceeding MAX_TX_IO returns an error without mutating wallet state.
+        let small_only: Vec<_> = mixed
+            .into_iter()
+            .filter(|(op, _)| *op != big_op)
+            .collect();
+        let err_io = wallet
+            .build_and_sign_tx(&small_only, recipient, 105_000_000, 100_000)
+            .unwrap_err();
+        assert!(err_io.to_string().contains("MAX_TX_IO"));
+        assert_eq!(wallet.next_index, idx_before_limit_err);
+
+        // 4. Exceeding MAX_TX_SIZE via >386 distinct signing addresses fails before signing/mutation.
+        // Construct keys directly via derive_key_at? We only need 400 keys — derive_key_at is fast enough,
+        // or populate dummy KeyRecords (we never reach SQIsign signing because size check rejects first!).
+        let mut many_addr_wallet = Wallet::default();
+        let mut many_utxos = Vec::new();
+        for i in 0..400u64 {
+            let mut addr_hash = [0u8; 32];
+            addr_hash[0..8].copy_from_slice(&i.to_le_bytes());
+            many_addr_wallet.keys.push(KeyRecord {
+                index: None,
+                address: format_address(ADDR_VERSION_SQISIGN_L1, &addr_hash),
+                addr_hash_hex: hex::encode(addr_hash),
+                pubkey_hex: hex::encode([0u8; PK_LEN]),
+                secret_key_hex: String::new(),
+            });
+            many_utxos.push((
+                OutPoint {
+                    height: 100 + i,
+                    tx_index: 0,
+                    out_index: 0,
+                },
+                make_utxo(addr_hash, DUST_FLOOR, 1),
+            ));
+        }
+        let err_sz = many_addr_wallet
+            .build_and_sign_tx(&many_utxos, recipient, 39_000_000, 100_000)
+            .unwrap_err();
+        assert!(err_sz.to_string().contains("MAX_TX_SIZE"));
+        assert_eq!(many_addr_wallet.keys.len(), 400);
     }
 }

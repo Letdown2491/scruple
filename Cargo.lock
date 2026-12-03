@@ -2413,6 +2413,7 @@ dependencies = [
  "eframe",
  "hex",
  "scruple",
+ "zeroize",
 ]
 
 [[package]]

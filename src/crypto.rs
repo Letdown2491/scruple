@@ -56,11 +56,20 @@ pub fn parse_address(s: &str) -> Result<(u8, Hash32), String> {
     let ver_str = prefix
         .strip_prefix("xsl")
         .ok_or_else(|| "address prefix must start with 'xsl'".to_string())?;
+    if ver_str.is_empty()
+        || !ver_str.bytes().all(|b| b.is_ascii_digit())
+        || (ver_str.len() > 1 && ver_str.starts_with('0'))
+    {
+        return Err("invalid address version number".to_string());
+    }
     let version: u8 = ver_str
         .parse()
         .map_err(|_| "invalid address version number".to_string())?;
     if version != ADDR_VERSION_SQISIGN_L1 {
         return Err(format!("unsupported address version {version}"));
+    }
+    if hex_part.len() != HASH_LEN * 2 {
+        return Err("address hash must be 64 hex chars (32 bytes)".to_string());
     }
     let raw = hex::decode(hex_part).map_err(|e| format!("invalid hex in address: {e}"))?;
     let hash: Hash32 = raw
@@ -104,7 +113,8 @@ pub fn generate_keypair() -> ([u8; PK_LEN], Vec<u8>) {
         .as_slice()
         .try_into()
         .expect("83-byte Level1 pk");
-    let sk_bytes = sk.to_bytes().to_vec();
+    let mut sk_zero = sk.to_bytes();
+    let sk_bytes = std::mem::take(&mut *sk_zero);
     (pk_arr, sk_bytes)
 }
 
@@ -122,7 +132,8 @@ pub fn generate_keypair_from_seed(mut seed: [u8; 32]) -> ([u8; PK_LEN], Vec<u8>)
         .as_slice()
         .try_into()
         .expect("83-byte Level1 pk");
-    let sk_bytes = sk.to_bytes().to_vec();
+    let mut sk_zero = sk.to_bytes();
+    let sk_bytes = std::mem::take(&mut *sk_zero);
     (pk_arr, sk_bytes)
 }
 
@@ -217,5 +228,48 @@ mod tests {
         assert_eq!(c0_first, c0_second);
         assert_ne!(c0_first, c1);
         assert_ne!(c0_first, c0_other_master);
+    }
+
+    #[test]
+    fn parse_address_rejects_noncanonical_variants() {
+        let valid_hash = [0x12u8; 32];
+        let valid = format_address(ADDR_VERSION_SQISIGN_L1, &valid_hash);
+        assert_eq!(parse_address(&valid).unwrap(), (1, valid_hash));
+
+        let hex64 = hex::encode(valid_hash);
+        assert!(parse_address(&format!("xsl+1:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl01:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl 1:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl2:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl1:{}", &hex64[..62])).is_err());
+        assert!(parse_address(&format!("xsl1:{hex64}00")).is_err());
+        assert!(parse_address("btc1:abcd").is_err());
+    }
+
+    #[test]
+    fn sqisign_rejects_malformed_encodings() {
+        let (pk, sk) = generate_keypair();
+        let msg = b"strict encoding test";
+        let sig = sign_message(&sk, msg).expect("sign");
+        verify_signature(&pk, msg, &sig).expect("valid sig");
+
+        // All-0xff pk exceeds Fp modulus -> InvalidPublicKey.
+        assert!(matches!(
+            verify_signature(&[0xffu8; PK_LEN], msg, &sig),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+
+        // Corrupt compressed signature bits field (upper 4 bits must be zero) -> InvalidSignatureEncoding.
+        let mut bad_bits = sig;
+        bad_bits[SIG_LEN - 3] |= 0x80;
+        assert!(matches!(
+            verify_signature(&pk, msg, &bad_bits),
+            Err(CryptoError::InvalidSignatureEncoding)
+        ));
+
+        // Flipping a bit in challenge/matrix fails verification.
+        let mut tampered_sig = sig;
+        tampered_sig[SIG_LEN - 4] ^= 0x01;
+        assert!(verify_signature(&pk, msg, &tampered_sig).is_err());
     }
 }

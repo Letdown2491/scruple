@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{parse_address, Hash32};
 use crate::p2p::NodeContext;
-use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE};
+use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
 use crate::pow::{RandomXMiner, RandomXMode};
 use crate::types::{Block, OutPoint, Transaction, Utxo};
 
@@ -121,7 +121,8 @@ pub struct AddressHistoryEntry {
 // Cookie authentication helpers
 // ---------------------------------------------------------------------------
 
-/// Generate a fresh random 32-byte hex `.cookie` file in `data_dir` (Unix mode 0600).
+/// Generate a fresh random 32-byte hex `.cookie` file in `data_dir` (Unix mode 0600)
+/// atomically via a private temp file + rename so permissions are never wider than 0600.
 pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
     fs::create_dir_all(data_dir)?;
     let mut bytes = [0u8; 32];
@@ -129,22 +130,33 @@ pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
     let cookie = hex::encode(bytes);
     let path = data_dir.join(RPC_COOKIE_FILENAME);
 
+    let mut suffix = [0u8; 8];
+    OsRng.fill_bytes(&mut suffix);
+    let tmp_path = data_dir.join(format!(".cookie.tmp.{}", hex::encode(suffix)));
+
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.open(&path)?;
-    file.write_all(cookie.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(cookie.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
     Ok(cookie)
@@ -275,6 +287,11 @@ pub fn start_rpc_with_addr(
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
+    if !local_addr.ip().is_loopback() {
+        eprintln!(
+            "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep .cookie secret!"
+        );
+    }
     eprintln!(
         "[rpc] listening on http://{local_addr} (cookie auth: {})",
         data_dir.join(RPC_COOKIE_FILENAME).display()
@@ -282,6 +299,7 @@ pub fn start_rpc_with_addr(
 
     let expected_cookie = Arc::new(cookie.clone());
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let mine_lock = Arc::new(std::sync::Mutex::new(()));
 
     thread::spawn(move || {
         while !ctx.is_shutdown() {
@@ -307,8 +325,9 @@ pub fn start_rpc_with_addr(
                     let req_ctx = Arc::clone(&ctx);
                     let req_cookie = Arc::clone(&expected_cookie);
                     let counter = Arc::clone(&active_conns);
+                    let req_mine_lock = Arc::clone(&mine_lock);
                     thread::spawn(move || {
-                        let _ = handle_http(req_ctx, stream, &req_cookie);
+                        let _ = handle_http(req_ctx, stream, &req_cookie, &req_mine_lock);
                         counter.fetch_sub(1, Ordering::AcqRel);
                     });
                 }
@@ -424,78 +443,17 @@ fn handle_http(
     ctx: Arc<NodeContext>,
     mut stream: TcpStream,
     expected_cookie: &str,
+    mine_lock: &std::sync::Mutex<()>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(RPC_READ_TIMEOUT))?;
     stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT))?;
     let deadline = Instant::now() + RPC_REQUEST_DEADLINE;
     let mut reader = BufReader::new(stream.try_clone()?);
 
-    let parsed = parse_http_request(&mut reader, deadline);
-    let (header_cookie, auth_header, body) = match parsed {
+    let parsed = parse_http_headers(&mut reader, deadline);
+    let (header_cookie, auth_header, content_len) = match parsed {
         Ok(v) => v,
-        Err(HttpParseError::Timeout) => {
-            return write_http_json(
-                &mut stream,
-                "408 Request Timeout",
-                None,
-                &RpcResponse {
-                    ok: false,
-                    result: None,
-                    error: Some("request timed out".into()),
-                },
-            );
-        }
-        Err(HttpParseError::HeaderTooLarge | HttpParseError::TooManyHeaders) => {
-            return write_http_json(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                None,
-                &RpcResponse {
-                    ok: false,
-                    result: None,
-                    error: Some("HTTP headers exceed size limit".into()),
-                },
-            );
-        }
-        Err(HttpParseError::PayloadTooLarge) => {
-            return write_http_json(
-                &mut stream,
-                "413 Payload Too Large",
-                None,
-                &RpcResponse {
-                    ok: false,
-                    result: None,
-                    error: Some(format!(
-                        "RPC request body exceeds limit ({MAX_RPC_BODY_LEN} bytes)"
-                    )),
-                },
-            );
-        }
-        Err(HttpParseError::MethodNotAllowed) => {
-            return write_http_json(
-                &mut stream,
-                "405 Method Not Allowed",
-                Some("Allow: POST\r\n"),
-                &RpcResponse {
-                    ok: false,
-                    result: None,
-                    error: Some("only POST is allowed".into()),
-                },
-            );
-        }
-        Err(HttpParseError::BadRequest(msg)) => {
-            return write_http_json(
-                &mut stream,
-                "400 Bad Request",
-                None,
-                &RpcResponse {
-                    ok: false,
-                    result: None,
-                    error: Some(msg.into()),
-                },
-            );
-        }
-        Err(HttpParseError::Io(e)) => return Err(e),
+        Err(err) => return write_http_parse_error(&mut stream, err),
     };
 
     if !verify_auth(
@@ -515,8 +473,15 @@ fn handle_http(
         );
     }
 
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        if let Err(err) = read_exact_with_deadline(&mut reader, &mut body, deadline) {
+            return write_http_parse_error(&mut stream, err);
+        }
+    }
+
     let resp = match serde_json::from_slice::<RpcRequest>(&body) {
-        Ok(req) => dispatch_rpc(&ctx, req),
+        Ok(req) => dispatch_rpc(&ctx, req, mine_lock),
         Err(e) => RpcResponse {
             ok: false,
             result: None,
@@ -527,13 +492,71 @@ fn handle_http(
     write_http_json(&mut stream, "200 OK", None, &resp)
 }
 
-fn parse_http_request<R: BufRead>(
+fn write_http_parse_error(stream: &mut TcpStream, err: HttpParseError) -> std::io::Result<()> {
+    match err {
+        HttpParseError::Timeout => write_http_json(
+            stream,
+            "408 Request Timeout",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some("request timed out".into()),
+            },
+        ),
+        HttpParseError::HeaderTooLarge | HttpParseError::TooManyHeaders => write_http_json(
+            stream,
+            "431 Request Header Fields Too Large",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some("HTTP headers exceed size limit".into()),
+            },
+        ),
+        HttpParseError::PayloadTooLarge => write_http_json(
+            stream,
+            "413 Payload Too Large",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some(format!(
+                    "RPC request body exceeds limit ({MAX_RPC_BODY_LEN} bytes)"
+                )),
+            },
+        ),
+        HttpParseError::MethodNotAllowed => write_http_json(
+            stream,
+            "405 Method Not Allowed",
+            Some("Allow: POST\r\n"),
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some("only POST is allowed".into()),
+            },
+        ),
+        HttpParseError::BadRequest(msg) => write_http_json(
+            stream,
+            "400 Bad Request",
+            None,
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some(msg.into()),
+            },
+        ),
+        HttpParseError::Io(e) => Err(e),
+    }
+}
+
+fn parse_http_headers<R: BufRead>(
     reader: &mut R,
     deadline: Instant,
-) -> Result<(Option<String>, Option<String>, Vec<u8>), HttpParseError> {
+) -> Result<(Option<String>, Option<String>, usize), HttpParseError> {
     let request_line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
-    if request_line.is_empty() {
-        return Err(HttpParseError::BadRequest("empty HTTP request"));
+    if request_line.is_empty() || !request_line.ends_with('\n') {
+        return Err(HttpParseError::BadRequest("malformed or incomplete HTTP request line"));
     }
     let mut parts = request_line.split_whitespace();
     let method = parts
@@ -542,9 +565,12 @@ fn parse_http_request<R: BufRead>(
     let _path = parts
         .next()
         .ok_or(HttpParseError::BadRequest("malformed HTTP request line"))?;
-    let _version = parts
+    let version = parts
         .next()
         .ok_or(HttpParseError::BadRequest("malformed HTTP request line"))?;
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err(HttpParseError::BadRequest("malformed HTTP request line"));
+    }
     if !method.eq_ignore_ascii_case("POST") {
         return Err(HttpParseError::MethodNotAllowed);
     }
@@ -555,7 +581,10 @@ fn parse_http_request<R: BufRead>(
 
     for i in 0..=MAX_RPC_HEADER_LINES {
         let line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
-        if line.is_empty() || line == "\r\n" || line == "\n" {
+        if line.is_empty() || !line.ends_with('\n') {
+            return Err(HttpParseError::BadRequest("unexpected EOF in HTTP headers"));
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if i == MAX_RPC_HEADER_LINES {
@@ -567,9 +596,15 @@ fn parse_http_request<R: BufRead>(
         let key = k.trim();
         let val = v.trim();
         if key.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(HttpParseError::BadRequest("duplicate Content-Length header"));
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpParseError::BadRequest("invalid Content-Length"));
+            }
             let parsed = val
                 .parse::<usize>()
-                .map_err(|_| HttpParseError::BadRequest("invalid Content-Length"))?;
+                .map_err(|_| HttpParseError::PayloadTooLarge)?;
             if parsed > MAX_RPC_BODY_LEN {
                 return Err(HttpParseError::PayloadTooLarge);
             }
@@ -585,13 +620,7 @@ fn parse_http_request<R: BufRead>(
         }
     }
 
-    let len = content_length.unwrap_or(0);
-    let mut body = vec![0u8; len];
-    if len > 0 {
-        read_exact_with_deadline(reader, &mut body, deadline)?;
-    }
-
-    Ok((header_cookie, auth_header, body))
+    Ok((header_cookie, auth_header, content_length.unwrap_or(0)))
 }
 
 // ---------------------------------------------------------------------------
@@ -647,14 +676,14 @@ fn build_address_history(
             let mut all_inputs_resolved = true;
 
             for op in &tx.inputs {
-                match outpoint_map.get(op) {
+                match outpoint_map.remove(op) {
                     Some((addr_hash, amount, _)) => {
-                        input_total = input_total.saturating_add(*amount);
-                        if wanted.contains(addr_hash) {
+                        input_total = input_total.saturating_add(amount);
+                        if wanted.contains(&addr_hash) {
                             wallet_inputs.push(HistoryInput {
                                 outpoint: *op,
                                 addr_hash: hex::encode(addr_hash),
-                                amount: *amount,
+                                amount,
                             });
                         }
                     }
@@ -702,8 +731,11 @@ fn build_address_history(
 
             if let Some(direction) = direction {
                 let amount: i64 = match direction {
-                    "mined" | "received" => wallet_out_sum as i64,
-                    _ => wallet_out_sum as i64 - wallet_in_sum as i64,
+                    "mined" | "received" => {
+                        i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
+                    }
+                    _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
                 };
                 let fee = if coinbase || !all_inputs_resolved {
                     0
@@ -803,8 +835,9 @@ fn build_address_history(
 
             if let Some(direction) = direction {
                 let amount: i64 = match direction {
-                    "received" => wallet_out_sum as i64,
-                    _ => wallet_out_sum as i64 - wallet_in_sum as i64,
+                    "received" => i64::try_from(wallet_out_sum).unwrap_or(i64::MAX),
+                    _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
+                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
                 };
                 let fee = if !all_inputs_resolved {
                     0
@@ -840,7 +873,39 @@ fn build_address_history(
     Ok(entries)
 }
 
-fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
+fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash32>>, String> {
+    let Some(val) = params.get("addr_hashes") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "'addr_hashes' must be an array of 64-char hex strings".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "'addr_hashes' entries must be hex strings".to_string())?;
+        let raw = hex::decode(s)
+            .map_err(|e| format!("invalid hex in 'addr_hashes': {e}"))?;
+        let hash: Hash32 = raw
+            .try_into()
+            .map_err(|_| "'addr_hashes' entries must be 32 bytes (64 hex chars)".to_string())?;
+        out.push(hash);
+    }
+    Ok(Some(out))
+}
+
+fn dispatch_rpc(
+    ctx: &Arc<NodeContext>,
+    req: RpcRequest,
+    mine_lock: &std::sync::Mutex<()>,
+) -> RpcResponse {
+    if !req.params.is_object() && !req.params.is_null() {
+        return err_resp("'params' must be a JSON object");
+    }
     match req.method.as_str() {
         "info" => {
             let peers = ctx.peer_list();
@@ -874,16 +939,16 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
         }
 
         "utxos" => {
-            let addrs: Vec<String> = req
-                .params
-                .get("addr_hashes")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let filter: Vec<Hash32> = addrs
-                .iter()
-                .filter_map(|h| hex::decode(h).ok())
-                .filter_map(|b| b.try_into().ok())
-                .collect();
+            let filter = match parse_addr_hash_filter(&req.params) {
+                Ok(Some(v)) => {
+                    if v.is_empty() {
+                        return ok_resp(serde_json::json!([]));
+                    }
+                    v
+                }
+                Ok(None) => Vec::new(),
+                Err(e) => return err_resp(e),
+            };
             let c = ctx.chain.lock().unwrap();
             let next_h = c.height() + 1;
             let maturity = c.params.coinbase_maturity;
@@ -900,6 +965,25 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
                 })
                 .collect();
             ok_resp(serde_json::to_value(list).unwrap())
+        }
+
+        "address_history" => {
+            let filter = match parse_addr_hash_filter(&req.params) {
+                Ok(Some(v)) => v,
+                Ok(None) => Vec::new(),
+                Err(e) => return err_resp(e),
+            };
+            let include_mempool = match req.params.get("include_mempool") {
+                None | Some(serde_json::Value::Null) => true,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return err_resp("'include_mempool' must be a boolean"),
+                },
+            };
+            match build_address_history(ctx, &filter, include_mempool) {
+                Ok(entries) => ok_resp(serde_json::to_value(entries).unwrap()),
+                Err(e) => err_resp(e),
+            }
         }
 
         "mempool" => {
@@ -927,8 +1011,20 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
         }
 
         "get_block" => {
-            let height_param = req.params.get("height").and_then(|v| v.as_u64());
-            let hash_param = req.params.get("hash").and_then(|v| v.as_str());
+            let height_param = match req.params.get("height") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(h) => Some(h),
+                    None => return err_resp("'height' must be a non-negative integer"),
+                },
+            };
+            let hash_param = match req.params.get("hash") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s),
+                    None => return err_resp("'hash' must be a 64-char hex string"),
+                },
+            };
 
             let c = ctx.chain.lock().unwrap();
             let (block, resolved_height) = if let Some(h) = height_param {
@@ -1018,6 +1114,13 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
                 Some(s) => s,
                 None => return err_resp("missing block_hex"),
             };
+            if block_hex.len() > MAX_BLOCK_SIZE * 2 {
+                return err_resp(format!(
+                    "block_hex exceeds 1 MB hard limit ({} > {})",
+                    block_hex.len(),
+                    MAX_BLOCK_SIZE * 2
+                ));
+            }
             let raw = match hex::decode(block_hex) {
                 Ok(b) => b,
                 Err(e) => return err_resp(format!("bad block hex: {e}")),
@@ -1052,10 +1155,21 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
                 Some(s) => s,
                 None => return err_resp("missing tx_hex"),
             };
+            if tx_hex.len() > MAX_TX_SIZE * 2 {
+                return err_resp(format!(
+                    "tx_hex exceeds MAX_TX_SIZE ({MAX_TX_SIZE} bytes)"
+                ));
+            }
             let raw = match hex::decode(tx_hex) {
                 Ok(b) => b,
                 Err(e) => return err_resp(format!("bad tx hex: {e}")),
             };
+            if raw.len() > MAX_TX_SIZE {
+                return err_resp(format!(
+                    "tx exceeds MAX_TX_SIZE ({} > {MAX_TX_SIZE})",
+                    raw.len()
+                ));
+            }
             let tx = match Transaction::from_bytes(&raw) {
                 Ok(t) => t,
                 Err(e) => return err_resp(format!("decode tx failed: {e}")),
@@ -1084,23 +1198,30 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
-            let count = req
-                .params
-                .get("blocks")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .clamp(1, 100);
-            let threads = req
-                .params
-                .get("threads")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1)
-                .clamp(1, 64) as usize;
-            let full_mem = req
-                .params
-                .get("full_mem")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let count = match req.params.get("blocks") {
+                None | Some(serde_json::Value::Null) => 1u64,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=100).contains(&n) => n,
+                    _ => return err_resp("'blocks' must be an integer between 1 and 100"),
+                },
+            };
+            let threads = match req.params.get("threads") {
+                None | Some(serde_json::Value::Null) => 1usize,
+                Some(v) => match v.as_u64() {
+                    Some(n) if (1..=64).contains(&n) => n as usize,
+                    _ => return err_resp("'threads' must be an integer between 1 and 64"),
+                },
+            };
+            let full_mem = match req.params.get("full_mem") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return err_resp("'full_mem' must be a boolean"),
+                },
+            };
+            let Ok(_mine_guard) = mine_lock.try_lock() else {
+                return err_resp("another RPC mine operation is already in progress");
+            };
             let mode = if full_mem {
                 RandomXMode::FullMemory
             } else {
@@ -1110,18 +1231,37 @@ fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
             let mut miner = RandomXMiner::new(mode);
             let mut mined = Vec::new();
             for _ in 0..count {
+                if ctx.is_shutdown() {
+                    return err_resp("node is shutting down");
+                }
                 // Build template under short lock, search nonce across worker threads without holding chain lock.
                 let (mut block, seed, _next_h) =
                     ctx.chain.lock().unwrap().build_block_template(reward_hash);
                 let cancel = Arc::new(AtomicBool::new(false));
+                let watcher_done = Arc::new(AtomicBool::new(false));
+                let w_ctx = Arc::clone(ctx);
+                let w_cancel = Arc::clone(&cancel);
+                let w_done = Arc::clone(&watcher_done);
+                let watcher = thread::spawn(move || {
+                    while !w_done.load(Ordering::Relaxed) {
+                        if w_ctx.is_shutdown() {
+                            w_cancel.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                });
                 let hash_counter = Arc::new(AtomicU64::new(0));
-                let solved = match miner.mine_header(
+                let solved_res = miner.mine_header(
                     seed,
                     block.header.clone(),
                     threads,
                     Arc::clone(&cancel),
                     Arc::clone(&hash_counter),
-                ) {
+                );
+                watcher_done.store(true, Ordering::Relaxed);
+                let _ = watcher.join();
+                let solved = match solved_res {
                     Ok(Some((hdr, _hash))) => hdr,
                     Ok(None) => return err_resp("mining cancelled"),
                     Err(e) => return err_resp(e.to_string()),
@@ -1442,6 +1582,147 @@ mod tests {
         )
         .unwrap();
         assert_eq!(by_hash["height"], 1);
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_parsing_early_auth_and_cookie_perms_atomic() {
+        let dir = temp_dir("http_hardening");
+        // Pre-create a permissive 0644 .cookie file; generate_rpc_cookie must replace it atomically with 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cookie_path = dir.join(RPC_COOKIE_FILENAME);
+            fs::write(&cookie_path, "stale\n").unwrap();
+            fs::set_permissions(&cookie_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(RPC_COOKIE_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 1) Unauthenticated request declaring large Content-Length must immediately get 401
+        //    without waiting for or reading the body.
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req1 = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n"
+        );
+        s1.write_all(req1.as_bytes()).unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).unwrap();
+        assert!(resp1.starts_with("HTTP/1.1 401"), "resp1={resp1}");
+
+        // 2) Signed Content-Length (+10) must be rejected with 400.
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        let req2 = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: +10\r\nConnection: close\r\n\r\n0123456789"
+        );
+        s2.write_all(req2.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 400"), "resp2={resp2}");
+
+        // 3) Duplicate Content-Length headers must be rejected with 400.
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        let req3 = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{{}}"
+        );
+        s3.write_all(req3.as_bytes()).unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.starts_with("HTTP/1.1 400"), "resp3={resp3}");
+
+        // 4) Truncated headers (EOF before blank line) must return 400, not proceed.
+        let mut s4 = TcpStream::connect(addr).unwrap();
+        let req4 = format!("POST / HTTP/1.1\r\nX-Scruple-Cookie: {cookie}\r\n");
+        s4.write_all(req4.as_bytes()).unwrap();
+        s4.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut resp4 = String::new();
+        s4.read_to_string(&mut resp4).unwrap();
+        assert!(resp4.starts_with("HTTP/1.1 400"), "resp4={resp4}");
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_param_validation_prevents_utxo_dump_and_bad_types() {
+        let dir = temp_dir("json_validation");
+        let mut chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let mut pow = crate::pow::RandomXEngine::new();
+        chain.mine_one_block([0x11; 32], &mut pow).unwrap();
+        assert_eq!(chain.utxo_count(), 1);
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        // Invalid hex in addr_hashes must error rather than falling back to dumping all UTXOs.
+        let err = call_rpc(
+            &addr_str,
+            "utxos",
+            serde_json::json!({ "addr_hashes": ["not_hex"] }),
+            Some(&cookie),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid hex"), "err={err}");
+
+        // Explicit empty addr_hashes array returns empty [], NOT all UTXOs.
+        let empty = call_rpc(
+            &addr_str,
+            "utxos",
+            serde_json::json!({ "addr_hashes": [] }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(empty.as_array().unwrap().len(), 0);
+
+        // Invalid types in address_history, get_block, and mine are rejected cleanly.
+        assert!(call_rpc(
+            &addr_str,
+            "address_history",
+            serde_json::json!({ "addr_hashes": ["bad"] }),
+            Some(&cookie),
+        )
+        .is_err());
+
+        assert!(call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "height": -1 }),
+            Some(&cookie),
+        )
+        .is_err());
+
+        let reward_addr = format!("xsl1:{}", hex::encode([0x42u8; 32]));
+        assert!(call_rpc(
+            &addr_str,
+            "mine",
+            serde_json::json!({ "address": reward_addr, "blocks": 0 }),
+            Some(&cookie),
+        )
+        .is_err());
+        assert!(call_rpc(
+            &addr_str,
+            "mine",
+            serde_json::json!({ "address": reward_addr, "threads": "two" }),
+            Some(&cookie),
+        )
+        .is_err());
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
