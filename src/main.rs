@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -9,15 +11,53 @@ use clap::{Parser, Subcommand};
 
 use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState};
 use scruple::crypto::{parse_address, Hash32};
-use scruple::p2p::{start_p2p, NodeContext};
+use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
 use scruple::params::{Network, NetworkParams, GRAINS_PER_SCRUPLE, SYMBOL, TICKER};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    call_rpc, read_rpc_cookie, start_rpc, ChainInfo, SpendableUtxo, RPC_COOKIE_FILENAME,
+    call_rpc, read_rpc_cookie, run_continuous_miner, start_rpc, ChainInfo, ContinuousMineConfig,
+    SpendableUtxo, RPC_COOKIE_FILENAME,
 };
 use scruple::types::OutPoint;
 use scruple::wallet::{Wallet, WalletError, DEFAULT_GAP_LIMIT};
 use zeroize::Zeroizing;
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn handle_stop(_sig: i32) {
+        STOP_REQUESTED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install_stop_handlers() {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        unsafe {
+            signal(SIGINT, handle_stop);
+            signal(SIGTERM, handle_stop);
+        }
+    }
+
+    pub fn stop_requested() -> bool {
+        STOP_REQUESTED.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    pub fn install_stop_handlers() {}
+    pub fn stop_requested() -> bool {
+        false
+    }
+}
 
 /// Environment variable consulted for the wallet passphrase when `--passphrase` is omitted
 /// (keeps the secret out of `ps` output and shell history).
@@ -47,21 +87,29 @@ enum Commands {
     },
     /// Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
     Node {
-        /// mainnet refuses to start on the all-zero placeholder anchor; use devnet for local testing
+        /// mainnet refuses to start on the all-zero placeholder anchor; use testnet or devnet for testing
         #[arg(long, default_value = "mainnet")]
         network: Network,
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
-        #[arg(long, default_value = "127.0.0.1:18333")]
-        p2p: String,
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
-        /// Initial peer addresses (repeatable)
+        /// TCP P2P bind address (defaults to 127.0.0.1:<network default_p2p_port>, e.g. 18333 mainnet/devnet, 28333 testnet)
+        #[arg(long)]
+        p2p: Option<String>,
+        /// HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>, e.g. 18332 mainnet/devnet, 28332 testnet)
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Public reachable host:port advertised in P2P HELLO instead of --p2p (recommended when binding 0.0.0.0)
+        #[arg(long)]
+        external_addr: Option<String>,
+        /// Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
         #[arg(long = "peer")]
         peers: Vec<String>,
-        /// Seed peer addresses for bootstrapping (repeatable, host:port)
+        /// Extra DNS/bootstrap seed addresses (repeatable, host:port)
         #[arg(long = "seed")]
         seeds: Vec<String>,
+        /// Disable built-in network DNS seed resolution (useful for isolated LAN or offline clusters)
+        #[arg(long, default_value_t = false)]
+        no_dns_seeds: bool,
         /// Optional block pruning: keep only the most recent N (>= 288) full blocks (retains all headers & UTXOs)
         #[arg(long)]
         prune: Option<u64>,
@@ -119,9 +167,12 @@ enum Commands {
         /// Explicit xsl1:... reward address (overrides --wallet)
         #[arg(long)]
         to: Option<String>,
-        /// Number of blocks to mine
-        #[arg(long, default_value_t = 1)]
-        blocks: u64,
+        /// Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
+        #[arg(long)]
+        blocks: Option<u64>,
+        /// Run a continuous local multi-threaded RandomX solo miner (get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
+        #[arg(long, default_value_t = false)]
+        continuous: bool,
         /// Number of CPU worker threads for RandomX mining
         #[arg(long, default_value_t = 1)]
         threads: usize,
@@ -343,7 +394,13 @@ fn build_network_params(
     nostr_anchor: Option<&str>,
     genesis_time: Option<u64>,
 ) -> Result<NetworkParams, String> {
-    let mut params = match nostr_anchor {
+    if nostr_anchor.is_none() && genesis_time.is_some() {
+        return Err(
+            "--genesis-time / --timestamp requires --nostr-anchor / --nostr-event (refusing to silently override the network genesis timestamp)"
+                .into(),
+        );
+    }
+    let params = match nostr_anchor {
         Some(anchor_hex) => {
             // On mainnet the anchor and its announcement timestamp jointly define genesis; silently
             // falling back to the compiled-in timestamp would fork the node off the real chain.
@@ -358,9 +415,6 @@ fn build_network_params(
         }
         None => NetworkParams::for_network(network),
     };
-    if let Some(ts) = genesis_time {
-        params.genesis_timestamp = ts;
-    }
     Ok(params)
 }
 
@@ -369,10 +423,41 @@ fn ensure_launchable(params: &NetworkParams) -> Result<(), String> {
     if params.is_placeholder_anchor() {
         return Err("refusing to start mainnet on the pre-launch placeholder genesis anchor: pass \
              --nostr-anchor <64-hex event id> --genesis-time <unix ts> from the published Nostr \
-             launch note (verify with `scruple genesis` first), or use --network devnet for local testing"
+             launch note (verify with `scruple genesis` first), or use --network testnet / --network devnet"
             .into());
     }
     Ok(())
+}
+
+fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams) -> String {
+    arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_p2p_port))
+}
+
+fn resolve_rpc_addr(arg: Option<String>, params: &NetworkParams) -> String {
+    arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_rpc_port))
+}
+
+fn collect_dns_seeds(
+    cli_seeds: Vec<String>,
+    params: &NetworkParams,
+    no_dns_seeds: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for s in cli_seeds {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+        }
+    }
+    if !no_dns_seeds {
+        for &seed in params.default_dns_seeds {
+            if seen.insert(seed.to_string()) {
+                out.push(seed.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn check_prune(prune: Option<u64>) -> Result<(), String> {
@@ -700,8 +785,10 @@ fn run() -> Result<(), String> {
             data_dir,
             p2p,
             rpc,
+            external_addr,
             peers,
             seeds,
+            no_dns_seeds,
             prune,
             txindex,
             nostr_anchor,
@@ -712,6 +799,8 @@ fn run() -> Result<(), String> {
                 build_network_params(network, nostr_anchor.as_deref(), genesis_time)?;
             ensure_launchable(&params)?;
             check_storage_flags(prune, txindex)?;
+            let p2p = resolve_p2p_addr(p2p, &params);
+            let rpc = resolve_rpc_addr(rpc, &params);
             let mut pow = RandomXEngine::new();
             let chain = ChainState::open_with_config(
                 params,
@@ -737,13 +826,14 @@ fn run() -> Result<(), String> {
             );
 
             let mut initial_peers = Vec::new();
-            let mut seen = HashSet::new();
-            for p in peers.into_iter().chain(seeds.into_iter()) {
+            let mut seen_peers = HashSet::new();
+            for p in peers {
                 let trimmed = p.trim().to_string();
-                if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                if !trimmed.is_empty() && seen_peers.insert(trimmed.clone()) {
                     initial_peers.push(trimmed);
                 }
             }
+            let dns_seeds = collect_dns_seeds(seeds, &params, no_dns_seeds);
 
             if let Ok(addr) = rpc.parse::<std::net::SocketAddr>() {
                 if !addr.ip().is_loopback() {
@@ -752,7 +842,16 @@ fn run() -> Result<(), String> {
                     );
                 }
             }
-            let ctx = NodeContext::new(chain, p2p, initial_peers);
+            let ctx = NodeContext::new_with_config(
+                chain,
+                NodeContextConfig {
+                    listen_addr: p2p,
+                    initial_peers,
+                    external_addr,
+                    dns_seeds,
+                    peers_file: Some(data_dir.join(PEERS_FILENAME)),
+                },
+            );
             start_p2p(ctx.clone()).map_err(|e| e.to_string())?;
             let cookie = match start_rpc(ctx.clone(), rpc, &data_dir) {
                 Ok(c) => c,
@@ -775,9 +874,12 @@ fn run() -> Result<(), String> {
                     );
                 }
             }
-            loop {
-                thread::sleep(Duration::from_secs(60));
+            signals::install_stop_handlers();
+            while !signals::stop_requested() {
+                thread::sleep(Duration::from_millis(200));
             }
+            eprintln!("[node] shutdown signal received; saving peers and stopping...");
+            ctx.shutdown();
         }
         Commands::Genesis {
             network,
@@ -844,6 +946,7 @@ fn run() -> Result<(), String> {
             passphrase,
             to,
             blocks,
+            continuous,
             threads,
             full_mem,
         } => {
@@ -858,6 +961,13 @@ fn run() -> Result<(), String> {
                     let mnemonic = Zeroizing::new(mnemonic);
                     w.save_with_passphrase(&path, pass_str(&passphrase))
                         .map_err(|e| e.to_string())?;
+                    if passphrase.is_none() {
+                        eprintln!(
+                            "[warn] auto-created UNENCRYPTED mining wallet at {} (mode 0600); for encrypted storage create one first with `scruple wallet new --wallet {} --encrypt` or set ${PASSPHRASE_ENV}",
+                            path.display(),
+                            path.display()
+                        );
+                    }
                     println!("Created new HD mining wallet in {}:", path.display());
                     print_mnemonic_backup(&mnemonic);
                     println!("Mining to address [0]: {}", w.keys[0].address);
@@ -876,18 +986,60 @@ fn run() -> Result<(), String> {
                 }
             };
             let thread_count = threads.max(1);
-            let res = call_rpc(
-                &rpc,
-                "mine",
-                serde_json::json!({
-                    "address": address,
-                    "blocks": blocks,
-                    "threads": thread_count,
-                    "full_mem": full_mem,
-                }),
-                Some(&rpc_cookie),
-            )?;
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            if continuous {
+                signals::install_stop_handlers();
+                let stop = Arc::new(AtomicBool::new(false));
+                let bridge_done = Arc::new(AtomicBool::new(false));
+                let stop_bridge = {
+                    let stop_b = Arc::clone(&stop);
+                    let done_b = Arc::clone(&bridge_done);
+                    thread::spawn(move || {
+                        while !done_b.load(Ordering::Relaxed) {
+                            if signals::stop_requested() {
+                                stop_b.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    })
+                };
+                let cfg = ContinuousMineConfig {
+                    rpc_addr: rpc,
+                    cookie: Some(rpc_cookie),
+                    reward_address: address,
+                    threads: thread_count,
+                    full_mem,
+                    max_blocks: blocks,
+                    poll_interval: Duration::from_secs(2),
+                    stats_interval: Duration::from_secs(5),
+                };
+                let res = run_continuous_miner(&cfg, stop);
+                bridge_done.store(true, Ordering::SeqCst);
+                let _ = stop_bridge.join();
+                let stats = res?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "blocks_found": stats.blocks_found,
+                        "total_hashes": stats.total_hashes,
+                        "stale_restarts": stats.stale_restarts,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                let res = call_rpc(
+                    &rpc,
+                    "mine",
+                    serde_json::json!({
+                        "address": address,
+                        "blocks": blocks.unwrap_or(1),
+                        "threads": thread_count,
+                        "full_mem": full_mem,
+                    }),
+                    Some(&rpc_cookie),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            }
         }
         Commands::Balance {
             rpc,
@@ -993,20 +1145,33 @@ fn run() -> Result<(), String> {
                 .build_and_sign_tx(&mature, recipient_hash, amount_grains, fee_grains)
                 .map_err(|e| e.to_string())?;
 
+            // Persist pending spend & derived change key BEFORE broadcasting so a crash
+            // right after broadcast cannot lose the double-spend lock; roll back on RPC error.
+            let prev_pending = w.pending_spent.clone();
+            let prev_history_len = w.tx_history.len();
+            w.record_pending_tx(&tx, recipient_hash, amount_grains, fee_grains);
+            w.save_with_passphrase(&wallet, pass_str(&save_pass)).map_err(|e| {
+                format!("failed to persist pending spend to wallet before broadcast: {e}")
+            })?;
+
             let raw = tx.to_bytes();
-            let res = call_rpc(
+            let res = match call_rpc(
                 &rpc,
                 "submit_tx",
                 serde_json::json!({ "tx_hex": hex::encode(&raw) }),
                 Some(&rpc_cookie),
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    w.pending_spent = prev_pending;
+                    w.tx_history.truncate(prev_history_len);
+                    let _ = w.save_with_passphrase(&wallet, pass_str(&save_pass));
+                    return Err(e);
+                }
+            };
 
-            // Lock spent inputs against double-spends and persist change key + tx history.
-            w.record_pending_tx(&tx, recipient_hash, amount_grains, fee_grains);
             println!("Broadcasted SQIsign transaction ({} bytes):", raw.len());
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            w.save_with_passphrase(&wallet, pass_str(&save_pass))
-                .map_err(|e| format!("transaction was broadcast but saving the wallet failed: {e}"))?;
         }
     }
     Ok(())
@@ -1046,22 +1211,101 @@ mod tests {
     fn mainnet_defaults_and_launch_guards() {
         let cli = Cli::try_parse_from(["scruple", "node"]).unwrap();
         match cli.command {
-            Commands::Node { network, p2p, rpc, .. } => {
+            Commands::Node {
+                network,
+                p2p,
+                rpc,
+                external_addr,
+                no_dns_seeds,
+                ..
+            } => {
                 assert_eq!(network, Network::Mainnet);
-                assert_eq!(p2p, "127.0.0.1:18333");
-                assert_eq!(rpc, "127.0.0.1:18332");
+                let params = NetworkParams::for_network(network);
+                assert_eq!(resolve_p2p_addr(p2p, &params), "127.0.0.1:18333");
+                assert_eq!(resolve_rpc_addr(rpc, &params), "127.0.0.1:18332");
+                assert!(external_addr.is_none());
+                assert!(!no_dns_seeds);
             }
             _ => panic!("expected Node"),
         }
 
+        // Testnet resolves default ports 28333 / 28332 and honors --external-addr & --no-dns-seeds.
+        let cli_test = Cli::try_parse_from([
+            "scruple",
+            "node",
+            "--network",
+            "testnet",
+            "--external-addr",
+            "seed1.testnet.scruple.money:28333",
+            "--no-dns-seeds",
+        ])
+        .unwrap();
+        match cli_test.command {
+            Commands::Node {
+                network,
+                p2p,
+                rpc,
+                external_addr,
+                no_dns_seeds,
+                seeds,
+                ..
+            } => {
+                assert_eq!(network, Network::Testnet);
+                let params = NetworkParams::for_network(network);
+                assert!(ensure_launchable(&params).is_ok());
+                assert_eq!(resolve_p2p_addr(p2p, &params), "127.0.0.1:28333");
+                assert_eq!(resolve_rpc_addr(rpc, &params), "127.0.0.1:28332");
+                assert_eq!(
+                    external_addr.as_deref(),
+                    Some("seed1.testnet.scruple.money:28333")
+                );
+                assert!(no_dns_seeds);
+                assert!(collect_dns_seeds(seeds.clone(), &params, true).is_empty());
+                assert_eq!(collect_dns_seeds(seeds, &params, false).len(), 3);
+            }
+            _ => panic!("expected Node"),
+        }
+
+        let cli_mine = Cli::try_parse_from([
+            "scruple",
+            "mine",
+            "--continuous",
+            "--threads",
+            "4",
+            "--full-mem",
+        ])
+        .unwrap();
+        match cli_mine.command {
+            Commands::Mine {
+                continuous,
+                blocks,
+                threads,
+                full_mem,
+                ..
+            } => {
+                assert!(continuous);
+                assert!(blocks.is_none());
+                assert_eq!(threads, 4);
+                assert!(full_mem);
+            }
+            _ => panic!("expected Mine"),
+        }
+
         let placeholder = build_network_params(Network::Mainnet, None, None).unwrap();
         assert!(ensure_launchable(&placeholder).is_err());
+
+        let testnet = build_network_params(Network::Testnet, None, None).unwrap();
+        assert!(ensure_launchable(&testnet).is_ok());
 
         let devnet = build_network_params(Network::Devnet, None, None).unwrap();
         assert!(ensure_launchable(&devnet).is_ok());
 
         let anchor = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         assert!(build_network_params(Network::Mainnet, Some(anchor), None).is_err());
+        // M-5: --genesis-time without --nostr-anchor must be rejected on all networks.
+        assert!(build_network_params(Network::Mainnet, None, Some(1_800_000_000)).is_err());
+        assert!(build_network_params(Network::Testnet, None, Some(1_800_000_000)).is_err());
+        assert!(build_network_params(Network::Devnet, None, Some(1_800_000_000)).is_err());
         let mainnet =
             build_network_params(Network::Mainnet, Some(anchor), Some(1_800_000_000)).unwrap();
         assert!(ensure_launchable(&mainnet).is_ok());

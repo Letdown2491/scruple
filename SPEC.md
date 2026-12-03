@@ -15,7 +15,7 @@ Scruple is a minimalist, post-quantum, CPU-mineable UTXO cryptocurrency designed
 | Name / Ticker / Symbol | Scruple / `XSL` / `℈` (U+2108) | Base unit: `grains` |
 | Subdivisions | `100,000,000` (`10^8`) grains / XSL | `u64` amounts |
 | Block Subsidy (`BLOCK_REWARD`) | `100,000,000` grains (`1 XSL`) | Fixed tail emission forever; no halvings, no premine (~105,120 XSL/year) |
-| Target Block Time (`T`) | `300` seconds (5 minutes) | Both Mainnet and Devnet |
+| Target Block Time (`T`) | `300` seconds (5 minutes) | Mainnet, Testnet, and Devnet |
 | Maximum Block Size (`MAX_BLOCK_SIZE`) | `1,000,000` bytes (1 MB decimal) | Hard cap on full serialized block bytes; 1:1 weight (no witness discount) |
 | Maximum Transaction Size (`MAX_TX_SIZE`) | `100,000` bytes | Full serialized transaction bytes |
 | Maximum Inputs / Outputs / Auth (`MAX_TX_IO`) | `1,024` | Per transaction |
@@ -23,14 +23,16 @@ Scruple is a minimalist, post-quantum, CPU-mineable UTXO cryptocurrency designed
 | Consensus Dust Floor (`DUST_FLOOR`) | `100,000` grains (`0.001 XSL`) | Enforced on all normal and coinbase outputs |
 | Block Version (`BLOCK_VERSION`) | `1` | Strict equality required |
 | Address Version (`ADDR_VERSION_SQISIGN_L1`) | `1` | `xsl1:<64-lowercase-hex>` |
-| Coinbase Maturity | Mainnet: `12` blocks (~1 hr) · Devnet: `2` blocks | Spendable when `spend_height >= outpoint.height + coinbase_maturity` |
+| Coinbase Maturity | Mainnet: `12` (~1 hr) · Testnet: `6` (~30m) · Devnet: `2` | Spendable when `spend_height >= outpoint.height + coinbase_maturity` |
 | LWMA Window (`LWMA_WINDOW`) | `60` blocks | Per-block difficulty adjustment |
 | RandomX Epoch Length (`RANDOMX_EPOCH_LENGTH`) | `2,048` blocks | Automatic PoW seed rotation (~7.1 days) |
 | RandomX Epoch Lag (`RANDOMX_EPOCH_LAG`) | `64` blocks | Stabilization window before new seed activates |
 | Max Future Block Time (`MAX_FUTURE_BLOCK_TIME`) | `600` seconds (10 minutes) | Relative to local node wall clock |
 | Mainnet Initial / Max Target Bits | `0x1e0fffff` / `0x1f7fffff` | Compact Bitcoin-style `nBits` |
+| Testnet Initial / Max Target Bits | `0x1f0fffff` / `0x207fffff` | Fast public testnet start (~4k RandomX hashes), then LWMA adapts |
 | Devnet Initial / Max Target Bits | `0x200fffff` / `0x207fffff` | Fast local testing target |
-| P2P Protocol Magic (`P2P_MAGIC`) | `0x58 0x53 0x4C 0x31` (`"XSL1"`) | Transport frame prefix |
+| P2P Protocol Magic (`p2p_magic`) | Mainnet: `"XSL1"` (`58534C31`) · Testnet: `"XSLT"` (`58534C54`) · Devnet: `"XSLD"` (`58534C44`) | Per-network 4-byte transport frame prefix; cross-network peers reject immediately |
+| Default P2P / RPC Ports | Mainnet & Devnet: `18333` / `18332` · Testnet: `28333` / `28332` | Used automatically when `--p2p` / `--rpc` are omitted |
 
 No general-purpose scripting VM, no `OP_RETURN`, and no witness discount exist in consensus.
 
@@ -334,7 +336,7 @@ A Nostr event ID (`event_id`) is the 32-byte SHA-256 hash of `[0, pubkey, create
 
 ### 7.2 Exact Genesis Commitment & Epoch-0 Seed Derivation
 
-Let `genesis_seed` be the network seed (`"scruple-mainnet-genesis-v1"` for Mainnet, `"scruple-devnet-genesis-v1"` for Devnet), `genesis_anchor` be the 32-byte Nostr event ID, and `genesis_timestamp` be the event's `u64` Unix timestamp (little-endian):
+Let `genesis_seed` be the network seed (`"scruple-mainnet-genesis-v1"` for Mainnet, `"scruple-testnet-genesis-v1"` for Testnet, `"scruple-devnet-genesis-v1"` for Devnet), `genesis_anchor` be the 32-byte genesis anchor (the published Nostr event ID on Mainnet, `"scruple-testnet-v1-scruple.money"` on Testnet, `"scruple-devnet-nostr-anchor-v1!!"` on Devnet), and `genesis_timestamp` be the `u64` Unix timestamp (little-endian; default `1796256000` on Testnet/Devnet):
 
 ```text
 anchor_preimage      = genesis_seed || genesis_anchor (32 B) || genesis_timestamp (u64_le)
@@ -381,8 +383,11 @@ The following rules are **local node/network policy** (not consensus-critical, s
   - Disk-backed embedded database (`redb`) storing headers, height index, cumulative work, active UTXO set, raw block bytes, per-block undo logs (for fast, bounded-RAM restarts and reorgs), and an optional `tx_index` table (`txid [32 B] -> (height u64_le, tx_index u32_le)`).
   - Optional pruning (`--prune <N>`, CLI/GUI minimum `288` blocks) retains all headers and the full active UTXO set while discarding raw block bodies and undo logs older than the most recent `N` blocks.
   - Optional `--txindex` maintains `tx_index` atomically across tip extensions and chain reorganizations (backfilling from unpruned blocks on startup if needed) and is mutually exclusive with `--prune` / pruned databases.
-- **P2P Transport & Privacy:**
-  - Framed TCP (`[4B magic "XSL1"][1B kind][4B len_le][payload]`, `MAX_FRAME_LEN = MAX_BLOCK_SIZE + 128`) over persistent peer connections with `Ping`/`Pong` keepalives, bounded slots (`MAX_OUTBOUND = 8`, `MAX_INBOUND = 32`), `/16` IPv4 outbound subnet diversity, `GetPeers`/`Peers` gossip, headers-first sync (`GetHeaders` → `Headers` → `GetBlock` → `Block`), and misbehavior ban scoring (threshold `100` → 1-hour IP ban).
+- **P2P Transport, Discovery & Privacy:**
+  - Framed TCP (`[4B p2p_magic][1B kind][4B len_le][payload]`, `MAX_FRAME_LEN = MAX_BLOCK_SIZE + 128`) where `p2p_magic` is per-network (`"XSL1"` Mainnet, `"XSLT"` Testnet, `"XSLD"` Devnet), so peers from different networks reject each other immediately at the 4-byte framing header.
+  - Persistent peer connections with `Ping`/`Pong` keepalives, bounded slots (`MAX_OUTBOUND = 8`, `MAX_INBOUND = 32`), `/16` IPv4 and `/32` IPv6 outbound subnet diversity for all gossiped/DNS/persisted peers (while operator-specified `--peer` / RPC `add_peer` targets bypass subnet diversity to permit home-LAN full-mesh clusters), `GetPeers`/`Peers` gossip, headers-first sync (`GetHeaders` → `Headers` → `GetBlock` → `Block`), and misbehavior ban scoring (threshold `100` → 1-hour IP ban).
+  - **External Address Advertisement (`--external-addr`):** Advertises a public `host:port` in `MSG_HELLO` instead of the local bind address (essential when binding `0.0.0.0:<port>` on a VPS) and treats the advertised address and its resolved IPs as self in self-dial checks.
+  - **DNS Seed Bootstrapping & `peers.json` Persistence:** Built-in DNS seeds (`seed{1,2,3}.scruple.money:18333` on Mainnet, `seed{1,2,3}.testnet.scruple.money:28333` on Testnet, disabled via `--no-dns-seeds`) are resolved asynchronously via `ToSocketAddrs` on startup and periodically when isolated (`0` connected peers), expanding all returned `A`/`AAAA` records into candidate peers; DNS failures log gently and never panic or ban. Healthy non-banned peers are persisted atomically to `<data-dir>/peers.json` (mode `0600`, capped at `256` entries) periodically and on clean shutdown, and reloaded on restart.
   - **Dandelion++:** Originated transactions enter a stem phase routed along a per-epoch (10-minute) relay peer with an embargo timer (20 seconds) that automatically falls back to fluff broadcast if the transaction is not observed fluffed, protecting against both source-IP snooping and black-hole peers.
 - **JSON-RPC Authentication & Explorer Endpoints:**
   - Local HTTP JSON-RPC server generates a fresh 32-byte random hex `.cookie` file (Unix mode `0600`) in `--data-dir` on startup and requires valid `X-Scruple-Cookie` or HTTP Basic (`__cookie__:<hex>`) authentication using constant-time comparison on every request.

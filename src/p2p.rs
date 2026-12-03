@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rand::Rng;
+use rand::rngs::OsRng;
+use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 
 use crate::chain::{ChainError, ChainState};
@@ -47,6 +50,8 @@ pub const MAX_HEADERS_PER_MSG: usize = 512;
 pub const MAX_LOCATOR_HASHES: usize = 64;
 pub const MAX_PEERS_PER_MSG: usize = 64;
 pub const MAX_KNOWN_ADDRS: usize = 1_024;
+pub const PEERS_FILENAME: &str = "peers.json";
+pub const MAX_PERSISTED_PEERS: usize = 256;
 pub const MAX_INFLIGHT_BLOCKS_PER_PEER: usize = 16;
 const MAX_PENDING_BLOCKS: usize = 64;
 const MAX_STEM_POOL: usize = 1_024;
@@ -54,6 +59,11 @@ const MAX_IP_SCORES: usize = 16_384;
 const MAX_BANNED_IPS: usize = 16_384;
 const MAX_PEERS_RECV_PER_SESSION: usize = MAX_PEERS_PER_MSG * 2;
 const PEER_SEND_QUEUE_CAP: usize = 64;
+const PEER_SEND_BACKPRESSURE_FRAMES: usize = PEER_SEND_QUEUE_CAP / 2;
+const MAX_PEER_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
+const MAX_GET_BLOCK_PER_WINDOW: u32 = 128;
+const MAX_GET_HEADERS_PER_WINDOW: u32 = 32;
 const MAX_ADVERTISED_ADDR_LEN: usize = 128;
 
 /// Timeouts & keepalives.
@@ -64,6 +74,8 @@ pub const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INFLIGHT_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+const DNS_SEED_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Misbehavior scoring & banning.
 pub const BAN_THRESHOLD: u32 = 100;
@@ -74,6 +86,7 @@ pub const SCORE_INVALID_BLOCK: u32 = 100;
 pub const SCORE_INVALID_HEADER: u32 = 100;
 pub const SCORE_BAD_SIGNATURE: u32 = 100;
 pub const SCORE_MALFORMED_PAYLOAD: u32 = 50;
+pub const SCORE_PRE_HELLO_MSG: u32 = 25;
 pub const SCORE_ORPHAN_HEADER_SPAM: u32 = 20;
 
 /// Dandelion++ defaults (10-minute epoch, 20-second embargo).
@@ -159,17 +172,39 @@ impl Default for DandelionConfig {
     }
 }
 
+/// Configuration for constructing a [`NodeContext`] with production VPS / LAN options.
+#[derive(Debug, Clone, Default)]
+pub struct NodeContextConfig {
+    /// Local TCP listen address (e.g. `127.0.0.1:28333` or `0.0.0.0:28333`).
+    pub listen_addr: String,
+    /// Explicit peer addresses (`--peer`), which bypass `/16` outbound subnet diversity for LAN meshes.
+    pub initial_peers: Vec<String>,
+    /// Public reachable address (`host:port`) advertised in `MSG_HELLO` instead of `listen_addr`
+    /// and treated as self in self-dial checks.
+    pub external_addr: Option<String>,
+    /// DNS seed endpoints (`host:port`) resolved via `ToSocketAddrs` on startup and when isolated.
+    pub dns_seeds: Vec<String>,
+    /// Optional path to `<data-dir>/peers.json` for loading and persisting healthy peer addresses.
+    pub peers_file: Option<PathBuf>,
+}
+
 // ---------------------------------------------------------------------------
 // Framing primitives
 // ---------------------------------------------------------------------------
 
-/// Write a single framed P2P message: `[4B magic "XSL1"][1B kind][4B len LE][payload]`.
-pub fn write_frame<W: Write>(stream: &mut W, kind: u8, payload: &[u8]) -> Result<(), FrameError> {
+/// Write a single framed P2P message with explicit 4-byte network magic:
+/// `[4B magic][1B kind][4B len LE][payload]`.
+pub fn write_frame_with_magic<W: Write>(
+    stream: &mut W,
+    magic: [u8; 4],
+    kind: u8,
+    payload: &[u8],
+) -> Result<(), FrameError> {
     if payload.len() > MAX_FRAME_LEN {
         return Err(FrameError::OversizedFrame(payload.len()));
     }
     let mut hdr = [0u8; 9];
-    hdr[0..4].copy_from_slice(&P2P_MAGIC);
+    hdr[0..4].copy_from_slice(&magic);
     hdr[4] = kind;
     hdr[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     stream.write_all(&hdr)?;
@@ -180,12 +215,20 @@ pub fn write_frame<W: Write>(stream: &mut W, kind: u8, payload: &[u8]) -> Result
     Ok(())
 }
 
-/// Read and strictly validate a single framed P2P message.
-pub fn read_frame<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), FrameError> {
+/// Write a single framed P2P message using default mainnet magic (`P2P_MAGIC = "XSL1"`).
+pub fn write_frame<W: Write>(stream: &mut W, kind: u8, payload: &[u8]) -> Result<(), FrameError> {
+    write_frame_with_magic(stream, P2P_MAGIC, kind, payload)
+}
+
+/// Read and strictly validate a single framed P2P message against an expected 4-byte network magic.
+pub fn read_frame_with_magic<R: Read>(
+    stream: &mut R,
+    expected_magic: [u8; 4],
+) -> Result<(u8, Vec<u8>), FrameError> {
     let mut hdr = [0u8; 9];
     stream.read_exact(&mut hdr)?;
     let magic: [u8; 4] = hdr[0..4].try_into().unwrap();
-    if magic != P2P_MAGIC {
+    if magic != expected_magic {
         return Err(FrameError::BadMagic(magic));
     }
     let kind = hdr[4];
@@ -200,10 +243,18 @@ pub fn read_frame<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), FrameError> 
     Ok((kind, payload))
 }
 
+/// Read and strictly validate a single framed P2P message using default mainnet magic (`P2P_MAGIC = "XSL1"`).
+pub fn read_frame<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), FrameError> {
+    read_frame_with_magic(stream, P2P_MAGIC)
+}
+
 /// Read a frame on an active TCP session without desynchronizing on idle timeouts.
 /// Returns `Ok(None)` ONLY when 0 bytes of a new frame have been read before `SO_RCVTIMEO`.
 /// Once >= 1 byte of a frame arrives, enforces `PEER_FRAME_TIMEOUT` across the whole frame.
-fn read_frame_session(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, FrameError> {
+fn read_frame_session(
+    stream: &mut TcpStream,
+    expected_magic: [u8; 4],
+) -> Result<Option<(u8, Vec<u8>)>, FrameError> {
     let mut hdr = [0u8; 9];
     loop {
         match stream.read(&mut hdr[..1]) {
@@ -227,7 +278,7 @@ fn read_frame_session(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, F
     read_exact_with_deadline(stream, &mut hdr[1..9], deadline)?;
 
     let magic: [u8; 4] = hdr[0..4].try_into().unwrap();
-    if magic != P2P_MAGIC {
+    if magic != expected_magic {
         return Err(FrameError::BadMagic(magic));
     }
     let kind = hdr[4];
@@ -316,6 +367,58 @@ fn peer_subnet_key(ip: IpAddr) -> Option<SubnetKey> {
     }
 }
 
+/// Return `true` only for globally routable unicast IP addresses (rejects loopback, RFC-1918
+/// private ranges, link-local, CGNAT 100.64.0.0/10, ULA fc00::/7, unspecified, multicast,
+/// broadcast, benchmarking, and reserved ranges).
+pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                Some(mapped)
+            } else {
+                if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                    return false;
+                }
+                let seg = v6.segments();
+                // ULA fc00::/7
+                if (seg[0] & 0xfe00) == 0xfc00 {
+                    return false;
+                }
+                // Link-local fe80::/10 and deprecated site-local fec0::/10
+                if (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
+                    return false;
+                }
+                return true;
+            }
+        }
+    };
+    if let Some(v4) = v4 {
+        let o = v4.octets();
+        if v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || o[0] == 0
+            || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+            || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking 198.18.0.0/15
+            || o[0] >= 240 // Reserved 240.0.0.0/4
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly validate a peer address received via untrusted P2P gossip (`MSG_HELLO` / `MSG_PEERS`).
+///
+/// To prevent TCP SSRF, internal network scanning, and dial-time DNS stalls:
+/// - Requires a numeric `SocketAddr` (rejects arbitrary DNS hostnames in untrusted gossip).
+/// - Rejects privileged ports (`< 1024`), unspecified, and multicast addresses.
+/// - For non-loopback peers, rejects loopback, RFC-1918 (`10/8`, `172.16/12`, `192.168/16`),
+///   link-local (`169.254/16`, `fe80::/10`), ULA (`fc00::/7`), CGNAT (`100.64/10`), and reserved IPs.
 fn is_valid_gossip_addr(addr: &str, remote_ip: IpAddr) -> bool {
     if addr.is_empty()
         || addr.len() > MAX_ADVERTISED_ADDR_LEN
@@ -326,14 +429,33 @@ fn is_valid_gossip_addr(addr: &str, remote_ip: IpAddr) -> bool {
     {
         return false;
     }
+    let Ok(sa) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    if sa.port() < 1024 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
+        return false;
+    }
+    if !is_loopback_ip(remote_ip) && !is_globally_routable_ip(sa.ip()) {
+        return false;
+    }
+    true
+}
+
+/// Validate a peer address string for local persistence (`peers.json`), allowing loopback,
+/// LAN explicit peers, and saved host:port targets while rejecting malformed, unspecified,
+/// multicast, or port-0 entries.
+fn is_valid_persisted_peer_addr(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.len() > MAX_ADVERTISED_ADDR_LEN
+        || addr.contains(char::is_whitespace)
+        || addr.contains("://")
+        || addr.contains('/')
+        || addr.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
     if let Ok(sa) = addr.parse::<SocketAddr>() {
-        if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
-            return false;
-        }
-        if !is_loopback_ip(remote_ip) && is_loopback_ip(sa.ip()) {
-            return false;
-        }
-        return true;
+        return sa.port() != 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast();
     }
     let Some((host, port_str)) = addr.rsplit_once(':') else {
         return false;
@@ -344,14 +466,122 @@ fn is_valid_gossip_addr(addr: &str, remote_ip: IpAddr) -> bool {
     let Ok(port) = port_str.parse::<u16>() else {
         return false;
     };
-    if port == 0 {
-        return false;
+    port != 0
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Resolve a DNS seed (`host:port`) via `ToSocketAddrs`, returning ALL unique routable
+/// IPv4 and IPv6 `SocketAddr` records (deduplicated, preserving order).
+pub fn resolve_dns_seed(seed: &str) -> Result<Vec<SocketAddr>, String> {
+    let trimmed = seed.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
     }
-    if !is_loopback_ip(remote_ip) && host.eq_ignore_ascii_case("localhost") {
-        return false;
+    let iter = trimmed
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS seed lookup failed for {trimmed}: {e}"))?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for sa in iter {
+        if sa.port() != 0
+            && !sa.ip().is_unspecified()
+            && !sa.ip().is_multicast()
+            && seen.insert(sa)
+        {
+            out.push(sa);
+        }
     }
-    host.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedPeers {
+    version: u32,
+    peers: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PersistedPeersFile {
+    Structured(PersistedPeers),
+    Plain(Vec<String>),
+}
+
+fn load_peers_file(path: &Path) -> Result<Vec<String>, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let parsed: PersistedPeersFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let list = match parsed {
+        PersistedPeersFile::Structured(p) => p.peers,
+        PersistedPeersFile::Plain(p) => p,
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_addr in list {
+        let addr = raw_addr.trim().to_string();
+        if is_valid_persisted_peer_addr(&addr) && seen.insert(addr.clone()) {
+            out.push(addr);
+            if out.len() >= MAX_PERSISTED_PEERS {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn save_peers_file(path: &Path, peers: &[String]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let payload = PersistedPeers {
+        version: 1,
+        peers: peers.iter().take(MAX_PERSISTED_PEERS).cloned().collect(),
+    };
+    let json = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| std::io::Error::new(ErrorKind::Other, e))?;
+
+    let mut suffix = [0u8; 8];
+    OsRng.fill_bytes(&mut suffix);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(PEERS_FILENAME);
+    let tmp_name = format!(".{file_name}.tmp.{}", hex::encode(suffix));
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(&json)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn unix_now_secs() -> u64 {
@@ -376,6 +606,10 @@ struct PeerSession {
     peers_received: usize,
     direction: PeerDirection,
     tx: SyncSender<Frame>,
+    queued_frames: Arc<AtomicUsize>,
+    queued_bytes: Arc<AtomicUsize>,
+    get_block_window: (Instant, u32),
+    get_headers_window: (Instant, u32),
     shutdown_stream: TcpStream,
     best_height: u64,
     best_hash: Hash32,
@@ -395,11 +629,54 @@ impl PeerSession {
     }
 
     fn send(&self, kind: u8, payload: Vec<u8>) -> bool {
-        self.tx.try_send((kind, payload)).is_ok()
+        self.try_send_checked(kind, payload).is_ok()
     }
 
     fn try_send_checked(&self, kind: u8, payload: Vec<u8>) -> Result<(), TrySendError<Frame>> {
-        self.tx.try_send((kind, payload))
+        let len = payload.len();
+        self.queued_frames.fetch_add(1, Ordering::AcqRel);
+        self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        if let Err(e) = self.tx.try_send((kind, payload)) {
+            self.queued_frames.fetch_sub(1, Ordering::AcqRel);
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn has_send_capacity(&self) -> bool {
+        self.queued_frames.load(Ordering::Acquire) < PEER_SEND_BACKPRESSURE_FRAMES
+            && self.queued_bytes.load(Ordering::Acquire) < MAX_PEER_QUEUED_BYTES
+    }
+
+    fn allow_get_block(&mut self) -> bool {
+        if !self.has_send_capacity() {
+            return false;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.get_block_window.0) >= RATE_LIMIT_WINDOW {
+            self.get_block_window = (now, 0);
+        }
+        if self.get_block_window.1 >= MAX_GET_BLOCK_PER_WINDOW {
+            return false;
+        }
+        self.get_block_window.1 += 1;
+        true
+    }
+
+    fn allow_get_headers(&mut self) -> bool {
+        if !self.has_send_capacity() {
+            return false;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.get_headers_window.0) >= RATE_LIMIT_WINDOW {
+            self.get_headers_window = (now, 0);
+        }
+        if self.get_headers_window.1 >= MAX_GET_HEADERS_PER_WINDOW {
+            return false;
+        }
+        self.get_headers_window.1 += 1;
+        true
     }
 }
 
@@ -542,10 +819,16 @@ fn pick_random_peer(
 
 struct P2pState {
     effective_listen_addr: String,
+    external_addr: Option<String>,
+    external_sock_addrs: Vec<SocketAddr>,
     bound_sock_addr: Option<SocketAddr>,
     sessions: HashMap<u64, PeerSession>,
     known_addrs: HashMap<String, KnownAddrInfo>,
     seed_addrs: Vec<String>,
+    dns_seeds: Vec<String>,
+    peers_file: Option<PathBuf>,
+    explicit_peers: HashSet<String>,
+    explicit_peer_ips: HashSet<IpAddr>,
     connecting_addrs: HashSet<String>,
     pending_blocks: HashMap<Hash32, PendingBlockEntry>,
     pending_block_order: VecDeque<Hash32>,
@@ -606,29 +889,61 @@ impl P2pState {
         true
     }
 
-    /// Check whether dialing `ip` as a new outbound peer satisfies slot bounds and subnet diversity
-    /// (`/16` for IPv4, `/32` for native IPv6).
-    fn can_add_outbound_ip(&self, ip: IpAddr) -> bool {
+    fn advertised_listen_addr(&self) -> String {
+        self.external_addr
+            .clone()
+            .unwrap_or_else(|| self.effective_listen_addr.clone())
+    }
+
+    fn is_explicit_peer(&self, addr: Option<&str>, ip: IpAddr) -> bool {
+        addr.map(|a| self.explicit_peers.contains(a)).unwrap_or(false)
+            || self.explicit_peer_ips.contains(&ip)
+    }
+
+    /// Check whether dialing `(addr, ip)` as a new outbound peer satisfies slot bounds and
+    /// subnet diversity (`/16` for IPv4, `/32` for native IPv6).
+    /// Explicitly configured peers (`--peer` / RPC `add_peer`) bypass the subnet diversity check
+    /// so home-LAN clusters can full-mesh freely while gossiped/DNS peers remain strictly checked.
+    fn can_add_outbound(&self, addr: Option<&str>, ip: IpAddr) -> bool {
         if self.outbound_count() >= MAX_OUTBOUND {
             return false;
         }
-        if let Some(subnet) = peer_subnet_key(ip) {
-            let clash = self.sessions.values().any(|s| {
-                s.direction == PeerDirection::Outbound
-                    && peer_subnet_key(s.remote_addr.ip()) == Some(subnet)
-            });
-            if clash {
-                return false;
+        if !self.is_explicit_peer(addr, ip) {
+            if let Some(subnet) = peer_subnet_key(ip) {
+                let clash = self.sessions.values().any(|s| {
+                    s.direction == PeerDirection::Outbound
+                        && peer_subnet_key(s.remote_addr.ip()) == Some(subnet)
+                });
+                if clash {
+                    return false;
+                }
             }
         }
         true
+    }
+
+    /// Check whether dialing `ip` as a new outbound peer satisfies slot bounds and subnet diversity
+    /// (`/16` for IPv4, `/32` for native IPv6).
+    fn can_add_outbound_ip(&self, ip: IpAddr) -> bool {
+        self.can_add_outbound(None, ip)
     }
 
     fn is_self_target(&self, addr_str: &str, sock: Option<SocketAddr>) -> bool {
         if addr_str == self.effective_listen_addr {
             return true;
         }
-        let (Some(bound), Some(sa)) = (self.bound_sock_addr, sock) else {
+        if let Some(ref ext) = self.external_addr {
+            if ext.eq_ignore_ascii_case(addr_str) {
+                return true;
+            }
+        }
+        let candidate_sock = sock.or_else(|| addr_str.parse::<SocketAddr>().ok());
+        if let Some(sa) = candidate_sock {
+            if self.external_sock_addrs.contains(&sa) {
+                return true;
+            }
+        }
+        let (Some(bound), Some(sa)) = (self.bound_sock_addr, candidate_sock) else {
             return false;
         };
         if bound == sa {
@@ -636,6 +951,71 @@ impl P2pState {
         }
         bound.port() == sa.port()
             && (bound.ip() == sa.ip() || (bound.ip().is_unspecified() && is_loopback_ip(sa.ip())))
+    }
+
+    /// Snapshot up to `MAX_PERSISTED_PEERS` healthy, non-banned, non-self peer addresses for
+    /// writing to `<data-dir>/peers.json`. Connected peers' routable addresses are prioritized.
+    fn healthy_peers_snapshot(&mut self) -> Vec<String> {
+        self.prune_expired_bans();
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Currently connected peers' routable addresses (advertised HELLO addr or dial addr).
+        let mut active_addrs: Vec<String> = Vec::new();
+        for sess in self.sessions.values() {
+            if self.banned_ips.contains_key(&sess.remote_addr.ip()) {
+                continue;
+            }
+            if let Some(ref adv) = sess.advertised_addr {
+                active_addrs.push(adv.clone());
+            } else if let Some(ref dial) = sess.dial_addr {
+                active_addrs.push(dial.clone());
+            }
+        }
+        active_addrs.sort();
+        for addr in active_addrs {
+            if out.len() >= MAX_PERSISTED_PEERS {
+                break;
+            }
+            let sock = addr.parse::<SocketAddr>().ok();
+            let banned = sock
+                .map(|sa| self.banned_ips.contains_key(&sa.ip()))
+                .unwrap_or(false);
+            if !banned
+                && is_valid_persisted_peer_addr(&addr)
+                && !self.is_self_target(&addr, sock)
+                && seen.insert(addr.clone())
+            {
+                out.push(addr);
+            }
+        }
+
+        // 2. Remaining healthy known addresses (0 consecutive dial failures).
+        let mut healthy_known: Vec<String> = self
+            .known_addrs
+            .iter()
+            .filter(|(_, info)| info.failures == 0)
+            .map(|(a, _)| a.clone())
+            .collect();
+        healthy_known.sort();
+        for addr in healthy_known {
+            if out.len() >= MAX_PERSISTED_PEERS {
+                break;
+            }
+            let sock = addr.parse::<SocketAddr>().ok();
+            let banned = sock
+                .map(|sa| self.banned_ips.contains_key(&sa.ip()))
+                .unwrap_or(false);
+            if !banned
+                && is_valid_persisted_peer_addr(&addr)
+                && !self.is_self_target(&addr, sock)
+                && seen.insert(addr.clone())
+            {
+                out.push(addr);
+            }
+        }
+
+        out
     }
 
     fn is_already_connected(&self, addr_str: &str, sock: Option<SocketAddr>) -> bool {
@@ -760,38 +1140,63 @@ impl P2pState {
 pub struct NodeContext {
     pub chain: Mutex<ChainState>,
     pub listen_addr: String,
+    p2p_magic: [u8; 4],
     p2p_pow: Mutex<RandomXEngine>,
     state: Mutex<P2pState>,
     next_session_id: AtomicU64,
+    dns_resolving: AtomicBool,
     shutdown: AtomicBool,
 }
 
 impl NodeContext {
     pub fn new(chain: ChainState, listen_addr: String, initial_peers: Vec<String>) -> Arc<Self> {
-        let now = Instant::now();
-        let mut known_addrs = HashMap::new();
-        let mut seed_addrs = Vec::new();
-        for p in initial_peers {
-            let trimmed = p.trim().to_string();
-            if !trimmed.is_empty() && trimmed != listen_addr {
-                known_addrs.insert(
-                    trimmed.clone(),
-                    KnownAddrInfo {
-                        is_seed: true,
-                        failures: 0,
-                        next_retry: now,
-                        last_added: now,
-                    },
-                );
-                seed_addrs.push(trimmed);
+        Self::new_with_config(
+            chain,
+            NodeContextConfig {
+                listen_addr,
+                initial_peers,
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+            },
+        )
+    }
+
+    pub fn new_with_config(chain: ChainState, config: NodeContextConfig) -> Arc<Self> {
+        let p2p_magic = chain.params.p2p_magic;
+        let listen_addr = config.listen_addr;
+        let external_addr = config
+            .external_addr
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= MAX_ADVERTISED_ADDR_LEN);
+        let mut external_sock_addrs = Vec::new();
+        if let Some(ref ext) = external_addr {
+            if let Ok(sa) = ext.parse::<SocketAddr>() {
+                external_sock_addrs.push(sa);
             }
         }
-        let state = P2pState {
+
+        let mut dns_seeds = Vec::new();
+        let mut seen_dns = HashSet::new();
+        for s in config.dns_seeds {
+            let trimmed = s.trim().to_string();
+            if !trimmed.is_empty() && seen_dns.insert(trimmed.clone()) {
+                dns_seeds.push(trimmed);
+            }
+        }
+
+        let mut state = P2pState {
             effective_listen_addr: listen_addr.clone(),
+            external_addr,
+            external_sock_addrs,
             bound_sock_addr: None,
             sessions: HashMap::new(),
-            known_addrs,
-            seed_addrs,
+            known_addrs: HashMap::new(),
+            seed_addrs: Vec::new(),
+            dns_seeds,
+            peers_file: config.peers_file.clone(),
+            explicit_peers: HashSet::new(),
+            explicit_peer_ips: HashSet::new(),
             connecting_addrs: HashSet::new(),
             pending_blocks: HashMap::new(),
             pending_block_order: VecDeque::new(),
@@ -800,14 +1205,68 @@ impl NodeContext {
             ban_duration: DEFAULT_BAN_DURATION,
             dandelion: DandelionState::new(DandelionConfig::default()),
         };
+
+        // Explicit initial peers (`--peer`): bypass `/16` outbound subnet diversity.
+        let mut seen_seeds = HashSet::new();
+        for p in config.initial_peers {
+            let trimmed = p.trim().to_string();
+            if trimmed.is_empty() || trimmed.len() > MAX_ADVERTISED_ADDR_LEN {
+                continue;
+            }
+            let sock = trimmed.parse::<SocketAddr>().ok();
+            if state.is_self_target(&trimmed, sock) {
+                continue;
+            }
+            state.explicit_peers.insert(trimmed.clone());
+            if let Some(sa) = sock {
+                state.explicit_peer_ips.insert(sa.ip());
+            }
+            state.add_known_addr(trimmed.clone(), true);
+            if seen_seeds.insert(trimmed.clone()) {
+                state.seed_addrs.push(trimmed);
+            }
+        }
+
+        // Load previously persisted healthy peers from `<data-dir>/peers.json` (non-explicit).
+        if let Some(ref path) = config.peers_file {
+            if path.exists() {
+                match load_peers_file(path) {
+                    Ok(loaded) => {
+                        let mut added = 0usize;
+                        for addr in loaded {
+                            if state.add_known_addr(addr, false) {
+                                added += 1;
+                            }
+                        }
+                        if added > 0 {
+                            eprintln!(
+                                "[p2p] loaded {added} saved peer(s) from {}",
+                                path.display()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[p2p] ignoring unreadable peers file: {e}");
+                    }
+                }
+            }
+        }
+
         Arc::new(Self {
             chain: Mutex::new(chain),
             listen_addr,
+            p2p_magic,
             p2p_pow: Mutex::new(RandomXEngine::new()),
             state: Mutex::new(state),
             next_session_id: AtomicU64::new(1),
+            dns_resolving: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         })
+    }
+
+    /// Return this node's 4-byte per-network P2P framing magic (`XSL1`/`XSLT`/`XSLD`).
+    pub fn p2p_magic(&self) -> [u8; 4] {
+        self.p2p_magic
     }
 
     /// Return the actual listen address (reflects OS-assigned port if bound to `:0`).
@@ -815,9 +1274,160 @@ impl NodeContext {
         self.state.lock().unwrap().effective_listen_addr.clone()
     }
 
-    /// Signal background P2P threads to stop and disconnect all active peers.
+    /// Return the address advertised in `MSG_HELLO` (`external_addr` when configured, else `effective_listen_addr`).
+    pub fn advertised_listen_addr(&self) -> String {
+        self.state.lock().unwrap().advertised_listen_addr()
+    }
+
+    /// Persist healthy known/connected peer addresses atomically to `peers_file` (if configured).
+    /// Returns the number of peers written, or `0` if no `peers_file` is configured.
+    pub fn save_peers(&self) -> std::io::Result<usize> {
+        let (path, peers) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(path) = st.peers_file.clone() else {
+                return Ok(0);
+            };
+            let peers = st.healthy_peers_snapshot();
+            (path, peers)
+        };
+        save_peers_file(&path, &peers)?;
+        Ok(peers.len())
+    }
+
+    /// Enqueue resolved DNS seed socket addresses as non-explicit candidate peers (enforcing `/16`/`/32`).
+    /// Returns the number of newly added candidate addresses.
+    pub fn enqueue_resolved_dns_addrs(&self, addrs: &[SocketAddr]) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let mut added = 0usize;
+        for &sa in addrs {
+            if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
+                continue;
+            }
+            let addr_str = sa.to_string();
+            if st.is_self_target(&addr_str, Some(sa)) || st.is_banned(sa.ip()) {
+                continue;
+            }
+            if st.add_known_addr(addr_str, false) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Resolve configured `dns_seeds` (and hostname `external_addr` if needed) via `ToSocketAddrs`,
+    /// expanding all returned IPv4/IPv6 records into candidate peers and initiating dials if slots
+    /// are available. DNS failures log gently and never panic or ban.
+    pub fn resolve_and_enqueue_dns_seeds(self: &Arc<Self>) -> usize {
+        let (ext_to_resolve, seeds) = {
+            let st = self.state.lock().unwrap();
+            let ext = st
+                .external_addr
+                .clone()
+                .filter(|s| s.parse::<SocketAddr>().is_err());
+            (ext, st.dns_seeds.clone())
+        };
+
+        // Resolve hostname external_addr first so we never self-dial our own DNS A/AAAA record.
+        if let Some(ext) = ext_to_resolve {
+            match resolve_dns_seed(&ext) {
+                Ok(resolved) if !resolved.is_empty() => {
+                    let mut st = self.state.lock().unwrap();
+                    for sa in resolved {
+                        if !st.external_sock_addrs.contains(&sa) {
+                            st.external_sock_addrs.push(sa);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("[p2p] external_addr resolution note: {e}");
+                }
+            }
+        }
+
+        if seeds.is_empty() {
+            return 0;
+        }
+
+        let mut total_added = 0usize;
+        for seed in seeds {
+            if self.is_shutdown() {
+                break;
+            }
+            match resolve_dns_seed(&seed) {
+                Ok(addrs) => {
+                    let added = self.enqueue_resolved_dns_addrs(&addrs);
+                    total_added += added;
+                }
+                Err(e) => {
+                    eprintln!("[p2p] {e}");
+                }
+            }
+        }
+
+        if total_added > 0 && !self.is_shutdown() {
+            let to_dial = {
+                let st = self.state.lock().unwrap();
+                let deficit = MAX_OUTBOUND.saturating_sub(st.outbound_count());
+                let now = Instant::now();
+                let mut candidates: Vec<String> = st
+                    .known_addrs
+                    .iter()
+                    .filter(|(a, info)| {
+                        now >= info.next_retry
+                            && !st.connecting_addrs.contains(*a)
+                            && !st.is_already_connected(a, None)
+                    })
+                    .map(|(a, _)| a.clone())
+                    .collect();
+                candidates.sort();
+                candidates.into_iter().take(deficit).collect::<Vec<_>>()
+            };
+            for addr in to_dial {
+                self.spawn_outbound_connect(addr);
+            }
+        }
+
+        total_added
+    }
+
+    fn spawn_dns_seed_resolution(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
+        let has_work = {
+            let st = self.state.lock().unwrap();
+            !st.dns_seeds.is_empty()
+                || st
+                    .external_addr
+                    .as_deref()
+                    .map(|s| s.parse::<SocketAddr>().is_err())
+                    .unwrap_or(false)
+        };
+        if !has_work {
+            return;
+        }
+        if self
+            .dns_resolving
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let ctx = Arc::clone(self);
+        thread::spawn(move || {
+            let _ = ctx.resolve_and_enqueue_dns_seeds();
+            ctx.dns_resolving.store(false, Ordering::Release);
+        });
+    }
+
+    /// Signal background P2P threads to stop, persist `peers.json`, and disconnect all active peers.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            if let Err(e) = self.save_peers() {
+                eprintln!("[p2p] failed to persist peers.json on shutdown: {e}");
+            }
+        }
         let mut st = self.state.lock().unwrap();
         for (_, sess) in st.sessions.drain() {
             let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
@@ -899,7 +1509,9 @@ impl NodeContext {
         st.can_add_outbound_ip(ip)
     }
 
-    /// Add a peer address to the peer table and initiate a persistent outbound session.
+    /// Add an explicit peer address to the peer table and initiate a persistent outbound session.
+    /// Explicit peers (`--peer` / RPC `add_peer`) bypass `/16`/`/32` outbound subnet diversity
+    /// so LAN clusters can full-mesh freely while still respecting `MAX_OUTBOUND` and bans.
     pub fn add_peer(self: &Arc<Self>, peer: &str) -> Result<(), String> {
         let addr = peer.trim().to_string();
         if addr.is_empty() || addr.len() > MAX_ADVERTISED_ADDR_LEN {
@@ -914,12 +1526,12 @@ impl NodeContext {
             if st.is_banned(sock.ip()) {
                 return Err(format!("peer IP {} is currently banned", sock.ip()));
             }
-            if !st.can_add_outbound_ip(sock.ip()) && !st.is_already_connected(&addr, Some(sock)) {
-                return Err(
-                    "outbound peer slot limit or subnet diversity limit reached".into(),
-                );
+            if st.outbound_count() >= MAX_OUTBOUND && !st.is_already_connected(&addr, Some(sock)) {
+                return Err("outbound peer slot limit reached".into());
             }
-            st.add_known_addr(addr.clone(), false);
+            st.explicit_peers.insert(addr.clone());
+            st.explicit_peer_ips.insert(sock.ip());
+            st.add_known_addr(addr.clone(), true);
         }
         self.spawn_outbound_connect(addr);
         Ok(())
@@ -1290,7 +1902,7 @@ impl NodeContext {
             let c = self.chain.lock().unwrap();
             (c.height(), c.tip_hash())
         };
-        let addr = self.effective_listen_addr();
+        let addr = self.advertised_listen_addr();
         encode_hello(height, tip, &addr)
     }
 
@@ -1340,23 +1952,53 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
             st.effective_listen_addr = local_addr.to_string();
         }
     }
-    eprintln!("[p2p] listening on {local_addr}");
+    eprintln!(
+        "[p2p] listening on {local_addr} (magic={:?}, advertise={})",
+        std::str::from_utf8(&ctx.p2p_magic).unwrap_or("????"),
+        ctx.advertised_listen_addr(),
+    );
 
-    // Initial outbound bootstrap to seed peers.
+    // Initial outbound bootstrap to explicit seed peers and loaded peers.json candidates.
     {
-        let seeds = ctx.state.lock().unwrap().seed_addrs.clone();
-        for peer in seeds {
+        let initial_targets = {
+            let st = ctx.state.lock().unwrap();
+            let mut out = st.seed_addrs.clone();
+            let mut seen: HashSet<String> = out.iter().cloned().collect();
+            let mut extra: Vec<String> = st
+                .known_addrs
+                .keys()
+                .filter(|a| !seen.contains(*a))
+                .cloned()
+                .collect();
+            extra.sort();
+            for addr in extra {
+                if out.len() >= MAX_OUTBOUND {
+                    break;
+                }
+                if seen.insert(addr.clone()) {
+                    out.push(addr);
+                }
+            }
+            out
+        };
+        for peer in initial_targets {
             ctx.spawn_outbound_connect(peer);
         }
     }
 
+    // Resolve configured DNS seeds (and hostname external_addr if any) asynchronously on startup.
+    ctx.spawn_dns_seed_resolution();
+
     // Background maintenance thread: Dandelion++ embargo ticks (every 200ms),
-    // peer slot replenishment, Ping/Pong keepalives, and periodic headers sync.
+    // peer slot replenishment, Ping/Pong keepalives, periodic headers sync,
+    // DNS seed retry when isolated, and periodic peers.json persistence.
     {
         let maint_ctx = Arc::clone(&ctx);
         thread::spawn(move || {
             let mut last_peer_maint = Instant::now();
             let mut last_sync_tick = Instant::now();
+            let mut last_dns_retry = Instant::now();
+            let mut last_peers_save = Instant::now();
             while !maint_ctx.is_shutdown() {
                 thread::sleep(Duration::from_millis(200));
                 if maint_ctx.is_shutdown() {
@@ -1386,6 +2028,22 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
                     for sid in session_ids {
                         maint_ctx.request_headers_from_session(sid);
                         maint_ctx.request_missing_blocks_from_session(sid);
+                    }
+                }
+
+                // 4. Periodic DNS seed retry when isolated (0 connected peers).
+                if last_dns_retry.elapsed() >= DNS_SEED_RETRY_INTERVAL {
+                    last_dns_retry = Instant::now();
+                    if maint_ctx.connected_peer_count() == 0 {
+                        maint_ctx.spawn_dns_seed_resolution();
+                    }
+                }
+
+                // 5. Periodic atomic peers.json persistence.
+                if last_peers_save.elapsed() >= PEERS_SAVE_INTERVAL {
+                    last_peers_save = Instant::now();
+                    if let Err(e) = maint_ctx.save_peers() {
+                        eprintln!("[p2p] periodic peers.json save failed: {e}");
                     }
                 }
             }
@@ -1530,7 +2188,10 @@ fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
         if st.is_already_connected(addr, Some(sock)) {
             return Ok(());
         }
-        if !st.can_add_outbound_ip(sock.ip()) {
+        if st.explicit_peers.contains(addr) {
+            st.explicit_peer_ips.insert(sock.ip());
+        }
+        if !st.can_add_outbound(Some(addr), sock.ip()) {
             return Err("outbound slot or subnet diversity limit".into());
         }
     }
@@ -1596,6 +2257,8 @@ fn register_session(
     write_stream.set_write_timeout(Some(PEER_WRITE_TIMEOUT))?;
 
     let (tx, rx) = mpsc::sync_channel::<Frame>(PEER_SEND_QUEUE_CAP);
+    let queued_frames = Arc::new(AtomicUsize::new(0));
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
     let session_id = ctx.next_session_id.fetch_add(1, Ordering::Relaxed);
     let now = Instant::now();
 
@@ -1610,7 +2273,7 @@ fn register_session(
         }
         match direction {
             PeerDirection::Outbound => {
-                if !st.can_add_outbound_ip(remote_addr.ip()) {
+                if !st.can_add_outbound(dial_addr.as_deref(), remote_addr.ip()) {
                     let _ = shutdown_stream.shutdown(Shutdown::Both);
                     return Err(std::io::Error::new(
                         ErrorKind::Other,
@@ -1639,6 +2302,10 @@ fn register_session(
                 peers_received: 0,
                 direction,
                 tx,
+                queued_frames: Arc::clone(&queued_frames),
+                queued_bytes: Arc::clone(&queued_bytes),
+                get_block_window: (now, 0),
+                get_headers_window: (now, 0),
                 shutdown_stream,
                 best_height: 0,
                 best_hash: [0u8; 32],
@@ -1653,12 +2320,16 @@ fn register_session(
 
     // Writer thread.
     let writer_ctx = Arc::clone(&ctx);
+    let writer_magic = ctx.p2p_magic;
     thread::spawn(move || {
         while let Ok((kind, payload)) = rx.recv() {
+            let len = payload.len();
+            queued_frames.fetch_sub(1, Ordering::AcqRel);
+            queued_bytes.fetch_sub(len, Ordering::AcqRel);
             if writer_ctx.is_shutdown() {
                 break;
             }
-            if write_frame(&mut write_stream, kind, &payload).is_err() {
+            if write_frame_with_magic(&mut write_stream, writer_magic, kind, &payload).is_err() {
                 let _ = write_stream.shutdown(Shutdown::Both);
                 break;
             }
@@ -1667,13 +2338,14 @@ fn register_session(
 
     // Reader thread.
     let reader_ctx = Arc::clone(&ctx);
+    let reader_magic = ctx.p2p_magic;
     let remote_ip = remote_addr.ip();
     thread::spawn(move || {
         loop {
             if reader_ctx.is_shutdown() {
                 break;
             }
-            match read_frame_session(&mut read_stream) {
+            match read_frame_session(&mut read_stream, reader_magic) {
                 Ok(Some((kind, payload))) => {
                     {
                         let mut st = reader_ctx.state.lock().unwrap();
@@ -1883,6 +2555,25 @@ fn handle_frame(
     kind: u8,
     payload: Vec<u8>,
 ) {
+    // Enforce handshake before accepting data/sync/gossip frames (allow only HELLO/PING/PONG pre-HELLO).
+    if !matches!(kind, MSG_HELLO | MSG_PING | MSG_PONG) {
+        let hello_ok = {
+            let st = ctx.state.lock().unwrap();
+            st.sessions
+                .get(&session_id)
+                .map(|s| s.hello_received)
+                .unwrap_or(false)
+        };
+        if !hello_ok {
+            ctx.record_misbehavior(
+                remote_ip,
+                SCORE_PRE_HELLO_MSG,
+                &format!("P2P message kind {kind} received before HELLO"),
+            );
+            return;
+        }
+    }
+
     match kind {
         MSG_HELLO => {
             let Some((peer_height, peer_tip, peer_addr)) = decode_hello(&payload) else {
@@ -1953,7 +2644,8 @@ fn handle_frame(
                 let mut set = HashSet::new();
                 for s in st.sessions.values() {
                     if let Some(addr) = &s.advertised_addr {
-                        if addr != &st.effective_listen_addr
+                        if is_valid_gossip_addr(addr, remote_ip)
+                            && !st.is_self_target(addr, addr.parse::<SocketAddr>().ok())
                             && !st.banned_ips.contains_key(&s.remote_addr.ip())
                         {
                             set.insert(addr.clone());
@@ -1961,9 +2653,9 @@ fn handle_frame(
                     }
                 }
                 for a in st.known_addrs.keys() {
-                    if a != &st.effective_listen_addr {
-                        let banned = a
-                            .parse::<SocketAddr>()
+                    let sock = a.parse::<SocketAddr>().ok();
+                    if is_valid_gossip_addr(a, remote_ip) && !st.is_self_target(a, sock) {
+                        let banned = sock
                             .map(|sa| st.banned_ips.contains_key(&sa.ip()))
                             .unwrap_or(false);
                         if !banned {
@@ -2011,6 +2703,17 @@ fn handle_frame(
                 );
                 return;
             };
+            // Check per-peer rate limit and send-queue backpressure BEFORE acquiring chain lock.
+            let allowed = {
+                let mut st = ctx.state.lock().unwrap();
+                st.sessions
+                    .get_mut(&session_id)
+                    .map(PeerSession::allow_get_headers)
+                    .unwrap_or(false)
+            };
+            if !allowed {
+                return;
+            }
             let headers = {
                 let chain = ctx.chain.lock().unwrap();
                 chain.get_headers_after(&locator, MAX_HEADERS_PER_MSG)
@@ -2093,6 +2796,18 @@ fn handle_frame(
         MSG_GET_BLOCK => {
             if payload.len() != 32 {
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed GET_BLOCK");
+                return;
+            }
+            // Check per-peer rate limit and send-queue backpressure BEFORE acquiring chain lock
+            // and reading/serializing up to 1 MB block bodies.
+            let allowed = {
+                let mut st = ctx.state.lock().unwrap();
+                st.sessions
+                    .get_mut(&session_id)
+                    .map(PeerSession::allow_get_block)
+                    .unwrap_or(false)
+            };
+            if !allowed {
                 return;
             }
             let hash: Hash32 = payload.try_into().unwrap();
@@ -2458,6 +3173,10 @@ mod tests {
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
                     tx,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
                     shutdown_stream: client,
                     best_height: 0,
                     best_hash: [0u8; 32],
@@ -2538,6 +3257,10 @@ mod tests {
                         peers_received: 0,
                         direction: PeerDirection::Outbound,
                         tx,
+                        queued_frames: Arc::new(AtomicUsize::new(0)),
+                        queued_bytes: Arc::new(AtomicUsize::new(0)),
+                        get_block_window: (Instant::now(), 0),
+                        get_headers_window: (Instant::now(), 0),
                         shutdown_stream: stream,
                         best_height: 0,
                         best_hash: [0u8; 32],
@@ -2602,15 +3325,17 @@ mod tests {
         let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
-        // Connect and exchange Ping/Pong on a persistent TCP stream.
+        // Connect and exchange Ping/Pong on a persistent TCP stream using Devnet magic.
+        let dev_magic = ctx.p2p_magic();
+        assert_eq!(dev_magic, crate::params::DEVNET_P2P_MAGIC);
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let (hello_kind, _hello_payload) = read_frame(&mut stream).unwrap();
+        let (hello_kind, _hello_payload) = read_frame_with_magic(&mut stream, dev_magic).unwrap();
         assert_eq!(hello_kind, MSG_HELLO);
 
         let nonce = 0xdead_beef_cafe_1234u64;
-        write_frame(&mut stream, MSG_PING, &nonce.to_le_bytes()).unwrap();
-        let (pong_kind, pong_payload) = read_frame(&mut stream).unwrap();
+        write_frame_with_magic(&mut stream, dev_magic, MSG_PING, &nonce.to_le_bytes()).unwrap();
+        let (pong_kind, pong_payload) = read_frame_with_magic(&mut stream, dev_magic).unwrap();
         assert_eq!(pong_kind, MSG_PONG);
         assert_eq!(pong_payload, nonce.to_le_bytes());
 
@@ -2673,8 +3398,15 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let (hello_kind, _) = read_frame(&mut stream).unwrap();
+        let (hello_kind, _) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
         assert_eq!(hello_kind, MSG_HELLO);
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, genesis_hash, ""),
+        )
+        .unwrap();
 
         // Craft a header with an impossibly hard target_bits / invalid PoW.
         let bad_hdr = BlockHeader {
@@ -2686,7 +3418,7 @@ mod tests {
             nonce: 0,
         };
         let payload = encode_headers(&[bad_hdr]);
-        write_frame(&mut stream, MSG_HEADERS, &payload).unwrap();
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_HEADERS, &payload).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && !ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
@@ -2708,9 +3440,9 @@ mod tests {
             .unwrap();
 
         // 1) Idle timeout with 0 bytes read returns Ok(None) and keeps stream synchronized.
-        assert!(matches!(read_frame_session(&mut reader), Ok(None)));
+        assert!(matches!(read_frame_session(&mut reader, P2P_MAGIC), Ok(None)));
         write_frame(&mut writer, MSG_PING, &7u64.to_le_bytes()).unwrap();
-        let frame = read_frame_session(&mut reader).unwrap().unwrap();
+        let frame = read_frame_session(&mut reader, P2P_MAGIC).unwrap().unwrap();
         assert_eq!(frame.0, MSG_PING);
         assert_eq!(frame.1, 7u64.to_le_bytes());
 
@@ -2719,7 +3451,7 @@ mod tests {
         writer.write_all(&P2P_MAGIC).unwrap();
         writer.flush().unwrap();
         assert!(matches!(
-            read_frame_session(&mut reader),
+            read_frame_session(&mut reader, P2P_MAGIC),
             Err(FrameError::Io(_))
         ));
     }
@@ -2734,7 +3466,14 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+        assert_eq!(read_frame_with_magic(&mut stream, params.p2p_magic).unwrap().0, MSG_HELLO);
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, genesis_hash, ""),
+        )
+        .unwrap();
 
         // Unknown-parent header batch must not incur ban points.
         let orphan_hdr = BlockHeader {
@@ -2746,7 +3485,13 @@ mod tests {
             nonce: 0,
         };
         for _ in 0..6 {
-            write_frame(&mut stream, MSG_HEADERS, &encode_headers(&[orphan_hdr.clone()])).unwrap();
+            write_frame_with_magic(
+                &mut stream,
+                params.p2p_magic,
+                MSG_HEADERS,
+                &encode_headers(&[orphan_hdr.clone()]),
+            )
+            .unwrap();
         }
 
         // Mildly future timestamp header (> now + MAX_FUTURE_BLOCK_TIME) must not instant-ban.
@@ -2758,10 +3503,17 @@ mod tests {
             target_bits: params.initial_target_bits,
             nonce: 0,
         };
-        write_frame(&mut stream, MSG_HEADERS, &encode_headers(&[future_hdr])).unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HEADERS,
+            &encode_headers(&[future_hdr]),
+        )
+        .unwrap();
 
-        write_frame(&mut stream, MSG_PING, &99u64.to_le_bytes()).unwrap();
-        let (kind, payload) = read_frame(&mut stream).unwrap();
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_PING, &99u64.to_le_bytes())
+            .unwrap();
+        let (kind, payload) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
         assert_eq!(kind, MSG_PONG);
         assert_eq!(payload, 99u64.to_le_bytes());
         assert_eq!(ctx.misbehavior_score(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
@@ -2787,16 +3539,32 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr_b).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+        assert_eq!(read_frame_with_magic(&mut stream, params.p2p_magic).unwrap().0, MSG_HELLO);
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(3, expected_tip, ""),
+        )
+        .unwrap();
 
         // Send all 3 validated headers first.
         let headers: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
-        write_frame(&mut stream, MSG_HEADERS, &encode_headers(&headers)).unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HEADERS,
+            &encode_headers(&headers),
+        )
+        .unwrap();
 
         // Deliver blocks in reverse order: 3, 2, then 1!
-        write_frame(&mut stream, MSG_BLOCK, &blocks[2].to_bytes()).unwrap();
-        write_frame(&mut stream, MSG_BLOCK, &blocks[1].to_bytes()).unwrap();
-        write_frame(&mut stream, MSG_BLOCK, &blocks[0].to_bytes()).unwrap();
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_BLOCK, &blocks[2].to_bytes())
+            .unwrap();
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_BLOCK, &blocks[1].to_bytes())
+            .unwrap();
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_BLOCK, &blocks[0].to_bytes())
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && ctx_b.chain.lock().unwrap().height() < 3 {
@@ -2849,6 +3617,10 @@ mod tests {
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
                     tx,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
                     shutdown_stream: client,
                     best_height: 0,
                     best_hash: [0u8; 32],
@@ -2884,6 +3656,10 @@ mod tests {
                     peers_received: 0,
                     direction: PeerDirection::Inbound,
                     tx,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
                     shutdown_stream: c,
                     best_height: 0,
                     best_hash: [0u8; 32],
@@ -2930,6 +3706,10 @@ mod tests {
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
                     tx,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
                     shutdown_stream: s,
                     best_height: 0,
                     best_hash: [0u8; 32],
@@ -2981,12 +3761,30 @@ mod tests {
         peer_stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        assert_eq!(read_frame(&mut peer_stream).unwrap().0, MSG_HELLO);
+        assert_eq!(
+            read_frame_with_magic(&mut peer_stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
+        write_frame_with_magic(
+            &mut peer_stream,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, [0u8; 32], ""),
+        )
+        .unwrap();
 
         let mut bad_fluff = tx;
         bad_fluff.auth[0].sig[0] ^= 0xff;
         assert_eq!(bad_fluff.txid(), txid);
-        write_frame(&mut peer_stream, MSG_TX_FLUFF, &bad_fluff.to_bytes()).unwrap();
+        write_frame_with_magic(
+            &mut peer_stream,
+            params.p2p_magic,
+            MSG_TX_FLUFF,
+            &bad_fluff.to_bytes(),
+        )
+        .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline && !ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
@@ -2995,6 +3793,502 @@ mod tests {
         assert!(ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert_eq!(ctx.dandelion_stem_pool_len(), 1);
         assert!(!ctx.dandelion_is_fluffed(&txid));
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn cross_network_magic_rejection() {
+        let main_params = NetworkParams::for_network(Network::Mainnet);
+        let test_params = NetworkParams::for_network(Network::Testnet);
+        let dev_params = NetworkParams::for_network(Network::Devnet);
+
+        // Framing roundtrip per network and strict cross-network BadMagic errors.
+        for params in [main_params, test_params, dev_params] {
+            let mut buf = Vec::new();
+            write_frame_with_magic(&mut buf, params.p2p_magic, MSG_PING, &1u64.to_le_bytes())
+                .unwrap();
+            let (k, p) = read_frame_with_magic(&mut Cursor::new(&buf), params.p2p_magic).unwrap();
+            assert_eq!(k, MSG_PING);
+            assert_eq!(p, 1u64.to_le_bytes());
+
+            for other in [main_params, test_params, dev_params] {
+                if other.network != params.network {
+                    assert!(matches!(
+                        read_frame_with_magic(&mut Cursor::new(&buf), other.p2p_magic),
+                        Err(FrameError::BadMagic(m)) if m == params.p2p_magic
+                    ));
+                }
+            }
+        }
+
+        // Live TCP: a Testnet node (XSLT) and Devnet node (XSLD) reject each other immediately.
+        let ctx_test = NodeContext::new(
+            ChainState::new_in_memory(test_params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let test_addr = start_p2p_with_addr(Arc::clone(&ctx_test)).unwrap();
+
+        let ctx_dev = NodeContext::new(
+            ChainState::new_in_memory(dev_params),
+            "127.0.0.1:0".into(),
+            vec![test_addr.to_string()],
+        );
+        let _dev_addr = start_p2p_with_addr(Arc::clone(&ctx_dev)).unwrap();
+
+        // Both nodes should reject the mismatched magic and end up with 0 connected peers.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && (!ctx_test.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                || !ctx_dev.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ctx_test.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(ctx_dev.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(ctx_test.connected_peer_count(), 0);
+        assert_eq!(ctx_dev.connected_peer_count(), 0);
+
+        ctx_dev.shutdown();
+        ctx_test.shutdown();
+    }
+
+    #[test]
+    fn external_addr_hello_and_self_dial_protection() {
+        let params = NetworkParams::for_network(Network::Testnet);
+        let ext = "203.0.113.42:28333".to_string();
+        let ctx = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: vec![ext.clone()],
+                external_addr: Some(ext.clone()),
+                dns_seeds: vec![],
+                peers_file: None,
+            },
+        );
+        // Self external_addr must be stripped from initial_peers and rejected by add_peer/is_self_target.
+        assert!(ctx.peer_list().is_empty());
+        assert_eq!(ctx.advertised_listen_addr(), ext);
+        assert!(ctx.add_peer(&ext).is_err());
+        {
+            let mut st = ctx.state.lock().unwrap();
+            assert!(st.is_self_target(&ext, Some(ext.parse().unwrap())));
+            assert!(!st.add_known_addr(ext.clone(), false));
+        }
+
+        // Live TCP: inbound peer receives `external_addr` in MSG_HELLO, not `127.0.0.1:<ephemeral>`.
+        let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+        let mut stream = TcpStream::connect(bound).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (kind, payload) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
+        assert_eq!(kind, MSG_HELLO);
+        let (_h, _tip, advertised) = decode_hello(&payload).unwrap();
+        assert_eq!(advertised, ext);
+
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn peers_json_save_and_reload_roundtrip() {
+        let mut dir = std::env::temp_dir();
+        let rand_id: u64 = rand::random();
+        dir.push(format!("scruple_p2p_peers_test_{rand_id:016x}"));
+        fs::create_dir_all(&dir).unwrap();
+        let peers_path = dir.join(PEERS_FILENAME);
+
+        let params = NetworkParams::for_network(Network::Testnet);
+        let ctx = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:28333".into(),
+                initial_peers: vec![],
+                external_addr: Some("203.0.113.1:28333".into()),
+                dns_seeds: vec![],
+                peers_file: Some(peers_path.clone()),
+            },
+        );
+
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.add_known_addr("198.51.100.10:28333".into(), false);
+            st.add_known_addr("198.51.100.11:28333".into(), false);
+            st.add_known_addr("203.0.113.99:28333".into(), false);
+            // Mark one peer as failed so it is excluded as unhealthy.
+            st.record_dial_failure("198.51.100.11:28333");
+        }
+        // Ban 203.0.113.99 so it is excluded from persistence.
+        ctx.record_misbehavior(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)), 100, "test ban");
+
+        // Shutdown persists healthy peers atomically to peers.json.
+        ctx.shutdown();
+        assert!(peers_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&peers_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reload into a fresh node with no initial_peers.
+        let ctx2 = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:28334".into(),
+                initial_peers: vec![],
+                external_addr: None,
+                dns_seeds: vec![],
+                peers_file: Some(peers_path.clone()),
+            },
+        );
+        let loaded = ctx2.peer_list();
+        assert_eq!(loaded, vec!["198.51.100.10:28333".to_string()]);
+        // Loaded peers must NOT be marked explicit (subnet diversity still enforced).
+        assert!(ctx2.state.lock().unwrap().explicit_peers.is_empty());
+
+        ctx2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_lan_peer_bypasses_slash16_while_gossip_enforces_it() {
+        use std::net::Ipv6Addr;
+
+        let params = NetworkParams::for_network(Network::Testnet);
+        let lan_peer_1 = "192.168.1.10:28333".to_string();
+        let lan_peer_2 = "192.168.1.11:28333".to_string();
+        let gossip_lan_peer = "192.168.1.99:28333".to_string();
+
+        let ctx = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: vec![lan_peer_1.clone(), lan_peer_2.clone()],
+                external_addr: None,
+                dns_seeds: vec![],
+                peers_file: None,
+            },
+        );
+
+        // Simulate an active outbound session to 192.168.1.10:28333 and 2001:db8:1::1.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c1 = TcpStream::connect(addr).unwrap();
+        let _s1 = listener.accept().unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+        let _s2 = listener.accept().unwrap();
+        let (tx1, _rx1) = mpsc::sync_channel(8);
+        let (tx2, _rx2) = mpsc::sync_channel(8);
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                1,
+                PeerSession {
+                    id: 1,
+                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 28333),
+                    dial_addr: Some(lan_peer_1.clone()),
+                    advertised_addr: None,
+                    hello_received: false,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    tx: tx1,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
+                    shutdown_stream: c1,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: Instant::now(),
+                    last_seen: Instant::now(),
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+            st.sessions.insert(
+                2,
+                PeerSession {
+                    id: 2,
+                    remote_addr: SocketAddr::new(
+                        IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().unwrap()),
+                        28333,
+                    ),
+                    dial_addr: Some("[2001:db8:1::1]:28333".into()),
+                    advertised_addr: None,
+                    hello_received: false,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    tx: tx2,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (Instant::now(), 0),
+                    get_headers_window: (Instant::now(), 0),
+                    shutdown_stream: c2,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: Instant::now(),
+                    last_seen: Instant::now(),
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+        }
+
+        // Explicit LAN peer in the same /16 (192.168.1.11) IS allowed!
+        {
+            let st = ctx.state.lock().unwrap();
+            assert!(st.can_add_outbound(
+                Some(&lan_peer_2),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11)),
+            ));
+            // Gossiped/DNS peer in the same /16 (192.168.1.99) is STILL strictly rejected!
+            assert!(!st.can_add_outbound(
+                Some(&gossip_lan_peer),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99)),
+            ));
+            // Untrusted IPv6 peer in same /32 is STILL strictly rejected!
+            assert!(!st.can_add_outbound(
+                Some("[2001:db8:2::9]:28333"),
+                IpAddr::V6("2001:db8:2::9".parse().unwrap()),
+            ));
+        }
+
+        // Dynamic RPC `add_peer` for a 3rd LAN host marks it explicit and bypasses /16.
+        let lan_peer_3 = "192.168.1.12:28333";
+        // Verify public check before vs after explicit registration.
+        assert!(!ctx.can_add_outbound_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12))));
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.explicit_peers.insert(lan_peer_3.to_string());
+            st.explicit_peer_ips
+                .insert(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12)));
+        }
+        assert!(ctx.can_add_outbound_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12))));
+        // Non-explicit neighbor remains blocked.
+        assert!(!ctx.can_add_outbound_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 13))));
+    }
+
+    #[test]
+    fn dns_seed_multi_record_resolution_and_failure_safety() {
+        let params = NetworkParams::for_network(Network::Testnet);
+        let ctx = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:28333".into(),
+                initial_peers: vec![],
+                external_addr: Some("198.51.100.1:28333".into()),
+                dns_seeds: vec!["nonexistent.invalid.scruple.test:28333".into()],
+                peers_file: None,
+            },
+        );
+
+        // Failing DNS seed returns Err / logs gently and never panics or bans.
+        assert!(resolve_dns_seed("nonexistent.invalid.scruple.test:28333").is_err());
+        assert_eq!(ctx.resolve_and_enqueue_dns_seeds(), 0);
+        assert_eq!(ctx.ban_count(), 0);
+
+        // Localhost / literal resolution works cleanly via ToSocketAddrs.
+        let resolved_lit = resolve_dns_seed("127.0.0.1:28339").unwrap();
+        assert_eq!(resolved_lit, vec!["127.0.0.1:28339".parse::<SocketAddr>().unwrap()]);
+
+        // Multi-record IPv4 + IPv6 expansion skips self, unspecified, port 0, duplicates, and banned.
+        ctx.record_misbehavior(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)), 100, "banned");
+        let multi_records: Vec<SocketAddr> = vec![
+            "198.51.100.1:28333".parse().unwrap(),  // self external_addr -> skip
+            "0.0.0.0:28333".parse().unwrap(),       // unspecified -> skip
+            "198.51.100.2:0".parse().unwrap(),      // port 0 -> skip
+            "203.0.113.55:28333".parse().unwrap(),  // banned -> skip
+            "198.51.100.2:28333".parse().unwrap(),  // valid IPv4 #1
+            "198.51.100.2:28333".parse().unwrap(),  // duplicate -> skip
+            "203.0.113.10:28333".parse().unwrap(),  // valid IPv4 #2
+            "[2001:db8::10]:28333".parse().unwrap(), // valid IPv6 #1
+        ];
+        let added = ctx.enqueue_resolved_dns_addrs(&multi_records);
+        assert_eq!(added, 3);
+        let peers = ctx.peer_list();
+        assert!(peers.contains(&"198.51.100.2:28333".to_string()));
+        assert!(peers.contains(&"203.0.113.10:28333".to_string()));
+        assert!(peers.contains(&"[2001:db8::10]:28333".to_string()));
+        assert!(!peers.contains(&"198.51.100.1:28333".to_string()));
+        assert!(!peers.contains(&"203.0.113.55:28333".to_string()));
+        // DNS-resolved peers are NOT explicit, so /16 & /32 diversity applies to them.
+        assert!(ctx.state.lock().unwrap().explicit_peers.is_empty());
+    }
+
+    #[test]
+    fn gossip_addr_ssrf_private_ranges_privileged_ports_and_hostnames_rejected() {
+        let ext = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // External gossip MUST reject RFC-1918, link-local, CGNAT, ULA, loopback,
+        // IPv4-mapped private IPv6, privileged ports (< 1024), and arbitrary DNS hostnames.
+        for bad in [
+            "10.0.0.1:28333",
+            "172.16.0.5:28333",
+            "192.168.1.10:28333",
+            "169.254.169.254:28333",
+            "169.254.169.254:80",
+            "100.64.0.1:28333",
+            "127.0.0.1:28333",
+            "[::1]:28333",
+            "[fe80::1]:28333",
+            "[fc00::1]:28333",
+            "[fd12:3456::1]:28333",
+            "[::ffff:192.168.1.1]:28333",
+            "[::ffff:169.254.169.254]:28333",
+            "198.51.100.2:80",
+            "198.51.100.2:22",
+            "198.51.100.2:1023",
+            "internal.corp.local:28333",
+            "metadata.google.internal:80",
+            "seed1.testnet.scruple.money:28333",
+        ] {
+            assert!(
+                !is_valid_gossip_addr(bad, ext),
+                "external gossip should reject {bad}"
+            );
+        }
+
+        // Globally routable IPv4 & IPv6 on unprivileged ports (>= 1024) are accepted.
+        assert!(is_valid_gossip_addr("198.51.100.2:28333", ext));
+        assert!(is_valid_gossip_addr("203.0.113.55:1024", ext));
+        assert!(is_valid_gossip_addr("[2001:db8::5]:28333", ext));
+
+        // Loopback local testing still allows numeric loopback/private on ports >= 1024,
+        // while rejecting privileged ports and arbitrary hostnames.
+        assert!(is_valid_gossip_addr("127.0.0.1:28333", lo));
+        assert!(!is_valid_gossip_addr("127.0.0.1:80", lo));
+        assert!(!is_valid_gossip_addr("localhost:28333", lo));
+
+        // Local peers.json persistence still accepts explicit LAN / hostname peers.
+        assert!(is_valid_persisted_peer_addr("192.168.1.10:28333"));
+        assert!(is_valid_persisted_peer_addr("127.0.0.1:28333"));
+        assert!(is_valid_persisted_peer_addr("seed1.testnet.scruple.money:28333"));
+    }
+
+    #[test]
+    fn get_block_and_get_headers_backpressure_and_rate_limiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let _server = listener.accept().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(PEER_SEND_QUEUE_CAP);
+        let qf = Arc::new(AtomicUsize::new(0));
+        let qb = Arc::new(AtomicUsize::new(0));
+        let now = Instant::now();
+        let mut sess = PeerSession {
+            id: 1,
+            remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 28333),
+            dial_addr: None,
+            advertised_addr: None,
+            hello_received: true,
+            peers_received: 0,
+            direction: PeerDirection::Inbound,
+            tx,
+            queued_frames: Arc::clone(&qf),
+            queued_bytes: Arc::clone(&qb),
+            get_block_window: (now, 0),
+            get_headers_window: (now, 0),
+            shutdown_stream: client,
+            best_height: 0,
+            best_hash: [0u8; 32],
+            connected_at: now,
+            last_seen: now,
+            pending_ping: None,
+            last_rtt_ms: None,
+            inflight_blocks: HashMap::new(),
+        };
+
+        // Backpressure check: queued bytes at cap rejects GET_BLOCK & GET_HEADERS immediately.
+        qb.store(MAX_PEER_QUEUED_BYTES, Ordering::Release);
+        assert!(!sess.allow_get_block());
+        assert!(!sess.allow_get_headers());
+        qb.store(0, Ordering::Release);
+
+        // Backpressure check: queued frames at cap rejects immediately.
+        qf.store(PEER_SEND_BACKPRESSURE_FRAMES, Ordering::Release);
+        assert!(!sess.allow_get_block());
+        assert!(!sess.allow_get_headers());
+        qf.store(0, Ordering::Release);
+
+        // Per-window rate limits allow up to MAX_GET_HEADERS_PER_WINDOW and MAX_GET_BLOCK_PER_WINDOW,
+        // then drop excess requests without touching chain.
+        for _ in 0..MAX_GET_HEADERS_PER_WINDOW {
+            assert!(sess.allow_get_headers());
+        }
+        assert!(!sess.allow_get_headers());
+
+        for _ in 0..MAX_GET_BLOCK_PER_WINDOW {
+            assert!(sess.allow_get_block());
+        }
+        assert!(!sess.allow_get_block());
+
+        // Sending tracks queued_frames and queued_bytes accurately.
+        assert!(sess.send(MSG_PING, vec![0u8; 8]));
+        assert_eq!(qf.load(Ordering::Acquire), 1);
+        assert_eq!(qb.load(Ordering::Acquire), 8);
+    }
+
+    #[test]
+    fn pre_hello_data_frames_rejected_while_ping_pong_allowed() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain = ChainState::new_in_memory(params);
+        let genesis_hash = chain.tip_hash();
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
+
+        // Pre-HELLO PING/PONG is allowed with zero misbehavior score.
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_PING, &7u64.to_le_bytes())
+            .unwrap();
+        let (k, p) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
+        assert_eq!(k, MSG_PONG);
+        assert_eq!(p, 7u64.to_le_bytes());
+        assert_eq!(ctx.misbehavior_score(IpAddr::V4(Ipv4Addr::LOCALHOST)), 0);
+
+        // Pre-HELLO GET_BLOCK / GET_HEADERS / GET_PEERS must be ignored (no reply) and penalized.
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_GET_BLOCK, &genesis_hash)
+            .unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_GET_HEADERS,
+            &encode_get_headers(&[genesis_hash]),
+        )
+        .unwrap();
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_GET_PEERS, &[]).unwrap();
+
+        // Send a PING after the 3 rejected frames; the VERY NEXT reply must be PONG (no BLOCK/HEADERS/PEERS).
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_PING, &8u64.to_le_bytes())
+            .unwrap();
+        let (k2, p2) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
+        assert_eq!(k2, MSG_PONG);
+        assert_eq!(p2, 8u64.to_le_bytes());
+        assert_eq!(
+            ctx.misbehavior_score(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            SCORE_PRE_HELLO_MSG * 3
+        );
+        assert!(!ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        // A 4th pre-HELLO data frame pushes score to 100 and bans the peer.
+        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_GET_BLOCK, &genesis_hash)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ctx.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         ctx.shutdown();
     }
 }

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use scruple::chain::{ChainError, ChainState};
 use scruple::p2p::{
-    read_frame, start_p2p_with_addr, write_frame, DandelionConfig, FrameError, NodeContext,
-    MAX_FRAME_LEN, MSG_HELLO, MSG_TX_FLUFF,
+    encode_hello, read_frame, read_frame_with_magic, start_p2p_with_addr, write_frame_with_magic,
+    DandelionConfig, FrameError, NodeContext, MAX_FRAME_LEN, MSG_HELLO, MSG_TX_FLUFF,
 };
 use scruple::params::{Network, NetworkParams, BLOCK_REWARD, MAX_BLOCK_SIZE, P2P_MAGIC};
 use scruple::pow::RandomXEngine;
@@ -431,12 +431,30 @@ fn p2p_mutated_auth_fluff_does_not_relay_or_cancel_stem_embargo() {
     attacker
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    assert_eq!(read_frame(&mut attacker).unwrap().0, MSG_HELLO);
+    assert_eq!(
+        read_frame_with_magic(&mut attacker, params.p2p_magic)
+            .unwrap()
+            .0,
+        MSG_HELLO
+    );
+    write_frame_with_magic(
+        &mut attacker,
+        params.p2p_magic,
+        MSG_HELLO,
+        &encode_hello(0, [0u8; 32], ""),
+    )
+    .unwrap();
 
     let mut mutated = tx;
     mutated.auth[0].sig[0] ^= 0xff;
     assert_eq!(mutated.txid(), txid);
-    write_frame(&mut attacker, MSG_TX_FLUFF, &mutated.to_bytes()).unwrap();
+    write_frame_with_magic(
+        &mut attacker,
+        params.p2p_magic,
+        MSG_TX_FLUFF,
+        &mutated.to_bytes(),
+    )
+    .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && !ctx_a.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)) {

@@ -18,7 +18,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 - **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
 - **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, optional block pruning (`--prune <N>`), and optional persistent transaction index (`--txindex`, mutually exclusive with `--prune`)
 - **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`), gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), and pending outgoing spend locking
-- **Network & RPC:** Persistent framed TCP P2P (`XSL1`), headers-first sync, `/16` IPv4 outbound subnet diversity, misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
+- **Network & RPC:** Persistent framed TCP P2P with per-network magic (`XSL1` mainnet / `XSLT` testnet / `XSLD` devnet), headers-first sync, DNS seed bootstrapping (`scruple.money`), atomic `peers.json` persistence, `--external-addr` NAT/VPS advertisement, `/16` IPv4 & `/32` IPv6 outbound subnet diversity (with explicit `--peer` LAN full-mesh support), misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
 
 ---
 
@@ -77,14 +77,14 @@ Check that:
 # 3. Inspect chain status (automatically authenticates via ./mainnet-data/.cookie)
 ./target/release/scruple info --data-dir ./mainnet-data --rpc 127.0.0.1:18332
 
-# 4. Solo mine with N CPU threads in 2 GB Full-Memory RandomX mode (prompts for passphrase)
+# 4. Continuous headless solo miner (uses get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
 ./target/release/scruple mine \
+  --continuous \
   --data-dir ./mainnet-data \
   --rpc 127.0.0.1:18332 \
   --wallet ./mainnet-wallet.json \
   --threads 8 \
-  --full-mem \
-  --blocks 1
+  --full-mem
 ```
 
 Or launch the desktop GUI with the same Nostr launch anchor:
@@ -97,6 +97,61 @@ Or launch the desktop GUI with the same Nostr launch anchor:
   --nostr-anchor <64-HEX-NOSTR-EVENT-ID> \
   --genesis-time <NOSTR-CREATED-AT-UNIX-TS> \
   --seed <SEED-HOST:18333>
+```
+
+---
+
+## Public Testnet, VPS Seed & Home-LAN Cluster
+
+Scruple ships with a dedicated public **Testnet** (`--network testnet`) isolated from Mainnet and Devnet by its own 4-byte P2P magic (`XSLT`), genesis anchor (`scruple-testnet-v1-scruple.money`), default ports (`P2P 28333`, `RPC 28332`), `coinbase_maturity = 6`, and fast-start LWMA difficulty (`initial_target_bits = 0x1f0fffff`, ~4k RandomX hashes).
+
+### 1. DNS Seed Records (`scruple.money`)
+
+Nodes resolve built-in DNS seeds via multi-record `A`/`AAAA` lookups on startup (and periodically whenever isolated with `0` connected peers). To operate public seeds under `scruple.money`, publish standard DNS `A`/`AAAA` records pointing to your VPS seed IPs:
+
+- **Testnet:** `seed1.testnet.scruple.money`, `seed2.testnet.scruple.money`, `seed3.testnet.scruple.money` (port `28333`)
+- **Mainnet:** `seed1.scruple.money`, `seed2.scruple.money`, `seed3.scruple.money` (port `18333`)
+
+Each hostname may publish multiple `A`/`AAAA` records; Scruple expands all returned addresses while strictly enforcing `/16` IPv4 and `/32` IPv6 outbound diversity across untrusted DNS and gossiped peers.
+
+### 2. Deploy a Public VPS Testnet Seed / Archive Node
+
+Bind P2P to `0.0.0.0:28333`, keep JSON-RPC on localhost (`127.0.0.1:28332` by default for `--network testnet`), and advertise your public numeric IP via `--external-addr <PUBLIC_VPS_IP>:28333` so peers validate and gossip a routable address in `MSG_HELLO` (and the VPS never self-dials):
+
+```bash
+# Open TCP 28333 in your VPS firewall (keep 28332 closed / localhost-only!)
+./target/release/scruple node \
+  --network testnet \
+  --data-dir ./testnet-vps-data \
+  --p2p 0.0.0.0:28333 \
+  --external-addr <PUBLIC_VPS_IP>:28333 \
+  --txindex
+```
+
+Healthy known and connected peers are automatically persisted atomically to `<data-dir>/peers.json` (mode `0600`, up to `256` entries) every 60s and on `SIGINT`/`SIGTERM` shutdown, and reloaded on restart.
+
+### 3. Home-LAN Cluster & Continuous Headless Solo Miner
+
+When running multiple machines on the same home LAN (same `/16`, e.g. `192.168.1.0/24`), explicit `--peer` targets (and RPC `add_peer` targets) bypass the `/16` outbound subnet diversity check so LAN rigs can full-mesh freely while gossiped/DNS peers remain strictly diversity-enforced:
+
+```bash
+# LAN Node 1 (connects to public testnet DNS seeds AND peers with LAN Node 2; pass --no-dns-seeds for offline LANs)
+./target/release/scruple node \
+  --network testnet \
+  --data-dir ./testnet-lan-1 \
+  --p2p 0.0.0.0:28333 \
+  --external-addr 192.168.1.10:28333 \
+  --peer 192.168.1.11:28333
+
+# Continuous headless CPU solo miner against local testnet RPC (28332):
+# Polls `info` every 2s to cancel stale templates immediately, prints live H/s, and exits cleanly on Ctrl-C.
+./target/release/scruple mine \
+  --continuous \
+  --data-dir ./testnet-lan-1 \
+  --rpc 127.0.0.1:28332 \
+  --wallet ./testnet-wallet.json \
+  --threads 8 \
+  --full-mem
 ```
 
 ---

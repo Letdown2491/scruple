@@ -29,6 +29,8 @@ pub const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RPC_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
+/// Maximum number of address hashes accepted in a single `utxos` / `address_history` RPC call.
+pub const MAX_ADDR_HASH_FILTER: usize = 1_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -60,7 +62,7 @@ pub struct ChainInfo {
     pub peers: Vec<String>,
     pub connected_peers: usize,
     pub ban_count: usize,
-    /// Network name (`mainnet` or `devnet`) reported by the node.
+    /// Network name (`mainnet`, `testnet`, or `devnet`) reported by the node.
     #[serde(default)]
     pub network: String,
     /// Coinbase maturity in blocks for the active network.
@@ -887,6 +889,12 @@ fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash3
     let arr = val
         .as_array()
         .ok_or_else(|| "'addr_hashes' must be an array of 64-char hex strings".to_string())?;
+    if arr.len() > MAX_ADDR_HASH_FILTER {
+        return Err(format!(
+            "'addr_hashes' exceeds maximum length ({} > {MAX_ADDR_HASH_FILTER})",
+            arr.len()
+        ));
+    }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let s = item
@@ -1044,7 +1052,11 @@ fn dispatch_rpc(
                     }
                     v
                 }
-                Ok(None) => Vec::new(),
+                Ok(None) => {
+                    return err_resp(
+                        "missing required 'addr_hashes' array (pass an explicit list of 64-char hex address hashes)",
+                    );
+                }
                 Err(e) => return err_resp(e),
             };
             let c = ctx.chain.lock().unwrap();
@@ -1607,6 +1619,328 @@ pub fn call_rpc(
 }
 
 // ---------------------------------------------------------------------------
+// Continuous headless solo miner client (get_block_template + submit_block)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`run_continuous_miner`].
+#[derive(Debug, Clone)]
+pub struct ContinuousMineConfig {
+    pub rpc_addr: String,
+    pub cookie: Option<String>,
+    pub reward_address: String,
+    pub threads: usize,
+    pub full_mem: bool,
+    /// Optional cap on accepted blocks before stopping cleanly (`None` = run until `stop` is set).
+    pub max_blocks: Option<u64>,
+    /// How frequently the background tip watcher polls `info` to cancel stale templates (default 2s).
+    pub poll_interval: Duration,
+    /// How frequently live hashrate stats are printed to stderr (default 5s).
+    pub stats_interval: Duration,
+}
+
+/// Summary statistics returned when [`run_continuous_miner`] stops cleanly.
+#[derive(Debug, Clone, Default)]
+pub struct ContinuousMineStats {
+    pub blocks_found: u64,
+    pub total_hashes: u64,
+    pub stale_restarts: u64,
+}
+
+fn sleep_interruptible(dur: Duration, stop: &AtomicBool, extra_stop: Option<&AtomicBool>) {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed)
+            || extra_stop
+                .map(|b| b.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+}
+
+/// Run a continuous local multi-threaded RandomX solo miner against a Scruple node's JSON-RPC
+/// (`get_block_template` + `submit_block`), with a background tip watcher polling `info` every
+/// `poll_interval` (default 2s) to cancel stale templates immediately and live H/s reporting.
+///
+/// Shuts down cleanly as soon as `stop` becomes `true` (or `max_blocks` accepted blocks are found).
+pub fn run_continuous_miner(
+    config: &ContinuousMineConfig,
+    stop: Arc<AtomicBool>,
+) -> Result<ContinuousMineStats, String> {
+    parse_address(&config.reward_address)?;
+    if config.max_blocks == Some(0) {
+        return Err("max_blocks must be >= 1".into());
+    }
+
+    let threads = config.threads.clamp(1, 64);
+    let mode = if config.full_mem {
+        RandomXMode::FullMemory
+    } else {
+        RandomXMode::Light
+    };
+    let mode_label = if config.full_mem {
+        "Full-Memory 2 GB"
+    } else {
+        "Light 256 MB"
+    };
+    let poll_interval = config.poll_interval.max(Duration::from_millis(200));
+    let stats_interval = config.stats_interval.max(Duration::from_secs(1));
+
+    eprintln!(
+        "[miner] starting continuous solo miner -> rpc={} addr={} threads={} mode={mode_label}",
+        config.rpc_addr, config.reward_address, threads
+    );
+
+    let mut miner = RandomXMiner::new(mode);
+    let hash_counter = Arc::new(AtomicU64::new(0));
+    let blocks_found = Arc::new(AtomicU64::new(0));
+    let current_height = Arc::new(AtomicU64::new(0));
+    let initializing = Arc::new(AtomicBool::new(false));
+    let miner_done = Arc::new(AtomicBool::new(false));
+
+    // Background live hashrate reporter (joined before returning).
+    let stats_handle = {
+        let stop_s = Arc::clone(&stop);
+        let done_s = Arc::clone(&miner_done);
+        let hc_s = Arc::clone(&hash_counter);
+        let bf_s = Arc::clone(&blocks_found);
+        let h_s = Arc::clone(&current_height);
+        let init_s = Arc::clone(&initializing);
+        thread::spawn(move || {
+            let mut last_hashes = 0u64;
+            let mut last_tick = Instant::now();
+            while !stop_s.load(Ordering::Relaxed) && !done_s.load(Ordering::Relaxed) {
+                sleep_interruptible(Duration::from_millis(200), &stop_s, Some(&done_s));
+                if stop_s.load(Ordering::Relaxed) || done_s.load(Ordering::Relaxed) {
+                    break;
+                }
+                let elapsed = last_tick.elapsed();
+                if elapsed >= stats_interval {
+                    let now_hashes = hc_s.load(Ordering::Relaxed);
+                    let delta = now_hashes.saturating_sub(last_hashes);
+                    let hps = (delta as f64) / elapsed.as_secs_f64();
+                    let height = h_s.load(Ordering::Relaxed);
+                    let found = bf_s.load(Ordering::Relaxed);
+                    if init_s.load(Ordering::Relaxed) {
+                        eprintln!(
+                            "[miner] initializing RandomX dataset... (height={height}, blocks_found={found})"
+                        );
+                    } else {
+                        eprintln!(
+                            "[miner] height={height}  hashrate={hps:.1} H/s  total_hashes={now_hashes}  blocks_found={found}"
+                        );
+                    }
+                    last_hashes = now_hashes;
+                    last_tick = Instant::now();
+                }
+            }
+        })
+    };
+
+    let mut stats = ContinuousMineStats::default();
+    let mut last_seed: Option<Hash32> = None;
+    let mut fatal_err: Option<String> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(max) = config.max_blocks {
+            if stats.blocks_found >= max {
+                break;
+            }
+        }
+
+        let tpl = match call_rpc(
+            &config.rpc_addr,
+            "get_block_template",
+            serde_json::json!({ "address": &config.reward_address }),
+            config.cookie.as_deref(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                if e.contains("unauthorized") || e.contains("invalid") || e.contains("missing") {
+                    fatal_err = Some(format!("get_block_template failed: {e}"));
+                    break;
+                }
+                eprintln!("[miner] get_block_template error: {e}; retrying in 2s...");
+                sleep_interruptible(Duration::from_secs(2), &stop, None);
+                continue;
+            }
+        };
+
+        let height = tpl["height"].as_u64().unwrap_or(0);
+        let prev_hash_hex = tpl["prev_hash"].as_str().unwrap_or("").to_string();
+        let seed_hex = tpl["seed_hash"].as_str().unwrap_or("");
+        let block_hex = tpl["block_hex"].as_str().unwrap_or("");
+
+        let seed_raw = match hex::decode(seed_hex) {
+            Ok(b) => b,
+            Err(e) => {
+                fatal_err = Some(format!("invalid seed_hash in template: {e}"));
+                break;
+            }
+        };
+        let seed: Hash32 = match seed_raw.try_into() {
+            Ok(s) => s,
+            Err(_) => {
+                fatal_err = Some("template seed_hash is not 32 bytes".into());
+                break;
+            }
+        };
+        let block_raw = match hex::decode(block_hex) {
+            Ok(b) => b,
+            Err(e) => {
+                fatal_err = Some(format!("invalid block_hex in template: {e}"));
+                break;
+            }
+        };
+        let mut block = match Block::from_bytes(&block_raw) {
+            Ok(b) => b,
+            Err(e) => {
+                fatal_err = Some(format!("failed to decode template block: {e}"));
+                break;
+            }
+        };
+
+        current_height.store(height, Ordering::Relaxed);
+
+        if last_seed != Some(seed) {
+            if config.full_mem {
+                eprintln!(
+                    "[miner] initializing RandomX Full-Memory dataset (~2 GB) for seed {}..",
+                    &seed_hex[..seed_hex.len().min(12)]
+                );
+            }
+            initializing.store(true, Ordering::Relaxed);
+            if let Err(e) = miner.ensure_seed(seed) {
+                initializing.store(false, Ordering::Relaxed);
+                fatal_err = Some(format!("RandomX initialization failed: {e}"));
+                break;
+            }
+            initializing.store(false, Ordering::Relaxed);
+            last_seed = Some(seed);
+        }
+
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // Background tip watcher: polls `info` every `poll_interval` and checks `stop` every 100ms.
+        let template_cancel = Arc::new(AtomicBool::new(false));
+        let stale_flag = Arc::new(AtomicBool::new(false));
+        let watcher_done = Arc::new(AtomicBool::new(false));
+        let watcher_handle = {
+            let cancel_w = Arc::clone(&template_cancel);
+            let stale_w = Arc::clone(&stale_flag);
+            let done_w = Arc::clone(&watcher_done);
+            let stop_w = Arc::clone(&stop);
+            let rpc_w = config.rpc_addr.clone();
+            let cookie_w = config.cookie.clone();
+            let expected_tip = prev_hash_hex.clone();
+            thread::spawn(move || {
+                let mut last_poll = Instant::now();
+                while !done_w.load(Ordering::Relaxed) {
+                    if stop_w.load(Ordering::Relaxed) {
+                        cancel_w.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    if last_poll.elapsed() >= poll_interval {
+                        last_poll = Instant::now();
+                        if let Ok(info_val) =
+                            call_rpc(&rpc_w, "info", serde_json::json!({}), cookie_w.as_deref())
+                        {
+                            if let Some(tip) = info_val.get("tip_hash").and_then(|v| v.as_str()) {
+                                if !expected_tip.is_empty() && tip != expected_tip {
+                                    eprintln!(
+                                        "[miner] tip changed ({}.. -> {}..); refreshing template for height {height}",
+                                        &expected_tip[..expected_tip.len().min(12)],
+                                        &tip[..tip.len().min(12)]
+                                    );
+                                    stale_w.store(true, Ordering::SeqCst);
+                                    cancel_w.store(true, Ordering::SeqCst);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            })
+        };
+
+        let solved = miner.mine_header(
+            seed,
+            block.header.clone(),
+            threads,
+            Arc::clone(&template_cancel),
+            Arc::clone(&hash_counter),
+        );
+
+        watcher_done.store(true, Ordering::SeqCst);
+        let _ = watcher_handle.join();
+
+        match solved {
+            Ok(Some((solved_hdr, pow_hash))) => {
+                block.header = solved_hdr;
+                let block_hash_hex = hex::encode(block.header.block_hash());
+                match call_rpc(
+                    &config.rpc_addr,
+                    "submit_block",
+                    serde_json::json!({ "block_hex": hex::encode(block.to_bytes()) }),
+                    config.cookie.as_deref(),
+                ) {
+                    Ok(resp) => {
+                        stats.blocks_found += 1;
+                        blocks_found.store(stats.blocks_found, Ordering::Relaxed);
+                        let became_tip = resp
+                            .get("became_tip")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let accepted_h = resp
+                            .get("height")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(height);
+                        eprintln!(
+                            "[miner] FOUND BLOCK! height={accepted_h} hash={}.. pow={}.. became_tip={became_tip} (total_found={})",
+                            &block_hash_hex[..16],
+                            hex::encode(&pow_hash[..8]),
+                            stats.blocks_found
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("[miner] submit_block rejected (stale/orphan): {e}");
+                    }
+                }
+            }
+            Ok(None) => {
+                if stale_flag.load(Ordering::Relaxed) {
+                    stats.stale_restarts += 1;
+                }
+            }
+            Err(e) => {
+                fatal_err = Some(format!("RandomX mining error: {e}"));
+                break;
+            }
+        }
+    }
+
+    miner_done.store(true, Ordering::SeqCst);
+    let _ = stats_handle.join();
+
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+
+    stats.total_hashes = hash_counter.load(Ordering::Relaxed);
+    eprintln!(
+        "[miner] stopped cleanly (blocks_found={}, total_hashes={}, stale_restarts={})",
+        stats.blocks_found, stats.total_hashes, stats.stale_restarts
+    );
+    Ok(stats)
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1909,6 +2243,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty.as_array().unwrap().len(), 0);
+
+        // Omitting addr_hashes (or passing null) must error instead of dumping the full UTXO set (M-4).
+        let missing_err = call_rpc(&addr_str, "utxos", serde_json::json!({}), Some(&cookie))
+            .unwrap_err();
+        assert!(missing_err.contains("addr_hashes"), "err={missing_err}");
+        let null_err = call_rpc(
+            &addr_str,
+            "utxos",
+            serde_json::json!({ "addr_hashes": null }),
+            Some(&cookie),
+        )
+        .unwrap_err();
+        assert!(null_err.contains("addr_hashes"), "err={null_err}");
+
+        // Overlong addr_hashes array (> MAX_ADDR_HASH_FILTER) must error cleanly (L-7).
+        let huge_filter: Vec<String> = (0..=MAX_ADDR_HASH_FILTER)
+            .map(|_| hex::encode([0x11u8; 32]))
+            .collect();
+        let cap_err = call_rpc(
+            &addr_str,
+            "utxos",
+            serde_json::json!({ "addr_hashes": huge_filter }),
+            Some(&cookie),
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("maximum length"), "err={cap_err}");
 
         // Invalid types in address_history, get_block, and mine are rejected cleanly.
         assert!(call_rpc(

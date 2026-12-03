@@ -11,7 +11,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use scruple::chain::{ChainConfig, ChainState};
 use scruple::crypto::{parse_address, Hash32};
-use scruple::p2p::{start_p2p, BanInfo, NodeContext, PeerDirection, PeerInfo};
+use scruple::p2p::{
+    start_p2p, BanInfo, NodeContext, NodeContextConfig, PeerDirection, PeerInfo, PEERS_FILENAME,
+};
 use scruple::params::{
     Network, NetworkParams, BLOCK_REWARD, DUST_FLOOR, GRAINS_PER_SCRUPLE, MAX_BLOCK_SIZE,
     MAX_MEMPOOL_BYTES, SYMBOL, TICKER,
@@ -30,23 +32,31 @@ const MIN_PRUNE_KEEP: u64 = 288;
     about = "Scruple (XSL / ℈) — minimalist pure-Rust desktop node & wallet"
 )]
 struct Args {
-    /// mainnet refuses to start on the all-zero placeholder anchor; use devnet for local testing
+    /// mainnet refuses to start on the all-zero placeholder anchor; use testnet or devnet for testing
     #[arg(long, default_value = "mainnet")]
     network: Network,
     #[arg(long, default_value = "./data")]
     data_dir: PathBuf,
     #[arg(long, default_value = "./wallet.json")]
     wallet: PathBuf,
-    #[arg(long, default_value = "127.0.0.1:18333")]
-    p2p: String,
-    #[arg(long, default_value = "127.0.0.1:18332")]
-    rpc: String,
-    /// Initial peer addresses (repeatable)
+    /// TCP P2P bind address (defaults to 127.0.0.1:<network default_p2p_port>)
+    #[arg(long)]
+    p2p: Option<String>,
+    /// HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>)
+    #[arg(long)]
+    rpc: Option<String>,
+    /// Public reachable host:port advertised in P2P HELLO instead of --p2p
+    #[arg(long)]
+    external_addr: Option<String>,
+    /// Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
     #[arg(long = "peer")]
     peers: Vec<String>,
-    /// Seed peer addresses for bootstrapping (repeatable)
+    /// Extra DNS/bootstrap seed addresses (repeatable, host:port)
     #[arg(long = "seed")]
     seeds: Vec<String>,
+    /// Disable built-in network DNS seed resolution
+    #[arg(long, default_value_t = false)]
+    no_dns_seeds: bool,
     /// Optional block pruning: keep only the most recent N (>= 288) full blocks
     #[arg(long)]
     prune: Option<u64>,
@@ -1973,7 +1983,13 @@ fn install_unicode_symbol_font(ctx: &egui::Context) {
 }
 
 fn build_params(args: &Args) -> Result<NetworkParams, String> {
-    let mut params = match &args.nostr_anchor {
+    if args.nostr_anchor.is_none() && args.genesis_time.is_some() {
+        return Err(
+            "--genesis-time requires --nostr-anchor (refusing to silently override the network genesis timestamp)"
+                .into(),
+        );
+    }
+    let params = match &args.nostr_anchor {
         Some(anchor) => {
             if args.network == Network::Mainnet && args.genesis_time.is_none() {
                 return Err(
@@ -1988,9 +2004,6 @@ fn build_params(args: &Args) -> Result<NetworkParams, String> {
         }
         None => NetworkParams::for_network(args.network),
     };
-    if let Some(ts) = args.genesis_time {
-        params.genesis_timestamp = ts;
-    }
     Ok(params)
 }
 
@@ -1998,10 +2011,41 @@ fn ensure_launchable(params: &NetworkParams) -> Result<(), String> {
     if params.is_placeholder_anchor() {
         return Err("refusing to start mainnet on the pre-launch placeholder genesis anchor: pass \
              --nostr-anchor <64-hex event id> --genesis-time <unix ts> from the published Nostr \
-             launch note (verify with `scruple genesis` first), or use --network devnet for local testing"
+             launch note (verify with `scruple genesis` first), or use --network testnet / --network devnet"
             .into());
     }
     Ok(())
+}
+
+fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams) -> String {
+    arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_p2p_port))
+}
+
+fn resolve_rpc_addr(arg: Option<String>, params: &NetworkParams) -> String {
+    arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_rpc_port))
+}
+
+fn collect_dns_seeds(
+    cli_seeds: Vec<String>,
+    params: &NetworkParams,
+    no_dns_seeds: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for s in cli_seeds {
+        let trimmed = s.trim().to_string();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            out.push(trimmed);
+        }
+    }
+    if !no_dns_seeds {
+        for &seed in params.default_dns_seeds {
+            if seen.insert(seed.to_string()) {
+                out.push(seed.to_string());
+            }
+        }
+    }
+    out
 }
 
 fn check_prune(prune: Option<u64>) -> Result<(), String> {
@@ -2029,8 +2073,10 @@ fn run_gui() -> Result<(), String> {
     let params = build_params(&args)?;
     ensure_launchable(&params)?;
     check_storage_flags(args.prune, args.txindex)?;
+    let p2p_addr = resolve_p2p_addr(args.p2p, &params);
+    let rpc_addr = resolve_rpc_addr(args.rpc, &params);
 
-    if let Ok(addr) = args.rpc.parse::<std::net::SocketAddr>() {
+    if let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() {
         if !addr.ip().is_loopback() {
             eprintln!(
                 "[warn] JSON-RPC is bound to non-loopback address {addr}; RPC traffic is plaintext HTTP"
@@ -2076,20 +2122,30 @@ fn run_gui() -> Result<(), String> {
     };
 
     let mut initial_peers = Vec::new();
-    let mut seen = HashSet::new();
-    for p in args.peers.into_iter().chain(args.seeds.into_iter()) {
+    let mut seen_peers = HashSet::new();
+    for p in args.peers {
         let trimmed = p.trim().to_string();
-        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+        if !trimmed.is_empty() && seen_peers.insert(trimmed.clone()) {
             initial_peers.push(trimmed);
         }
     }
+    let dns_seeds = collect_dns_seeds(args.seeds, &params, args.no_dns_seeds);
 
-    let ctx = NodeContext::new(chain, args.p2p, initial_peers);
+    let ctx = NodeContext::new_with_config(
+        chain,
+        NodeContextConfig {
+            listen_addr: p2p_addr,
+            initial_peers,
+            external_addr: args.external_addr,
+            dns_seeds,
+            peers_file: Some(args.data_dir.join(PEERS_FILENAME)),
+        },
+    );
     if let Err(e) = start_p2p(ctx.clone()) {
         ctx.shutdown();
         return Err(format!("failed to start P2P listener: {e}"));
     }
-    if let Err(e) = start_rpc(ctx.clone(), args.rpc.clone(), &args.data_dir) {
+    if let Err(e) = start_rpc(ctx.clone(), rpc_addr.clone(), &args.data_dir) {
         ctx.shutdown();
         return Err(format!("failed to start RPC server: {e}"));
     }
@@ -2114,7 +2170,7 @@ fn run_gui() -> Result<(), String> {
                 args.wallet,
                 encrypted_on_disk,
                 args.network,
-                args.rpc,
+                rpc_addr,
             )))
         }),
     )
@@ -2145,13 +2201,48 @@ mod tests {
         assert_eq!(args.network, Network::Mainnet);
         let params = build_params(&args).unwrap();
         assert!(ensure_launchable(&params).is_err());
+        assert_eq!(resolve_p2p_addr(args.p2p, &params), "127.0.0.1:18333");
+        assert_eq!(resolve_rpc_addr(args.rpc, &params), "127.0.0.1:18332");
         assert!(check_prune(Some(10)).is_err());
         assert!(check_prune(Some(MIN_PRUNE_KEEP)).is_ok());
         assert!(check_storage_flags(Some(MIN_PRUNE_KEEP), true).is_err());
         assert!(check_storage_flags(None, true).is_ok());
 
+        let args_test = Args::try_parse_from([
+            "scruple-gui",
+            "--network",
+            "testnet",
+            "--external-addr",
+            "seed1.testnet.scruple.money:28333",
+            "--no-dns-seeds",
+        ])
+        .unwrap();
+        assert_eq!(args_test.network, Network::Testnet);
+        let test_params = build_params(&args_test).unwrap();
+        assert!(ensure_launchable(&test_params).is_ok());
+        assert_eq!(resolve_p2p_addr(args_test.p2p, &test_params), "127.0.0.1:28333");
+        assert_eq!(resolve_rpc_addr(args_test.rpc, &test_params), "127.0.0.1:28332");
+        assert_eq!(
+            args_test.external_addr.as_deref(),
+            Some("seed1.testnet.scruple.money:28333")
+        );
+        assert!(args_test.no_dns_seeds);
+        assert!(collect_dns_seeds(args_test.seeds.clone(), &test_params, true).is_empty());
+        assert_eq!(collect_dns_seeds(args_test.seeds, &test_params, false).len(), 3);
+
         let args_tx = Args::try_parse_from(["scruple-gui", "--txindex"]).unwrap();
         assert!(args_tx.txindex);
         assert!(args_tx.prune.is_none());
+
+        // M-5: --genesis-time without --nostr-anchor must be rejected.
+        let args_bad_ts = Args::try_parse_from([
+            "scruple-gui",
+            "--network",
+            "testnet",
+            "--genesis-time",
+            "1800000000",
+        ])
+        .unwrap();
+        assert!(build_params(&args_bad_ts).is_err());
     }
 }

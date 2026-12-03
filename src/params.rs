@@ -50,14 +50,37 @@ pub const BLOCK_VERSION: u8 = 1;
 /// Address version 1: SQIsign Round-3 Level 1 (83 B pubkey, 176 B compressed sig).
 pub const ADDR_VERSION_SQISIGN_L1: u8 = 1;
 
-/// Protocol magic bytes for Scruple P2P framing.
+/// Protocol magic bytes for Scruple Mainnet P2P framing (kept for backward compatibility).
 pub const P2P_MAGIC: [u8; 4] = *b"XSL1";
+
+/// Protocol magic bytes for Scruple Testnet P2P framing.
+pub const TESTNET_P2P_MAGIC: [u8; 4] = *b"XSLT";
+
+/// Protocol magic bytes for Scruple Devnet P2P framing.
+pub const DEVNET_P2P_MAGIC: [u8; 4] = *b"XSLD";
+
+/// Default DNS seed host:port entries for Mainnet.
+pub const MAINNET_DNS_SEEDS: &[&str] = &[
+    "seed1.scruple.money:18333",
+    "seed2.scruple.money:18333",
+    "seed3.scruple.money:18333",
+];
+
+/// Default DNS seed host:port entries for Testnet.
+pub const TESTNET_DNS_SEEDS: &[&str] = &[
+    "seed1.testnet.scruple.money:28333",
+    "seed2.testnet.scruple.money:28333",
+    "seed3.testnet.scruple.money:28333",
+];
 
 /// Mainnet Nostr fair-launch genesis anchor placeholder.
 ///
 /// LAUNCH DAY: Replace these 32 bytes with the founder's real Nostr launch announcement
 /// event ID (SHA-256 hex), or pass `--nostr-anchor <64-hex> --genesis-time <unix>` at runtime.
 pub const MAINNET_GENESIS_ANCHOR_PLACEHOLDER: Hash32 = [0u8; 32];
+
+/// Deterministic public testnet genesis anchor (`scruple.money` v1 testnet).
+pub const TESTNET_GENESIS_ANCHOR: Hash32 = *b"scruple-testnet-v1-scruple.money";
 
 /// Deterministic default devnet genesis anchor for local development and testing.
 pub const DEVNET_GENESIS_ANCHOR: Hash32 = *b"scruple-devnet-nostr-anchor-v1!!";
@@ -66,6 +89,8 @@ pub const DEVNET_GENESIS_ANCHOR: Hash32 = *b"scruple-devnet-nostr-anchor-v1!!";
 pub enum Network {
     /// Production parameters (5-minute blocks, higher initial difficulty).
     Mainnet,
+    /// Public testnet (5-minute target, fast initial difficulty then LWMA adapts, dedicated ports/magic).
+    Testnet,
     /// Local/alpha development network (5-minute target, easy initial difficulty for instant laptop mining).
     Devnet,
 }
@@ -83,6 +108,14 @@ pub struct NetworkParams {
     /// Cryptographically committed into both `genesis_block()` and `genesis_randomx_seed()`,
     /// proving Block 1 was mined strictly after the Nostr launch announcement.
     pub genesis_anchor: Hash32,
+    /// Per-network 4-byte P2P framing magic (`XSL1` mainnet, `XSLT` testnet, `XSLD` devnet).
+    pub p2p_magic: [u8; 4],
+    /// Default TCP P2P listening port for this network.
+    pub default_p2p_port: u16,
+    /// Default HTTP JSON-RPC listening port for this network.
+    pub default_rpc_port: u16,
+    /// Built-in DNS seed endpoints (`host:port`) resolved on startup when DNS seeding is enabled.
+    pub default_dns_seeds: &'static [&'static str],
 }
 
 impl NetworkParams {
@@ -99,6 +132,25 @@ impl NetworkParams {
                 genesis_timestamp: 1_796_256_000, // 2026-12-03 00:00:00 UTC
                 genesis_seed: b"scruple-mainnet-genesis-v1",
                 genesis_anchor: MAINNET_GENESIS_ANCHOR_PLACEHOLDER,
+                p2p_magic: P2P_MAGIC,
+                default_p2p_port: 18333,
+                default_rpc_port: 18332,
+                default_dns_seeds: MAINNET_DNS_SEEDS,
+            },
+            Network::Testnet => Self {
+                network,
+                target_block_time_secs: 300, // 5 minutes
+                coinbase_maturity: 6,        // ~30 minutes
+                // Compact target: 0x1f0fffff (~4k expected RandomX hashes; fast start then LWMA adapts)
+                initial_target_bits: 0x1f0f_ffff,
+                max_target_bits: 0x207f_ffff,
+                genesis_timestamp: 1_796_256_000, // 2026-12-03 00:00:00 UTC
+                genesis_seed: b"scruple-testnet-genesis-v1",
+                genesis_anchor: TESTNET_GENESIS_ANCHOR,
+                p2p_magic: TESTNET_P2P_MAGIC,
+                default_p2p_port: 28333,
+                default_rpc_port: 28332,
+                default_dns_seeds: TESTNET_DNS_SEEDS,
             },
             Network::Devnet => Self {
                 network,
@@ -110,6 +162,10 @@ impl NetworkParams {
                 genesis_timestamp: 1_796_256_000,
                 genesis_seed: b"scruple-devnet-genesis-v1",
                 genesis_anchor: DEVNET_GENESIS_ANCHOR,
+                p2p_magic: DEVNET_P2P_MAGIC,
+                default_p2p_port: 18333,
+                default_rpc_port: 18332,
+                default_dns_seeds: &[],
             },
         }
     }
@@ -176,10 +232,67 @@ mod tests {
 
         // Mainnet default is flagged as placeholder until launch day.
         assert!(NetworkParams::for_network(Network::Mainnet).is_placeholder_anchor());
+        assert!(!NetworkParams::for_network(Network::Testnet).is_placeholder_anchor());
         assert!(!NetworkParams::for_network(Network::Devnet).is_placeholder_anchor());
 
         // Reject invalid hex / wrong length.
         assert!(NetworkParams::with_nostr_anchor(Network::Mainnet, "deadbeef", 100).is_err());
         assert!(NetworkParams::with_nostr_anchor(Network::Mainnet, "zz", 100).is_err());
+    }
+
+    #[test]
+    fn per_network_magic_ports_dns_seeds_and_testnet_consensus() {
+        let main = NetworkParams::for_network(Network::Mainnet);
+        let test = NetworkParams::for_network(Network::Testnet);
+        let dev = NetworkParams::for_network(Network::Devnet);
+
+        // Distinct per-network P2P magic bytes (Mainnet keeps P2P_MAGIC = "XSL1").
+        assert_eq!(main.p2p_magic, *b"XSL1");
+        assert_eq!(main.p2p_magic, P2P_MAGIC);
+        assert_eq!(test.p2p_magic, *b"XSLT");
+        assert_eq!(dev.p2p_magic, *b"XSLD");
+        assert_ne!(main.p2p_magic, test.p2p_magic);
+        assert_ne!(test.p2p_magic, dev.p2p_magic);
+        assert_ne!(main.p2p_magic, dev.p2p_magic);
+
+        // Default P2P & RPC ports.
+        assert_eq!(main.default_p2p_port, 18333);
+        assert_eq!(main.default_rpc_port, 18332);
+        assert_eq!(test.default_p2p_port, 28333);
+        assert_eq!(test.default_rpc_port, 28332);
+        assert_eq!(dev.default_p2p_port, 18333);
+        assert_eq!(dev.default_rpc_port, 18332);
+
+        // Built-in DNS seeds.
+        assert_eq!(
+            main.default_dns_seeds,
+            &[
+                "seed1.scruple.money:18333",
+                "seed2.scruple.money:18333",
+                "seed3.scruple.money:18333",
+            ]
+        );
+        assert_eq!(
+            test.default_dns_seeds,
+            &[
+                "seed1.testnet.scruple.money:28333",
+                "seed2.testnet.scruple.money:28333",
+                "seed3.testnet.scruple.money:28333",
+            ]
+        );
+        assert!(dev.default_dns_seeds.is_empty());
+
+        // Testnet consensus parameters.
+        assert_eq!(test.target_block_time_secs, 300);
+        assert_eq!(test.coinbase_maturity, 6);
+        assert_eq!(test.initial_target_bits, 0x1f0f_ffff);
+        assert_eq!(test.max_target_bits, 0x207f_ffff);
+        assert_eq!(test.genesis_timestamp, 1_796_256_000);
+        assert_eq!(test.genesis_seed, b"scruple-testnet-genesis-v1");
+        assert_eq!(test.genesis_anchor, *b"scruple-testnet-v1-scruple.money");
+
+        // NetworkParams remains Copy.
+        let copy_check: NetworkParams = test;
+        assert_eq!(copy_check, test);
     }
 }

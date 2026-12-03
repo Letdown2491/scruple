@@ -10,12 +10,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use scruple::chain::ChainState;
 use scruple::crypto::format_address;
 use scruple::p2p::{
-    encode_headers, read_frame, start_p2p_with_addr, write_frame, DandelionConfig, NodeContext,
-    MAX_FRAME_LEN, MSG_HEADERS, MSG_HELLO, MSG_PING, MSG_PONG, MSG_TX_FLUFF,
+    encode_headers, encode_hello, read_frame_with_magic, start_p2p_with_addr,
+    write_frame_with_magic, DandelionConfig, NodeContext, MAX_FRAME_LEN, MSG_HEADERS, MSG_HELLO,
+    MSG_PING, MSG_PONG, MSG_TX_FLUFF,
 };
-use scruple::params::{
-    Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_VERSION, P2P_MAGIC,
-};
+use scruple::params::{Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_VERSION};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine, RandomXMiner, RandomXMode};
 use scruple::rpc::{
     call_rpc, read_rpc_cookie, start_rpc_with_addr, ChainInfo, MAX_RPC_BODY_LEN,
@@ -148,7 +147,19 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, gen_hash, ""),
+        )
+        .unwrap();
 
         // Find a header with valid target_bits that DEFINITELY fails RandomX PoW.
         let mut pow = RandomXEngine::new();
@@ -164,7 +175,13 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
         while pow.verify_header(seed, &bad_hdr).unwrap() {
             bad_hdr.nonce += 1;
         }
-        write_frame(&mut stream, MSG_HEADERS, &encode_headers(&[bad_hdr])).unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HEADERS,
+            &encode_headers(&[bad_hdr]),
+        )
+        .unwrap();
 
         assert!(wait_until(Duration::from_secs(3), || ctx.is_banned(local_ip)));
         assert_eq!(ctx.ban_count(), 1);
@@ -172,7 +189,7 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
         // Subsequent TCP connection from the banned IP must be immediately closed without HELLO.
         let mut stream2 = TcpStream::connect(addr).unwrap();
         stream2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        assert!(read_frame(&mut stream2).is_err());
+        assert!(read_frame_with_magic(&mut stream2, params.p2p_magic).is_err());
 
         ctx.shutdown();
     }
@@ -188,10 +205,15 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
 
         let mut oversized_hdr = [0u8; 9];
-        oversized_hdr[0..4].copy_from_slice(&P2P_MAGIC);
+        oversized_hdr[0..4].copy_from_slice(&params.p2p_magic);
         oversized_hdr[4] = MSG_PING;
         oversized_hdr[5..9].copy_from_slice(&((MAX_FRAME_LEN as u32) + 1).to_le_bytes());
         stream.write_all(&oversized_hdr).unwrap();
@@ -220,21 +242,56 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
 
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_HELLO);
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(3, [0u8; 32], ""),
+        )
+        .unwrap();
 
         // First send a benign missing-UTXO tx -> must NOT ban or add misbehavior score.
         let mut missing_utxo_tx = valid_tx.clone();
         missing_utxo_tx.inputs[0].height = 999;
-        write_frame(&mut stream, MSG_TX_FLUFF, &missing_utxo_tx.to_bytes()).unwrap();
-        write_frame(&mut stream, MSG_PING, &42u64.to_le_bytes()).unwrap();
-        assert_eq!(read_frame(&mut stream).unwrap().0, MSG_PONG);
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_TX_FLUFF,
+            &missing_utxo_tx.to_bytes(),
+        )
+        .unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_PING,
+            &42u64.to_le_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_PONG
+        );
         assert_eq!(ctx.misbehavior_score(local_ip), 0);
         assert!(!ctx.is_banned(local_ip));
 
         // Now corrupt the compressed SQIsign signature bytes on the valid UTXO -> MUST ban!
         let mut bad_sig_tx = valid_tx;
         bad_sig_tx.auth[0].sig[0] ^= 0xff;
-        write_frame(&mut stream, MSG_TX_FLUFF, &bad_sig_tx.to_bytes()).unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_TX_FLUFF,
+            &bad_sig_tx.to_bytes(),
+        )
+        .unwrap();
 
         assert!(wait_until(Duration::from_secs(3), || ctx.is_banned(local_ip)));
         ctx.shutdown();
