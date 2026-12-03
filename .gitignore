@@ -1,0 +1,5 @@
+target/
+n1/
+n2/
+*.cookie
+wallet*.json

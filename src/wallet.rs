@@ -1,0 +1,1317 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use bip39::{Language, Mnemonic};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::crypto::{
+    address_hash_from_pubkey, derive_child_seed, format_address, generate_keypair,
+    generate_keypair_from_seed, sign_message, Hash32, PK_LEN,
+};
+use crate::params::{ADDR_VERSION_SQISIGN_L1, DUST_FLOOR};
+use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo};
+
+/// On-disk wallet envelope format version.
+pub const WALLET_FORMAT_VERSION: u32 = 1;
+/// Default BIP-44-style HD address gap limit for recovery & UTXO rescan.
+pub const DEFAULT_GAP_LIMIT: u32 = 20;
+
+/// Argon2id KDF parameters (OWASP recommended minimum: 19 MiB RAM, 2 iterations, 1 lane).
+const ARGON2_M_COST: u32 = 19_456;
+const ARGON2_T_COST: u32 = 2;
+const ARGON2_P_COST: u32 = 1;
+const MAX_ARGON2_M_COST: u32 = 1_048_576; // 1 GiB upper sanity bound on load
+const MAX_ARGON2_T_COST: u32 = 100;
+const MAX_ARGON2_P_COST: u32 = 16;
+
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+
+#[derive(Debug, Error)]
+pub enum WalletError {
+    #[error("wallet I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("wallet JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] crate::crypto::CryptoError),
+    #[error("invalid BIP-39 mnemonic: {0}")]
+    InvalidMnemonic(String),
+    #[error("wallet is encrypted; passphrase required")]
+    EncryptedWalletRequiresPassphrase,
+    #[error("decryption failed (wrong passphrase or corrupted wallet file)")]
+    DecryptionFailed,
+    #[error("encryption error: {0}")]
+    EncryptionFailed(String),
+    #[error("wallet error: {0}")]
+    Msg(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct KeyRecord {
+    /// Deterministic HD derivation index (`None` for legacy randomly-generated keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub index: Option<u32>,
+    #[zeroize(skip)]
+    pub address: String,
+    #[zeroize(skip)]
+    pub addr_hash_hex: String,
+    #[zeroize(skip)]
+    pub pubkey_hex: String,
+    pub secret_key_hex: String,
+}
+
+impl KeyRecord {
+    pub fn addr_hash(&self) -> Result<Hash32, WalletError> {
+        let b = hex::decode(&self.addr_hash_hex)
+            .map_err(|e| WalletError::Msg(format!("bad addr hex: {e}")))?;
+        b.try_into()
+            .map_err(|_| WalletError::Msg("addr hash must be 32 bytes".into()))
+    }
+
+    pub fn pubkey_bytes(&self) -> Result<[u8; PK_LEN], WalletError> {
+        let b = hex::decode(&self.pubkey_hex)
+            .map_err(|e| WalletError::Msg(format!("bad pubkey hex: {e}")))?;
+        b.try_into()
+            .map_err(|_| WalletError::Msg("pubkey must be 83 bytes".into()))
+    }
+
+    pub fn secret_key_bytes(&self) -> Result<Vec<u8>, WalletError> {
+        hex::decode(&self.secret_key_hex)
+            .map_err(|e| WalletError::Msg(format!("bad secret key hex: {e}")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TxDirection {
+    Sent,
+    Received,
+    Mined,
+}
+
+/// Simple local transaction history record persisted inside the wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxHistoryEntry {
+    pub txid_hex: String,
+    pub direction: TxDirection,
+    pub recipient_address: String,
+    pub amount: u64,
+    pub fee: u64,
+    pub timestamp: u64,
+    pub confirmed: bool,
+    #[serde(default)]
+    pub spent_outpoints: Vec<OutPoint>,
+}
+
+/// Summary returned by [`Wallet::rescan_utxos`] and [`Wallet::rescan_with_query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RescanSummary {
+    /// Number of additional HD addresses derived during the rescan.
+    pub derived_keys: usize,
+    /// Number of active UTXOs belonging to this wallet.
+    pub matched_utxos: usize,
+    /// Total balance (in grains) across all matched UTXOs.
+    pub total_balance: u64,
+    /// Highest HD derivation index observed with an active UTXO.
+    pub highest_used_index: Option<u32>,
+}
+
+/// Breakdown of wallet balances across mature, immature, and pending-spent UTXOs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WalletBalance {
+    /// Mature UTXOs available to spend right now (excludes `pending_spent`).
+    pub spendable: u64,
+    /// Immature coinbase UTXOs awaiting maturity confirmations.
+    pub immature: u64,
+    /// UTXOs locked by locally broadcast unconfirmed outgoing transactions.
+    pub pending_outgoing: u64,
+    /// Total number of active UTXOs owned by this wallet.
+    pub utxo_count: usize,
+}
+
+/// Unified on-disk wallet file envelope supporting both plaintext and Argon2id + ChaCha20-Poly1305
+/// passphrase-encrypted wallets.
+#[derive(Debug, Serialize, Deserialize)]
+struct WalletFileEnvelope {
+    version: u32,
+    encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf_m_cost: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf_t_cost: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kdf_p_cost: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    salt_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonce_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ciphertext_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wallet: Option<Wallet>,
+}
+
+/// Deterministic HD + optionally encrypted SQIsign Round-3 Level 1 wallet.
+///
+/// A single 24-word BIP-39 mnemonic recovers every receiving and change address
+/// derived via `next_address` / `new_address`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct Wallet {
+    /// Hex-encoded 64-byte BIP-39 master seed (`None` only for legacy non-HD wallets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_seed_hex: Option<String>,
+    /// Next HD derivation index to allocate.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub next_index: u32,
+    /// Derived (and any legacy) SQIsign Round-3 Level 1 keypairs.
+    pub keys: Vec<KeyRecord>,
+    /// OutPoints spent by locally broadcast transactions not yet confirmed in a block.
+    /// Excluded from coin selection in `build_and_sign_tx` to prevent double-spends.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub pending_spent: HashSet<OutPoint>,
+    /// Local transaction history records.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub tx_history: Vec<TxHistoryEntry>,
+}
+
+impl Wallet {
+    /// Generate a brand-new HD wallet backed by a fresh 24-word BIP-39 mnemonic (256-bit entropy).
+    ///
+    /// Automatically derives address index `0` so the wallet is immediately ready to receive
+    /// or mine. Returns `(wallet, mnemonic_phrase)` — display `mnemonic_phrase` once to the user
+    /// for offline paper backup.
+    pub fn create_new() -> (Self, String) {
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *entropy);
+        let mnemonic = Mnemonic::from_entropy(&*entropy).expect("32-byte entropy yields 24 words");
+        let phrase = mnemonic.to_string();
+        let seed = Zeroizing::new(mnemonic.to_seed(""));
+
+        let mut wallet = Self {
+            master_seed_hex: Some(hex::encode(&*seed)),
+            next_index: 0,
+            keys: Vec::new(),
+            pending_spent: HashSet::new(),
+            tx_history: Vec::new(),
+        };
+        // Pre-derive index 0 so the first receive/mining address is ready immediately.
+        wallet.next_address();
+        (wallet, phrase)
+    }
+
+    /// Recover a deterministic HD wallet from a BIP-39 mnemonic phrase and pre-derive
+    /// `gap_limit` initial addresses (`0..gap_limit`).
+    ///
+    /// Call [`Wallet::rescan_utxos`] afterward to automatically expand beyond `gap_limit`
+    /// if more historical receive/change addresses were used.
+    pub fn from_mnemonic(phrase: &str, gap_limit: u32) -> Result<Self, WalletError> {
+        let mnemonic = Mnemonic::parse_in(Language::English, phrase.trim())
+            .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+        let seed = Zeroizing::new(mnemonic.to_seed(""));
+
+        let mut wallet = Self {
+            master_seed_hex: Some(hex::encode(&*seed)),
+            next_index: 0,
+            keys: Vec::with_capacity(gap_limit as usize),
+            pending_spent: HashSet::new(),
+            tx_history: Vec::new(),
+        };
+        for _ in 0..gap_limit {
+            wallet.next_address();
+        }
+        Ok(wallet)
+    }
+
+    /// Returns `true` if this wallet is backed by a deterministic HD master seed.
+    pub fn is_hd(&self) -> bool {
+        self.master_seed_hex.is_some()
+    }
+
+    fn decode_master_seed(&self) -> Result<Option<Zeroizing<[u8; 64]>>, WalletError> {
+        let Some(hex_str) = &self.master_seed_hex else {
+            return Ok(None);
+        };
+        let raw = Zeroizing::new(
+            hex::decode(hex_str)
+                .map_err(|e| WalletError::Msg(format!("invalid master_seed_hex: {e}")))?,
+        );
+        let arr: [u8; 64] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Msg("master_seed_hex must decode to 64 bytes".into()))?;
+        Ok(Some(Zeroizing::new(arr)))
+    }
+
+    fn validate_and_normalize(&mut self) -> Result<(), WalletError> {
+        let _ = self.decode_master_seed()?;
+        // Ensure `next_index` is strictly greater than any existing HD key index.
+        if let Some(max_idx) = self.keys.iter().filter_map(|k| k.index).max() {
+            let min_next = max_idx
+                .checked_add(1)
+                .ok_or_else(|| WalletError::Msg("HD index overflow".into()))?;
+            if self.next_index < min_next {
+                self.next_index = min_next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Deterministically derive the SQIsign keypair at HD `index` without mutating the wallet.
+    pub fn derive_key_at(&self, index: u32) -> Result<KeyRecord, WalletError> {
+        let seed = self
+            .decode_master_seed()?
+            .ok_or_else(|| WalletError::Msg("wallet has no HD master seed".into()))?;
+        let child_seed = Zeroizing::new(derive_child_seed(&seed, index));
+        let (pk, mut sk) = generate_keypair_from_seed(*child_seed);
+        let hash = address_hash_from_pubkey(&pk);
+        let rec = KeyRecord {
+            index: Some(index),
+            address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
+            addr_hash_hex: hex::encode(hash),
+            pubkey_hex: hex::encode(pk),
+            secret_key_hex: hex::encode(&sk),
+        };
+        sk.zeroize();
+        Ok(rec)
+    }
+
+    /// Derive and store the next deterministic SQIsign Round-3 Level 1 address
+    /// (incrementing `next_index`), or fall back to OS randomness for legacy non-HD wallets.
+    pub fn next_address(&mut self) -> KeyRecord {
+        if self.master_seed_hex.is_some() {
+            let idx = self.next_index;
+            let rec = self
+                .derive_key_at(idx)
+                .expect("validated HD master seed must derive key");
+            self.next_index = idx.checked_add(1).expect("HD derivation index overflow");
+            self.keys.push(rec.clone());
+            rec
+        } else {
+            let (pk, mut sk) = generate_keypair();
+            let hash = address_hash_from_pubkey(&pk);
+            let rec = KeyRecord {
+                index: None,
+                address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
+                addr_hash_hex: hex::encode(hash),
+                pubkey_hex: hex::encode(pk),
+                secret_key_hex: hex::encode(&sk),
+            };
+            sk.zeroize();
+            self.keys.push(rec.clone());
+            rec
+        }
+    }
+
+    /// Alias for [`Wallet::next_address`] retained for backward compatibility.
+    /// Deterministically derives via HD seed whenever the wallet has a master seed.
+    pub fn new_address(&mut self) -> KeyRecord {
+        self.next_address()
+    }
+
+    /// Expand derived HD addresses until `gap_limit` consecutive unused addresses are seen,
+    /// automatically discovering all past receive and change UTXOs after mnemonic recovery.
+    ///
+    /// Also reconciles `pending_spent` and `tx_history` against `utxos`.
+    pub fn rescan_utxos(
+        &mut self,
+        utxos: &HashMap<OutPoint, Utxo>,
+        gap_limit: u32,
+    ) -> Result<RescanSummary, WalletError> {
+        let used_hashes: HashSet<Hash32> = utxos.values().map(|u| u.output.addr_hash).collect();
+        let mut derived_keys: usize = 0;
+        let mut highest_used_index: Option<u32> = None;
+
+        if self.is_hd() {
+            // Walk existing HD keys in ascending index order to measure trailing unused gap.
+            let mut hd_keys: Vec<(u32, Hash32)> = Vec::new();
+            for k in &self.keys {
+                if let Some(idx) = k.index {
+                    hd_keys.push((idx, k.addr_hash()?));
+                }
+            }
+            hd_keys.sort_by_key(|(idx, _)| *idx);
+
+            let mut consecutive_unused: u32 = 0;
+            for (idx, hash) in hd_keys {
+                if used_hashes.contains(&hash) {
+                    consecutive_unused = 0;
+                    highest_used_index = Some(idx);
+                } else {
+                    consecutive_unused = consecutive_unused.saturating_add(1);
+                }
+            }
+
+            // Keep deriving new addresses until `gap_limit` consecutive unused addresses exist.
+            while consecutive_unused < gap_limit {
+                let rec = self.next_address();
+                derived_keys += 1;
+                let hash = rec.addr_hash()?;
+                if used_hashes.contains(&hash) {
+                    consecutive_unused = 0;
+                    highest_used_index = rec.index;
+                } else {
+                    consecutive_unused = consecutive_unused.saturating_add(1);
+                }
+            }
+        }
+
+        self.reconcile_with_utxos(utxos);
+
+        let owned_hashes: HashSet<Hash32> = self.address_hashes()?.into_iter().collect();
+        let mut matched_utxos: usize = 0;
+        let mut total_balance: u64 = 0;
+        for u in utxos.values() {
+            if owned_hashes.contains(&u.output.addr_hash) {
+                matched_utxos += 1;
+                total_balance = total_balance.saturating_add(u.output.amount);
+            }
+        }
+
+        Ok(RescanSummary {
+            derived_keys,
+            matched_utxos,
+            total_balance,
+            highest_used_index,
+        })
+    }
+
+    /// Batch-query variant of [`Wallet::rescan_utxos`] for RPC clients that query a remote node
+    /// for UTXOs belonging to specific address hashes rather than holding the full UTXO set.
+    pub fn rescan_with_query<F>(
+        &mut self,
+        gap_limit: u32,
+        mut query_batch: F,
+    ) -> Result<RescanSummary, WalletError>
+    where
+        F: FnMut(&[Hash32]) -> Result<Vec<(OutPoint, Utxo)>, WalletError>,
+    {
+        let mut all_found: HashMap<OutPoint, Utxo> = HashMap::new();
+        let mut derived_keys: usize = 0;
+        let mut highest_used_index: Option<u32> = None;
+
+        // First query all existing keys in one batch.
+        let existing_hashes = self.address_hashes()?;
+        if !existing_hashes.is_empty() {
+            for (op, u) in query_batch(&existing_hashes)? {
+                all_found.insert(op, u);
+            }
+        }
+
+        if self.is_hd() {
+            let mut used_hashes: HashSet<Hash32> =
+                all_found.values().map(|u| u.output.addr_hash).collect();
+
+            let mut hd_keys: Vec<(u32, Hash32)> = Vec::new();
+            for k in &self.keys {
+                if let Some(idx) = k.index {
+                    hd_keys.push((idx, k.addr_hash()?));
+                }
+            }
+            hd_keys.sort_by_key(|(idx, _)| *idx);
+
+            let mut consecutive_unused: u32 = 0;
+            for (idx, hash) in hd_keys {
+                if used_hashes.contains(&hash) {
+                    consecutive_unused = 0;
+                    highest_used_index = Some(idx);
+                } else {
+                    consecutive_unused = consecutive_unused.saturating_add(1);
+                }
+            }
+
+            while consecutive_unused < gap_limit {
+                let need = (gap_limit - consecutive_unused) as usize;
+                let mut batch_records = Vec::with_capacity(need);
+                let mut batch_hashes = Vec::with_capacity(need);
+                for _ in 0..need {
+                    let rec = self.next_address();
+                    derived_keys += 1;
+                    let hash = rec.addr_hash()?;
+                    batch_hashes.push(hash);
+                    batch_records.push((rec.index, hash));
+                }
+
+                for (op, u) in query_batch(&batch_hashes)? {
+                    used_hashes.insert(u.output.addr_hash);
+                    all_found.insert(op, u);
+                }
+
+                for (idx, hash) in batch_records {
+                    if used_hashes.contains(&hash) {
+                        consecutive_unused = 0;
+                        highest_used_index = idx;
+                    } else {
+                        consecutive_unused = consecutive_unused.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        let live_outpoints: HashSet<OutPoint> = all_found.keys().copied().collect();
+        self.reconcile_with_owned_outpoints(&live_outpoints);
+
+        let total_balance = all_found
+            .values()
+            .fold(0u64, |acc, u| acc.saturating_add(u.output.amount));
+
+        Ok(RescanSummary {
+            derived_keys,
+            matched_utxos: all_found.len(),
+            total_balance,
+            highest_used_index,
+        })
+    }
+
+    /// Inspect a wallet file on disk without needing a passphrase to check if it is encrypted.
+    pub fn is_encrypted_file(path: &Path) -> Result<bool, WalletError> {
+        let data = fs::read_to_string(path)?;
+        let val: serde_json::Value = serde_json::from_str(&data)?;
+        Ok(val
+            .get("encrypted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Load an unencrypted wallet from `path`, or return an empty default wallet if `path`
+    /// does not exist. Returns [`WalletError::EncryptedWalletRequiresPassphrase`] if the file
+    /// on disk is passphrase-encrypted.
+    ///
+    /// Supports both the unified envelope format (`"encrypted": false`) and legacy raw JSON files.
+    pub fn load_or_create(path: &Path) -> Result<Self, WalletError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::load(path, None)
+    }
+
+    /// Unified wallet loader: handles encrypted envelopes (when `passphrase` is `Some`),
+    /// unencrypted envelopes (`"encrypted": false`), and legacy raw JSON wallet files.
+    pub fn load(path: &Path, passphrase: Option<&str>) -> Result<Self, WalletError> {
+        let data = fs::read_to_string(path)?;
+        let val: serde_json::Value = serde_json::from_str(&data)?;
+
+        if val.get("encrypted").is_some() {
+            let env: WalletFileEnvelope = serde_json::from_value(val)?;
+            if env.encrypted {
+                let pass = passphrase.ok_or(WalletError::EncryptedWalletRequiresPassphrase)?;
+                return Self::decrypt_envelope(&env, pass);
+            }
+            let mut wallet = env
+                .wallet
+                .ok_or_else(|| WalletError::Msg("unencrypted wallet envelope missing payload".into()))?;
+            wallet.validate_and_normalize()?;
+            return Ok(wallet);
+        }
+
+        // Backward compatibility: legacy unencrypted wallet JSON with top-level `keys`.
+        let mut wallet: Wallet = serde_json::from_value(val)?;
+        wallet.validate_and_normalize()?;
+        Ok(wallet)
+    }
+
+    /// Save wallet unencrypted in the unified JSON envelope (`"encrypted": false`) using an
+    /// atomic write with Unix `0600` permissions.
+    pub fn save(&self, path: &Path) -> Result<(), WalletError> {
+        let env = WalletFileEnvelope {
+            version: WALLET_FORMAT_VERSION,
+            encrypted: false,
+            kdf: None,
+            kdf_m_cost: None,
+            kdf_t_cost: None,
+            kdf_p_cost: None,
+            salt_hex: None,
+            nonce_hex: None,
+            ciphertext_hex: None,
+            wallet: Some(self.clone()),
+        };
+        let json = Zeroizing::new(serde_json::to_vec_pretty(&env)?);
+        write_file_atomic_0600(path, &json)
+    }
+
+    /// Encrypt and save the wallet at rest using Argon2id KDF + ChaCha20-Poly1305 AEAD.
+    ///
+    /// Uses a fresh random 16-byte salt and 12-byte nonce on every save, binds header/KDF
+    /// parameters as AAD, zeroizes intermediate key material and plaintext JSON, and writes
+    /// atomically with Unix `0600` permissions.
+    pub fn save_encrypted(&self, path: &Path, passphrase: &str) -> Result<(), WalletError> {
+        if passphrase.is_empty() {
+            return Err(WalletError::EncryptionFailed(
+                "passphrase cannot be empty".into(),
+            ));
+        }
+
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut salt);
+        OsRng.fill_bytes(&mut nonce_bytes);
+
+        let derived_key = derive_argon2id_key(
+            passphrase.as_bytes(),
+            &salt,
+            ARGON2_M_COST,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
+        )?;
+
+        let salt_hex = hex::encode(salt);
+        let nonce_hex = hex::encode(nonce_bytes);
+        let aad = build_envelope_aad(
+            WALLET_FORMAT_VERSION,
+            ARGON2_M_COST,
+            ARGON2_T_COST,
+            ARGON2_P_COST,
+            &salt_hex,
+        );
+
+        let plaintext = Zeroizing::new(serde_json::to_vec(self)?);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*derived_key));
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| WalletError::EncryptionFailed("ChaCha20-Poly1305 encryption failed".into()))?;
+
+        let env = WalletFileEnvelope {
+            version: WALLET_FORMAT_VERSION,
+            encrypted: true,
+            kdf: Some("argon2id".to_string()),
+            kdf_m_cost: Some(ARGON2_M_COST),
+            kdf_t_cost: Some(ARGON2_T_COST),
+            kdf_p_cost: Some(ARGON2_P_COST),
+            salt_hex: Some(salt_hex),
+            nonce_hex: Some(nonce_hex),
+            ciphertext_hex: Some(hex::encode(ciphertext)),
+            wallet: None,
+        };
+        let json = serde_json::to_vec_pretty(&env)?;
+        write_file_atomic_0600(path, &json)
+    }
+
+    /// Load and decrypt an Argon2id + ChaCha20-Poly1305 encrypted wallet file.
+    ///
+    /// Rejects wrong passphrases, tampered ciphertext, and tampered KDF metadata with
+    /// [`WalletError::DecryptionFailed`].
+    pub fn load_encrypted(path: &Path, passphrase: &str) -> Result<Self, WalletError> {
+        let data = fs::read_to_string(path)?;
+        let env: WalletFileEnvelope = serde_json::from_str(&data)?;
+        if !env.encrypted {
+            return Err(WalletError::Msg("wallet file is not encrypted".into()));
+        }
+        Self::decrypt_envelope(&env, passphrase)
+    }
+
+    /// Convenience saver that encrypts when `passphrase` is `Some` or saves plaintext when `None`.
+    pub fn save_with_passphrase(
+        &self,
+        path: &Path,
+        passphrase: Option<&str>,
+    ) -> Result<(), WalletError> {
+        match passphrase {
+            Some(pass) => self.save_encrypted(path, pass),
+            None => self.save(path),
+        }
+    }
+
+    fn decrypt_envelope(env: &WalletFileEnvelope, passphrase: &str) -> Result<Self, WalletError> {
+        if env.version != WALLET_FORMAT_VERSION {
+            return Err(WalletError::Msg(format!(
+                "unsupported wallet format version {}",
+                env.version
+            )));
+        }
+        if env.kdf.as_deref() != Some("argon2id") {
+            return Err(WalletError::DecryptionFailed);
+        }
+        let m_cost = env.kdf_m_cost.ok_or(WalletError::DecryptionFailed)?;
+        let t_cost = env.kdf_t_cost.ok_or(WalletError::DecryptionFailed)?;
+        let p_cost = env.kdf_p_cost.ok_or(WalletError::DecryptionFailed)?;
+        if m_cost == 0
+            || m_cost > MAX_ARGON2_M_COST
+            || t_cost == 0
+            || t_cost > MAX_ARGON2_T_COST
+            || p_cost == 0
+            || p_cost > MAX_ARGON2_P_COST
+        {
+            return Err(WalletError::DecryptionFailed);
+        }
+
+        let salt_hex = env.salt_hex.as_deref().ok_or(WalletError::DecryptionFailed)?;
+        let nonce_hex = env.nonce_hex.as_deref().ok_or(WalletError::DecryptionFailed)?;
+        let ciphertext_hex = env
+            .ciphertext_hex
+            .as_deref()
+            .ok_or(WalletError::DecryptionFailed)?;
+
+        let salt: [u8; SALT_LEN] = hex::decode(salt_hex)
+            .map_err(|_| WalletError::DecryptionFailed)?
+            .try_into()
+            .map_err(|_| WalletError::DecryptionFailed)?;
+        let nonce_bytes: [u8; NONCE_LEN] = hex::decode(nonce_hex)
+            .map_err(|_| WalletError::DecryptionFailed)?
+            .try_into()
+            .map_err(|_| WalletError::DecryptionFailed)?;
+        let ciphertext = hex::decode(ciphertext_hex).map_err(|_| WalletError::DecryptionFailed)?;
+
+        let derived_key =
+            derive_argon2id_key(passphrase.as_bytes(), &salt, m_cost, t_cost, p_cost)
+                .map_err(|_| WalletError::DecryptionFailed)?;
+
+        let aad = build_envelope_aad(env.version, m_cost, t_cost, p_cost, salt_hex);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*derived_key));
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext.as_slice(),
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .map_err(|_| WalletError::DecryptionFailed)?,
+        );
+
+        let mut wallet: Wallet =
+            serde_json::from_slice(&plaintext).map_err(|_| WalletError::DecryptionFailed)?;
+        wallet.validate_and_normalize()?;
+        Ok(wallet)
+    }
+
+    pub fn address_hashes(&self) -> Result<Vec<Hash32>, WalletError> {
+        self.keys.iter().map(KeyRecord::addr_hash).collect()
+    }
+
+    /// Record a locally broadcast outgoing transaction so its spent UTXOs are locked in
+    /// `pending_spent` (preventing accidental double-spends during the 5-minute block interval)
+    /// and logged in `tx_history`. Idempotent by `txid`.
+    pub fn record_pending_tx(
+        &mut self,
+        tx: &Transaction,
+        recipient_hash: Hash32,
+        amount: u64,
+        fee: u64,
+    ) {
+        for op in &tx.inputs {
+            self.pending_spent.insert(*op);
+        }
+        let txid_hex = hex::encode(tx.txid());
+        if self.tx_history.iter().any(|e| e.txid_hex == txid_hex) {
+            return;
+        }
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.tx_history.push(TxHistoryEntry {
+            txid_hex,
+            direction: TxDirection::Sent,
+            recipient_address: format_address(ADDR_VERSION_SQISIGN_L1, &recipient_hash),
+            amount,
+            fee,
+            timestamp,
+            confirmed: false,
+            spent_outpoints: tx.inputs.clone(),
+        });
+    }
+
+    /// Reconcile `pending_spent` and `tx_history` against the active chain UTXO set.
+    ///
+    /// Any `OutPoint` no longer present in `utxos` has been spent on-chain and is released from
+    /// `pending_spent`; any pending `TxHistoryEntry` whose `spent_outpoints` are all gone from
+    /// `utxos` is marked `confirmed = true`.
+    pub fn reconcile_with_utxos(&mut self, utxos: &HashMap<OutPoint, Utxo>) {
+        self.pending_spent.retain(|op| utxos.contains_key(op));
+        for entry in &mut self.tx_history {
+            if !entry.confirmed && !entry.spent_outpoints.is_empty() {
+                if entry
+                    .spent_outpoints
+                    .iter()
+                    .all(|op| !utxos.contains_key(op))
+                {
+                    entry.confirmed = true;
+                }
+            }
+        }
+    }
+
+    /// Reconcile `pending_spent` and `tx_history` using only the set of currently live
+    /// `OutPoint`s owned by this wallet (handy for RPC-based CLI clients).
+    pub fn reconcile_with_owned_outpoints(&mut self, live_outpoints: &HashSet<OutPoint>) {
+        self.pending_spent.retain(|op| live_outpoints.contains(op));
+        for entry in &mut self.tx_history {
+            if !entry.confirmed && !entry.spent_outpoints.is_empty() {
+                if entry
+                    .spent_outpoints
+                    .iter()
+                    .all(|op| !live_outpoints.contains(op))
+                {
+                    entry.confirmed = true;
+                }
+            }
+        }
+    }
+
+    /// Clear all pending outgoing spend locks (escape hatch if a broadcast tx was dropped
+    /// from the network mempool before confirmation).
+    pub fn clear_pending_spent(&mut self) {
+        self.pending_spent.clear();
+    }
+
+    /// Compute mature spendable (excluding `pending_spent`), immature coinbase, and pending
+    /// outgoing balances against `utxos`.
+    pub fn available_balance(
+        &self,
+        utxos: &HashMap<OutPoint, Utxo>,
+        current_height: u64,
+        coinbase_maturity: u64,
+    ) -> Result<WalletBalance, WalletError> {
+        let owned_hashes: HashSet<Hash32> = self.address_hashes()?.into_iter().collect();
+        let next_h = current_height.saturating_add(1);
+        let mut bal = WalletBalance::default();
+        for (op, u) in utxos {
+            if owned_hashes.contains(&u.output.addr_hash) {
+                bal.utxo_count += 1;
+                if self.pending_spent.contains(op) {
+                    bal.pending_outgoing = bal.pending_outgoing.saturating_add(u.output.amount);
+                } else if !u.is_coinbase || next_h >= op.height.saturating_add(coinbase_maturity) {
+                    bal.spendable = bal.spendable.saturating_add(u.output.amount);
+                } else {
+                    bal.immature = bal.immature.saturating_add(u.output.amount);
+                }
+            }
+        }
+        Ok(bal)
+    }
+
+    /// Build and sign a canonically sorted, privacy-preserving spend transaction.
+    ///
+    /// - Automatically excludes any `OutPoint` currently tracked in `pending_spent` so unconfirmed
+    ///   UTXOs are never accidentally double-spent.
+    /// - Automatically derives a fresh deterministic change address via `next_address()` whenever
+    ///   `change >= DUST_FLOOR`.
+    pub fn build_and_sign_tx(
+        &mut self,
+        spendable: &[(OutPoint, Utxo)],
+        recipient_hash: Hash32,
+        amount: u64,
+        fee: u64,
+    ) -> Result<Transaction, WalletError> {
+        if amount < DUST_FLOOR {
+            return Err(WalletError::Msg(format!(
+                "send amount {amount} is below dust floor {DUST_FLOOR}"
+            )));
+        }
+        let target_total = amount
+            .checked_add(fee)
+            .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+
+        // Build lookup from addr_hash -> KeyRecord.
+        let mut key_map: HashMap<Hash32, KeyRecord> = HashMap::new();
+        for k in &self.keys {
+            key_map.insert(k.addr_hash()?, k.clone());
+        }
+
+        // Select UTXOs owned by this wallet, excluding any already locked in `pending_spent`.
+        let mut pending_locked_total: u64 = 0;
+        let mut owned: Vec<(OutPoint, Utxo)> = Vec::new();
+        for (op, u) in spendable {
+            if key_map.contains_key(&u.output.addr_hash) {
+                if self.pending_spent.contains(op) {
+                    pending_locked_total = pending_locked_total.saturating_add(u.output.amount);
+                } else {
+                    owned.push((*op, u.clone()));
+                }
+            }
+        }
+        owned.sort_by_key(|(op, _)| *op);
+
+        let mut selected: Vec<(OutPoint, Utxo)> = Vec::new();
+        let mut total_in: u64 = 0;
+        for item in owned {
+            total_in = total_in
+                .checked_add(item.1.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            selected.push(item);
+            if total_in >= target_total {
+                break;
+            }
+        }
+        if total_in < target_total {
+            if pending_locked_total > 0 {
+                return Err(WalletError::Msg(format!(
+                    "insufficient spendable funds: have {total_in}, need {target_total} ({pending_locked_total} grains locked in pending outgoing txs)"
+                )));
+            }
+            return Err(WalletError::Msg(format!(
+                "insufficient mature funds: have {total_in}, need {target_total}"
+            )));
+        }
+
+        // Canonical ascending sort of inputs (required by consensus).
+        selected.sort_by_key(|(op, _)| *op);
+        let inputs: Vec<OutPoint> = selected.iter().map(|(op, _)| *op).collect();
+        let spent_utxos: Vec<Utxo> = selected.iter().map(|(_, u)| u.clone()).collect();
+
+        // Build outputs; derive a fresh HD change address if change >= DUST_FLOOR (otherwise donate to fee).
+        let mut outputs = vec![Output::new_v1(recipient_hash, amount)];
+        let change = total_in - target_total;
+        if change >= DUST_FLOOR {
+            let change_rec = self.next_address();
+            outputs.push(Output::new_v1(change_rec.addr_hash()?, change));
+        }
+        // Canonical sort of outputs (prevents change-position wallet fingerprinting).
+        outputs.sort();
+
+        // Build unsigned transaction to compute reorg-safe sighash.
+        let mut tx = Transaction {
+            coinbase_height: None,
+            inputs,
+            outputs,
+            auth: Vec::new(),
+        };
+        let sighash = tx.sighash(&spent_utxos);
+
+        // Deduplicate required signers and sort strictly ascending by addr_hash.
+        let mut unique_signers: BTreeMap<Hash32, KeyRecord> = BTreeMap::new();
+        for u in &spent_utxos {
+            let rec = key_map
+                .get(&u.output.addr_hash)
+                .ok_or_else(|| WalletError::Msg("missing key for selected UTXO".into()))?;
+            unique_signers.insert(u.output.addr_hash, rec.clone());
+        }
+
+        let mut auth = Vec::with_capacity(unique_signers.len());
+        for (_addr_hash, rec) in unique_signers {
+            let pubkey = rec.pubkey_bytes()?;
+            let sk = Zeroizing::new(rec.secret_key_bytes()?);
+            let sig = sign_message(&sk, &sighash)?;
+            auth.push(TxAuth { pubkey, sig });
+        }
+        tx.auth = auth;
+
+        Ok(tx)
+    }
+}
+
+fn derive_argon2id_key(
+    passphrase: &[u8],
+    salt: &[u8; SALT_LEN],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; 32]>, WalletError> {
+    let params = Params::new(m_cost, t_cost, p_cost, Some(32))
+        .map_err(|e| WalletError::EncryptionFailed(format!("invalid argon2 params: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase, salt, &mut *key)
+        .map_err(|e| WalletError::EncryptionFailed(format!("argon2id KDF failed: {e}")))?;
+    Ok(key)
+}
+
+fn build_envelope_aad(
+    version: u32,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt_hex: &str,
+) -> String {
+    format!("scruple-wallet-v{version}:argon2id:{m_cost}:{t_cost}:{p_cost}:{salt_hex}")
+}
+
+fn write_file_atomic_0600(path: &Path, data: &[u8]) -> Result<(), WalletError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut rand_suffix = [0u8; 8];
+    OsRng.fill_bytes(&mut rand_suffix);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallet.json");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(rand_suffix)
+    );
+    let tmp_path = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => Path::new(&tmp_name).to_path_buf(),
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WalletError::Io(e));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WalletError::Io(e));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::verify_signature;
+    use crate::params::GRAINS_PER_SCRUPLE;
+
+    fn temp_wallet_path(tag: &str) -> std::path::PathBuf {
+        let mut r = [0u8; 8];
+        OsRng.fill_bytes(&mut r);
+        std::env::temp_dir().join(format!(
+            "scruple_wallet_test_{tag}_{}_{}.json",
+            std::process::id(),
+            hex::encode(r)
+        ))
+    }
+
+    fn make_utxo(addr_hash: Hash32, amount: u64, tx_seed: u8) -> Utxo {
+        Utxo {
+            txid: [tx_seed; 32],
+            output: Output::new_v1(addr_hash, amount),
+            is_coinbase: false,
+        }
+    }
+
+    #[test]
+    fn mnemonic_creation_recovery_and_gap_limit_rescan() {
+        let (mut orig, phrase) = Wallet::create_new();
+        let words: Vec<&str> = phrase.split_whitespace().collect();
+        assert_eq!(words.len(), 24, "mnemonic must be 24 BIP-39 words");
+        assert_eq!(orig.keys.len(), 1);
+        assert_eq!(orig.next_index, 1);
+
+        // Derive additional addresses up to index 6 (total 7 addresses: 0..=6).
+        for _ in 0..6 {
+            orig.next_address();
+        }
+        assert_eq!(orig.keys.len(), 7);
+        assert_eq!(orig.next_index, 7);
+
+        // Place UTXOs at index 0 (initial receive), index 2, and index 5 (past an initial gap of 3).
+        let mut utxos = HashMap::new();
+        let op0 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op2 = OutPoint {
+            height: 2,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op5 = OutPoint {
+            height: 5,
+            tx_index: 1,
+            out_index: 0,
+        };
+        utxos.insert(op0, make_utxo(orig.keys[0].addr_hash().unwrap(), 100_000_000, 1));
+        utxos.insert(op2, make_utxo(orig.keys[2].addr_hash().unwrap(), 50_000_000, 2));
+        utxos.insert(op5, make_utxo(orig.keys[5].addr_hash().unwrap(), 25_000_000, 3));
+
+        // Recover with a smaller initial gap_limit = 4 (derives 0..4 only; misses index 5 at first).
+        let mut recovered = Wallet::from_mnemonic(&phrase, 4).expect("valid mnemonic");
+        assert_eq!(recovered.keys.len(), 4);
+        for i in 0..4 {
+            assert_eq!(recovered.keys[i].address, orig.keys[i].address);
+            assert_eq!(recovered.keys[i].pubkey_hex, orig.keys[i].pubkey_hex);
+        }
+
+        // Invalid mnemonic must be rejected.
+        assert!(matches!(
+            Wallet::from_mnemonic("not a valid mnemonic phrase at all", 4),
+            Err(WalletError::InvalidMnemonic(_))
+        ));
+
+        // Rescan with gap_limit = 4: sees index 2 used (gap=1 after index 3), expands to 4,
+        // discovers index 5 used (resets gap to 0!), then derives 6, 7, 8, 9 (4 consecutive unused).
+        let summary = recovered.rescan_utxos(&utxos, 4).expect("rescan");
+        assert_eq!(summary.matched_utxos, 3);
+        assert_eq!(summary.total_balance, 175_000_000);
+        assert_eq!(summary.highest_used_index, Some(5));
+        assert_eq!(recovered.keys.len(), 10); // indices 0..=9 (5 + 4 trailing unused)
+        assert_eq!(summary.derived_keys, 6); // derived indices 4..=9
+        assert_eq!(recovered.keys[5].address, orig.keys[5].address);
+
+        // Re-running rescan with the same UTXOs is idempotent (derives 0 new keys).
+        let summary2 = recovered.rescan_utxos(&utxos, 4).expect("rescan 2");
+        assert_eq!(summary2.derived_keys, 0);
+        assert_eq!(summary2.matched_utxos, 3);
+
+        // Batch RPC-style rescan_with_query produces the exact same recovery result.
+        let mut recovered_rpc = Wallet::from_mnemonic(&phrase, 4).expect("valid mnemonic");
+        let rpc_summary = recovered_rpc
+            .rescan_with_query(4, |batch| {
+                let set: HashSet<Hash32> = batch.iter().copied().collect();
+                Ok(utxos
+                    .iter()
+                    .filter(|(_, u)| set.contains(&u.output.addr_hash))
+                    .map(|(op, u)| (*op, u.clone()))
+                    .collect())
+            })
+            .expect("rescan_with_query");
+        assert_eq!(rpc_summary, summary);
+        assert_eq!(recovered_rpc.keys.len(), recovered.keys.len());
+        assert_eq!(recovered_rpc.keys[5].address, orig.keys[5].address);
+    }
+
+    #[test]
+    fn encrypted_wallet_roundtrip_and_wrong_passphrase_rejection() {
+        let path = temp_wallet_path("enc");
+        let (mut wallet, _phrase) = Wallet::create_new();
+        wallet.next_address();
+        let pending_op = OutPoint {
+            height: 7,
+            tx_index: 1,
+            out_index: 0,
+        };
+        wallet.pending_spent.insert(pending_op);
+        wallet.tx_history.push(TxHistoryEntry {
+            txid_hex: "aa".repeat(32),
+            direction: TxDirection::Sent,
+            recipient_address: wallet.keys[1].address.clone(),
+            amount: 500_000,
+            fee: 100_000,
+            timestamp: 1_796_256_100,
+            confirmed: false,
+            spent_outpoints: vec![pending_op],
+        });
+
+        // Empty passphrase is rejected.
+        assert!(wallet.save_encrypted(&path, "").is_err());
+
+        wallet
+            .save_encrypted(&path, "correct-horse-quantum-staple")
+            .expect("save encrypted");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "wallet file must have 0600 permissions");
+        }
+
+        // File is detected as encrypted and load_or_create refuses without passphrase.
+        assert!(Wallet::is_encrypted_file(&path).unwrap());
+        assert!(matches!(
+            Wallet::load_or_create(&path),
+            Err(WalletError::EncryptedWalletRequiresPassphrase)
+        ));
+
+        // Raw file on disk must NOT contain plaintext secret keys or master seed.
+        let disk_text = fs::read_to_string(&path).unwrap();
+        assert!(!disk_text.contains(&wallet.keys[0].secret_key_hex));
+        assert!(!disk_text.contains(wallet.master_seed_hex.as_ref().unwrap()));
+
+        // Wrong passphrase MUST fail with DecryptionFailed.
+        assert!(matches!(
+            Wallet::load_encrypted(&path, "wrong-passphrase"),
+            Err(WalletError::DecryptionFailed)
+        ));
+
+        // Correct passphrase decrypts identically (including pending_spent & tx_history).
+        let loaded =
+            Wallet::load_encrypted(&path, "correct-horse-quantum-staple").expect("load encrypted");
+        assert_eq!(loaded.keys.len(), wallet.keys.len());
+        assert_eq!(loaded.next_index, wallet.next_index);
+        assert_eq!(loaded.master_seed_hex, wallet.master_seed_hex);
+        assert_eq!(loaded.pending_spent, wallet.pending_spent);
+        assert_eq!(loaded.tx_history, wallet.tx_history);
+        for (a, b) in loaded.keys.iter().zip(wallet.keys.iter()) {
+            assert_eq!(a.address, b.address);
+            assert_eq!(a.secret_key_hex, b.secret_key_hex);
+        }
+
+        // Tampering with ciphertext MUST fail authentication.
+        let mut tampered_ct: serde_json::Value = serde_json::from_str(&disk_text).unwrap();
+        let mut ct_bytes = hex::decode(tampered_ct["ciphertext_hex"].as_str().unwrap()).unwrap();
+        ct_bytes[0] ^= 0x01;
+        tampered_ct["ciphertext_hex"] = serde_json::json!(hex::encode(ct_bytes));
+        fs::write(&path, serde_json::to_string_pretty(&tampered_ct).unwrap()).unwrap();
+        assert!(matches!(
+            Wallet::load_encrypted(&path, "correct-horse-quantum-staple"),
+            Err(WalletError::DecryptionFailed)
+        ));
+
+        // Tampering with KDF AAD metadata MUST fail authentication.
+        let mut tampered_aad: serde_json::Value = serde_json::from_str(&disk_text).unwrap();
+        tampered_aad["kdf_t_cost"] = serde_json::json!(1);
+        fs::write(&path, serde_json::to_string_pretty(&tampered_aad).unwrap()).unwrap();
+        assert!(matches!(
+            Wallet::load_encrypted(&path, "correct-horse-quantum-staple"),
+            Err(WalletError::DecryptionFailed)
+        ));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unencrypted_and_legacy_wallet_backward_compatibility() {
+        let path = temp_wallet_path("plain");
+        let (wallet, _phrase) = Wallet::create_new();
+        wallet.save(&path).expect("save plaintext envelope");
+        assert!(!Wallet::is_encrypted_file(&path).unwrap());
+        let loaded = Wallet::load_or_create(&path).expect("load plaintext envelope");
+        assert_eq!(loaded.keys[0].address, wallet.keys[0].address);
+
+        // Legacy raw wallet JSON (pre-envelope format without `encrypted` field).
+        let legacy_json = serde_json::json!({
+            "keys": [{
+                "address": wallet.keys[0].address,
+                "addr_hash_hex": wallet.keys[0].addr_hash_hex,
+                "pubkey_hex": wallet.keys[0].pubkey_hex,
+                "secret_key_hex": wallet.keys[0].secret_key_hex,
+            }]
+        });
+        fs::write(&path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+        assert!(!Wallet::is_encrypted_file(&path).unwrap());
+        let legacy_loaded = Wallet::load_or_create(&path).expect("load legacy wallet");
+        assert_eq!(legacy_loaded.keys.len(), 1);
+        assert!(!legacy_loaded.is_hd());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pending_spend_exclusion_and_reconciliation() {
+        let (mut wallet, phrase) = Wallet::create_new();
+        let addr0 = wallet.keys[0].addr_hash().unwrap();
+        let recipient = [0xABu8; 32];
+
+        let op1 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op2 = OutPoint {
+            height: 2,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let u1 = make_utxo(addr0, GRAINS_PER_SCRUPLE, 10); // 1.0 XSL
+        let u2 = make_utxo(addr0, GRAINS_PER_SCRUPLE, 20); // 1.0 XSL
+        let mut utxo_map = HashMap::new();
+        utxo_map.insert(op1, u1.clone());
+        utxo_map.insert(op2, u2.clone());
+        let spendable = vec![(op1, u1.clone()), (op2, u2.clone())];
+
+        // First spend uses op1 (0.4 XSL + 0.001 fee -> change routed to HD index 1).
+        let tx1 = wallet
+            .build_and_sign_tx(&spendable, recipient, 40_000_000, 100_000)
+            .expect("build tx1");
+        assert_eq!(tx1.inputs, vec![op1]);
+        assert_eq!(tx1.outputs.len(), 2); // recipient + deterministic change
+        assert_eq!(wallet.next_index, 2); // change address derived deterministically at index 1
+
+        // Verify SQIsign signature on tx1.
+        let sighash1 = tx1.sighash(&[u1.clone()]);
+        verify_signature(&tx1.auth[0].pubkey, &sighash1, &tx1.auth[0].sig).expect("valid sig");
+
+        // Record tx1 as pending broadcast.
+        wallet.record_pending_tx(&tx1, recipient, 40_000_000, 100_000);
+        assert!(wallet.pending_spent.contains(&op1));
+        assert_eq!(wallet.tx_history.len(), 1);
+        assert!(!wallet.tx_history[0].confirmed);
+
+        // Available balance excludes op1 and reports it as pending_outgoing.
+        let bal = wallet.available_balance(&utxo_map, 10, 2).unwrap();
+        assert_eq!(bal.spendable, GRAINS_PER_SCRUPLE);
+        assert_eq!(bal.pending_outgoing, GRAINS_PER_SCRUPLE);
+
+        // Second spend BEFORE block confirmation MUST skip op1 and spend op2 instead (no double-spend!).
+        let tx2 = wallet
+            .build_and_sign_tx(&spendable, recipient, 30_000_000, 100_000)
+            .expect("build tx2");
+        assert_eq!(tx2.inputs, vec![op2]);
+        wallet.record_pending_tx(&tx2, recipient, 30_000_000, 100_000);
+        assert!(wallet.pending_spent.contains(&op2));
+
+        // Third spend while BOTH op1 and op2 are pending MUST fail cleanly.
+        let err = wallet
+            .build_and_sign_tx(&spendable, recipient, 10_000_000, 100_000)
+            .unwrap_err();
+        assert!(err.to_string().contains("pending outgoing"));
+
+        // Reconcile while tx1 & tx2 are still unconfirmed (op1, op2 still in utxo_map): stays locked.
+        wallet.reconcile_with_utxos(&utxo_map);
+        assert_eq!(wallet.pending_spent.len(), 2);
+        assert!(!wallet.tx_history[0].confirmed);
+
+        // Block confirms tx1 (op1 removed from chain UTXOs; change output added at index 1).
+        utxo_map.remove(&op1);
+        let change_out = tx1
+            .outputs
+            .iter()
+            .find(|o| o.addr_hash != recipient)
+            .unwrap()
+            .clone();
+        let change_op = OutPoint {
+            height: 11,
+            tx_index: 1,
+            out_index: 0,
+        };
+        utxo_map.insert(
+            change_op,
+            Utxo {
+                txid: tx1.txid(),
+                output: change_out,
+                is_coinbase: false,
+            },
+        );
+
+        wallet.reconcile_with_utxos(&utxo_map);
+        assert!(!wallet.pending_spent.contains(&op1));
+        assert!(wallet.pending_spent.contains(&op2));
+        assert!(wallet.tx_history[0].confirmed);
+        assert!(!wallet.tx_history[1].confirmed);
+
+        // Verify that recovering from the SINGLE 24-word mnemonic recovers tx1's change UTXO!
+        let mut fresh = Wallet::from_mnemonic(&phrase, 1).expect("recover");
+        let rescan = fresh.rescan_utxos(&utxo_map, 3).expect("rescan change");
+        // Finds both op2 (at index 0) and change_op (at index 1)!
+        assert_eq!(rescan.matched_utxos, 2);
+        assert_eq!(rescan.total_balance, GRAINS_PER_SCRUPLE + 59_900_000);
+    }
+}

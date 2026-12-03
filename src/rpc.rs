@@ -1,0 +1,1449 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{parse_address, Hash32};
+use crate::p2p::NodeContext;
+use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE};
+use crate::pow::{RandomXMiner, RandomXMode};
+use crate::types::{Block, OutPoint, Transaction, Utxo};
+
+pub const RPC_COOKIE_FILENAME: &str = ".cookie";
+
+/// Maximum RPC HTTP request body size (large enough for hex-encoded 1 MB `submit_block` + JSON).
+pub const MAX_RPC_BODY_LEN: usize = MAX_BLOCK_SIZE * 2 + 65_536;
+pub const MAX_RPC_HEADER_LINES: usize = 64;
+pub const MAX_RPC_HEADER_LINE_LEN: usize = 8 * 1024;
+pub const RPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const RPC_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainInfo {
+    pub height: u64,
+    pub header_height: u64,
+    pub tip_hash: String,
+    pub genesis_hash: String,
+    pub mempool_len: usize,
+    pub mempool_bytes: usize,
+    pub utxo_count: usize,
+    pub pruned_below_height: u64,
+    pub next_target_bits: String,
+    pub peers: Vec<String>,
+    pub connected_peers: usize,
+    pub ban_count: usize,
+    /// Network name (`mainnet` or `devnet`) reported by the node.
+    #[serde(default)]
+    pub network: String,
+    /// Coinbase maturity in blocks for the active network.
+    #[serde(default)]
+    pub coinbase_maturity: u64,
+    /// Fixed per-block subsidy in grains.
+    #[serde(default)]
+    pub block_reward: u64,
+    /// Consensus dust floor in grains.
+    #[serde(default)]
+    pub dust_floor: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpendableUtxo {
+    pub outpoint: OutPoint,
+    pub utxo: Utxo,
+    pub mature: bool,
+}
+
+/// A wallet-owned output observed while replaying chain history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryOutput {
+    pub out_index: u32,
+    pub addr_hash: String,
+    pub amount: u64,
+}
+
+/// A wallet-owned input observed while replaying chain history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryInput {
+    pub outpoint: OutPoint,
+    pub addr_hash: String,
+    pub amount: u64,
+}
+
+/// Address-scoped transaction history entry returned by the `address_history` RPC.
+///
+/// `amount` is the signed net movement for the queried wallet (positive for received /
+/// mined, negative for sent / self-transfer fee burn). `fee` is the full transaction
+/// fee when every input amount could be resolved.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddressHistoryEntry {
+    pub txid: String,
+    pub direction: String,
+    pub amount: i64,
+    pub fee: u64,
+    pub block_height: Option<u64>,
+    pub timestamp: Option<u64>,
+    pub confirmations: u64,
+    pub coinbase: bool,
+    pub wallet_outputs: Vec<HistoryOutput>,
+    pub wallet_inputs: Vec<HistoryInput>,
+    pub external_outputs: Vec<HistoryOutput>,
+    pub raw_hex: String,
+}
+
+// ---------------------------------------------------------------------------
+// Cookie authentication helpers
+// ---------------------------------------------------------------------------
+
+/// Generate a fresh random 32-byte hex `.cookie` file in `data_dir` (Unix mode 0600).
+pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
+    fs::create_dir_all(data_dir)?;
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let cookie = hex::encode(bytes);
+    let path = data_dir.join(RPC_COOKIE_FILENAME);
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(cookie.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    Ok(cookie)
+}
+
+/// Read the hex RPC cookie token from `<data_dir>/.cookie`.
+pub fn read_rpc_cookie(data_dir: &Path) -> Result<String, String> {
+    let path = data_dir.join(RPC_COOKIE_FILENAME);
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read RPC cookie {}: {e}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("RPC cookie file {} is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
+/// Constant-time equality check to avoid leaking cookie bytes via timing.
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Minimal std-only RFC 4648 base64 decoder for HTTP Basic Auth headers.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' {
+                return None;
+            }
+            break;
+        }
+        let c = val(chunk[2])?;
+        out.push((b << 4) | (c >> 2));
+        if chunk[3] == b'=' {
+            break;
+        }
+        let d = val(chunk[3])?;
+        out.push((c << 6) | d);
+    }
+    Some(out)
+}
+
+fn verify_auth(
+    expected_cookie: &str,
+    header_cookie: Option<&str>,
+    auth_header: Option<&str>,
+) -> bool {
+    if let Some(tok) = header_cookie {
+        if ct_eq(tok.trim().as_bytes(), expected_cookie.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(auth) = auth_header {
+        let trimmed = auth.trim();
+        let rest = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("basic ") {
+            &trimmed[6..]
+        } else {
+            return false;
+        };
+        if let Some(decoded) = decode_base64(rest.trim()) {
+            if let Ok(creds) = std::str::from_utf8(&decoded) {
+                // Accept either `<user>:<cookie>` (e.g. `__cookie__:<hex>`) or raw `<cookie>`.
+                let candidate = match creds.split_once(':') {
+                    Some((_, pass)) => pass,
+                    None => creds,
+                };
+                if ct_eq(candidate.as_bytes(), expected_cookie.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Hardened HTTP JSON-RPC server
+// ---------------------------------------------------------------------------
+
+/// Start the hardened local HTTP JSON-RPC server with `.cookie` authentication.
+/// Generates a fresh 32-byte hex `.cookie` file (Unix mode 0600) inside `data_dir`
+/// and returns the generated cookie string.
+pub fn start_rpc(
+    ctx: Arc<NodeContext>,
+    bind_addr: String,
+    data_dir: &Path,
+) -> std::io::Result<String> {
+    let (_addr, cookie) = start_rpc_with_addr(ctx, &bind_addr, data_dir)?;
+    Ok(cookie)
+}
+
+/// Start RPC and return both the actual bound `SocketAddr` and the generated cookie token.
+pub fn start_rpc_with_addr(
+    ctx: Arc<NodeContext>,
+    bind_addr: &str,
+    data_dir: &Path,
+) -> std::io::Result<(SocketAddr, String)> {
+    let cookie = generate_rpc_cookie(data_dir)?;
+    let listener = TcpListener::bind(bind_addr)?;
+    let local_addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    eprintln!(
+        "[rpc] listening on http://{local_addr} (cookie auth: {})",
+        data_dir.join(RPC_COOKIE_FILENAME).display()
+    );
+
+    let expected_cookie = Arc::new(cookie.clone());
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    thread::spawn(move || {
+        while !ctx.is_shutdown() {
+            match listener.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_RPC_CONNS {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let mut s = stream;
+                        let _ = write_http_json(
+                            &mut s,
+                            "503 Service Unavailable",
+                            None,
+                            &RpcResponse {
+                                ok: false,
+                                result: None,
+                                error: Some("too many concurrent RPC connections".into()),
+                            },
+                        );
+                        continue;
+                    }
+                    let req_ctx = Arc::clone(&ctx);
+                    let req_cookie = Arc::clone(&expected_cookie);
+                    let counter = Arc::clone(&active_conns);
+                    thread::spawn(move || {
+                        let _ = handle_http(req_ctx, stream, &req_cookie);
+                        counter.fetch_sub(1, Ordering::AcqRel);
+                    });
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    if ctx.is_shutdown() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    });
+
+    Ok((local_addr, cookie))
+}
+
+enum HttpParseError {
+    Io(std::io::Error),
+    Timeout,
+    HeaderTooLarge,
+    TooManyHeaders,
+    BadRequest(&'static str),
+    MethodNotAllowed,
+    PayloadTooLarge,
+}
+
+/// Read a single `\n`-terminated line up to `max_bytes`, respecting `deadline`.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<String, HttpParseError> {
+    let mut buf = Vec::with_capacity(128);
+    loop {
+        if Instant::now() > deadline {
+            return Err(HttpParseError::Timeout);
+        }
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err(HttpParseError::Timeout);
+            }
+            Err(e) => return Err(HttpParseError::Io(e)),
+        };
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                return Err(HttpParseError::HeaderTooLarge);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let len = available.len();
+            if buf.len() + len > max_bytes {
+                return Err(HttpParseError::HeaderTooLarge);
+            }
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        }
+    }
+    String::from_utf8(buf).map_err(|_| HttpParseError::BadRequest("non-UTF-8 HTTP header"))
+}
+
+fn read_exact_with_deadline<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), HttpParseError> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        if Instant::now() > deadline {
+            return Err(HttpParseError::Timeout);
+        }
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return Err(HttpParseError::BadRequest("unexpected EOF in RPC body")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                return Err(HttpParseError::Timeout);
+            }
+            Err(e) => return Err(HttpParseError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn write_http_json(
+    stream: &mut TcpStream,
+    status: &str,
+    extra_header: Option<&str>,
+    resp: &RpcResponse,
+) -> std::io::Result<()> {
+    let json = serde_json::to_string(resp).unwrap_or_else(|_| "{\"ok\":false}".into());
+    let extra = extra_header.unwrap_or("");
+    let http = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{}",
+        json.len(),
+        json
+    );
+    stream.write_all(http.as_bytes())?;
+    stream.flush()
+}
+
+fn handle_http(
+    ctx: Arc<NodeContext>,
+    mut stream: TcpStream,
+    expected_cookie: &str,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(RPC_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT))?;
+    let deadline = Instant::now() + RPC_REQUEST_DEADLINE;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let parsed = parse_http_request(&mut reader, deadline);
+    let (header_cookie, auth_header, body) = match parsed {
+        Ok(v) => v,
+        Err(HttpParseError::Timeout) => {
+            return write_http_json(
+                &mut stream,
+                "408 Request Timeout",
+                None,
+                &RpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("request timed out".into()),
+                },
+            );
+        }
+        Err(HttpParseError::HeaderTooLarge | HttpParseError::TooManyHeaders) => {
+            return write_http_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                None,
+                &RpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("HTTP headers exceed size limit".into()),
+                },
+            );
+        }
+        Err(HttpParseError::PayloadTooLarge) => {
+            return write_http_json(
+                &mut stream,
+                "413 Payload Too Large",
+                None,
+                &RpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(format!(
+                        "RPC request body exceeds limit ({MAX_RPC_BODY_LEN} bytes)"
+                    )),
+                },
+            );
+        }
+        Err(HttpParseError::MethodNotAllowed) => {
+            return write_http_json(
+                &mut stream,
+                "405 Method Not Allowed",
+                Some("Allow: POST\r\n"),
+                &RpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some("only POST is allowed".into()),
+                },
+            );
+        }
+        Err(HttpParseError::BadRequest(msg)) => {
+            return write_http_json(
+                &mut stream,
+                "400 Bad Request",
+                None,
+                &RpcResponse {
+                    ok: false,
+                    result: None,
+                    error: Some(msg.into()),
+                },
+            );
+        }
+        Err(HttpParseError::Io(e)) => return Err(e),
+    };
+
+    if !verify_auth(
+        expected_cookie,
+        header_cookie.as_deref(),
+        auth_header.as_deref(),
+    ) {
+        return write_http_json(
+            &mut stream,
+            "401 Unauthorized",
+            Some("WWW-Authenticate: Basic realm=\"scruple-rpc\"\r\n"),
+            &RpcResponse {
+                ok: false,
+                result: None,
+                error: Some("unauthorized: missing or invalid RPC cookie".into()),
+            },
+        );
+    }
+
+    let resp = match serde_json::from_slice::<RpcRequest>(&body) {
+        Ok(req) => dispatch_rpc(&ctx, req),
+        Err(e) => RpcResponse {
+            ok: false,
+            result: None,
+            error: Some(format!("invalid RPC JSON: {e}")),
+        },
+    };
+
+    write_http_json(&mut stream, "200 OK", None, &resp)
+}
+
+fn parse_http_request<R: BufRead>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<(Option<String>, Option<String>, Vec<u8>), HttpParseError> {
+    let request_line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
+    if request_line.is_empty() {
+        return Err(HttpParseError::BadRequest("empty HTTP request"));
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or(HttpParseError::BadRequest("malformed HTTP request line"))?;
+    let _path = parts
+        .next()
+        .ok_or(HttpParseError::BadRequest("malformed HTTP request line"))?;
+    let _version = parts
+        .next()
+        .ok_or(HttpParseError::BadRequest("malformed HTTP request line"))?;
+    if !method.eq_ignore_ascii_case("POST") {
+        return Err(HttpParseError::MethodNotAllowed);
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut header_cookie: Option<String> = None;
+    let mut auth_header: Option<String> = None;
+
+    for i in 0..=MAX_RPC_HEADER_LINES {
+        let line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if i == MAX_RPC_HEADER_LINES {
+            return Err(HttpParseError::TooManyHeaders);
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpParseError::BadRequest("malformed HTTP header"));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| HttpParseError::BadRequest("invalid Content-Length"))?;
+            if parsed > MAX_RPC_BODY_LEN {
+                return Err(HttpParseError::PayloadTooLarge);
+            }
+            content_length = Some(parsed);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpParseError::BadRequest(
+                "Transfer-Encoding not supported; send Content-Length",
+            ));
+        } else if key.eq_ignore_ascii_case("x-scruple-cookie") {
+            header_cookie = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("authorization") {
+            auth_header = Some(val.to_string());
+        }
+    }
+
+    let len = content_length.unwrap_or(0);
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        read_exact_with_deadline(reader, &mut body, deadline)?;
+    }
+
+    Ok((header_cookie, auth_header, body))
+}
+
+// ---------------------------------------------------------------------------
+// RPC method dispatch
+// ---------------------------------------------------------------------------
+
+fn ok_resp(val: serde_json::Value) -> RpcResponse {
+    RpcResponse {
+        ok: true,
+        result: Some(val),
+        error: None,
+    }
+}
+
+fn err_resp(msg: impl Into<String>) -> RpcResponse {
+    RpcResponse {
+        ok: false,
+        result: None,
+        error: Some(msg.into()),
+    }
+}
+
+/// Replay the active chain (and optionally the mempool) and return every transaction
+/// touching any of the supplied address hashes.
+///
+/// This is intentionally implemented as a bounded, on-demand scan so the node does not
+/// need a persistent per-address transaction index. It is ideal for local wallet UIs and
+/// small/medium chains; pruned nodes may miss history for blocks below their prune height.
+fn build_address_history(
+    ctx: &Arc<NodeContext>,
+    addr_hashes: &[Hash32],
+    include_mempool: bool,
+) -> Result<Vec<AddressHistoryEntry>, String> {
+    if addr_hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let wanted: HashSet<Hash32> = addr_hashes.iter().copied().collect();
+    let c = ctx.chain.lock().unwrap();
+    let tip = c.height();
+    let mut outpoint_map: HashMap<OutPoint, (Hash32, u64, bool)> = HashMap::new();
+    let mut entries: Vec<AddressHistoryEntry> = Vec::new();
+
+    for height in 0..=tip {
+        let Some(block) = c.get_block_by_height(height) else {
+            continue;
+        };
+
+        for (tx_index, tx) in block.transactions.iter().enumerate() {
+            let coinbase = tx.is_coinbase();
+            let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
+            let mut input_total: u64 = 0;
+            let mut all_inputs_resolved = true;
+
+            for op in &tx.inputs {
+                match outpoint_map.get(op) {
+                    Some((addr_hash, amount, _)) => {
+                        input_total = input_total.saturating_add(*amount);
+                        if wanted.contains(addr_hash) {
+                            wallet_inputs.push(HistoryInput {
+                                outpoint: *op,
+                                addr_hash: hex::encode(addr_hash),
+                                amount: *amount,
+                            });
+                        }
+                    }
+                    None => all_inputs_resolved = false,
+                }
+            }
+
+            let mut wallet_outputs: Vec<HistoryOutput> = Vec::new();
+            let mut external_outputs: Vec<HistoryOutput> = Vec::new();
+            let mut output_total: u64 = 0;
+            for (out_index, out) in tx.outputs.iter().enumerate() {
+                output_total = output_total.saturating_add(out.amount);
+                let item = HistoryOutput {
+                    out_index: out_index as u32,
+                    addr_hash: hex::encode(out.addr_hash),
+                    amount: out.amount,
+                };
+                if wanted.contains(&out.addr_hash) {
+                    wallet_outputs.push(item);
+                } else {
+                    external_outputs.push(item);
+                }
+            }
+
+            let wallet_in_sum: u64 = wallet_inputs.iter().map(|i| i.amount).sum();
+            let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
+
+            let direction = if coinbase {
+                if wallet_outputs.is_empty() {
+                    None
+                } else {
+                    Some("mined")
+                }
+            } else if !wallet_inputs.is_empty() {
+                if external_outputs.is_empty() {
+                    Some("self")
+                } else {
+                    Some("sent")
+                }
+            } else if !wallet_outputs.is_empty() {
+                Some("received")
+            } else {
+                None
+            };
+
+            if let Some(direction) = direction {
+                let amount: i64 = match direction {
+                    "mined" | "received" => wallet_out_sum as i64,
+                    _ => wallet_out_sum as i64 - wallet_in_sum as i64,
+                };
+                let fee = if coinbase || !all_inputs_resolved {
+                    0
+                } else {
+                    input_total.saturating_sub(output_total)
+                };
+                entries.push(AddressHistoryEntry {
+                    txid: hex::encode(tx.txid()),
+                    direction: direction.to_string(),
+                    amount,
+                    fee,
+                    block_height: Some(height),
+                    timestamp: Some(block.header.timestamp),
+                    confirmations: tip.saturating_sub(height).saturating_add(1),
+                    coinbase,
+                    wallet_outputs,
+                    wallet_inputs,
+                    external_outputs,
+                    raw_hex: hex::encode(tx.to_bytes()),
+                });
+            }
+
+            // Insert outputs only after the transaction is classified. Intra-block
+            // chaining is forbidden by consensus, so this cannot hide valid spends.
+            for (out_index, out) in tx.outputs.iter().enumerate() {
+                outpoint_map.insert(
+                    OutPoint {
+                        height,
+                        tx_index: tx_index as u32,
+                        out_index: out_index as u32,
+                    },
+                    (out.addr_hash, out.amount, coinbase),
+                );
+            }
+        }
+    }
+
+    if include_mempool {
+        let active: HashMap<OutPoint, Utxo> = c.utxos();
+        for mem in c.mempool_entries() {
+            let tx = &mem.tx;
+            let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
+            let mut input_total: u64 = 0;
+            let mut all_inputs_resolved = true;
+
+            for op in &tx.inputs {
+                let info = outpoint_map
+                    .get(op)
+                    .map(|(h, a, _)| (*h, *a))
+                    .or_else(|| active.get(op).map(|u| (u.output.addr_hash, u.output.amount)));
+                match info {
+                    Some((addr_hash, amount)) => {
+                        input_total = input_total.saturating_add(amount);
+                        if wanted.contains(&addr_hash) {
+                            wallet_inputs.push(HistoryInput {
+                                outpoint: *op,
+                                addr_hash: hex::encode(addr_hash),
+                                amount,
+                            });
+                        }
+                    }
+                    None => all_inputs_resolved = false,
+                }
+            }
+
+            let mut wallet_outputs: Vec<HistoryOutput> = Vec::new();
+            let mut external_outputs: Vec<HistoryOutput> = Vec::new();
+            let mut output_total: u64 = 0;
+            for (out_index, out) in tx.outputs.iter().enumerate() {
+                output_total = output_total.saturating_add(out.amount);
+                let item = HistoryOutput {
+                    out_index: out_index as u32,
+                    addr_hash: hex::encode(out.addr_hash),
+                    amount: out.amount,
+                };
+                if wanted.contains(&out.addr_hash) {
+                    wallet_outputs.push(item);
+                } else {
+                    external_outputs.push(item);
+                }
+            }
+
+            let wallet_in_sum: u64 = wallet_inputs.iter().map(|i| i.amount).sum();
+            let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
+
+            let direction = if !wallet_inputs.is_empty() {
+                if external_outputs.is_empty() {
+                    Some("self")
+                } else {
+                    Some("sent")
+                }
+            } else if !wallet_outputs.is_empty() {
+                Some("received")
+            } else {
+                None
+            };
+
+            if let Some(direction) = direction {
+                let amount: i64 = match direction {
+                    "received" => wallet_out_sum as i64,
+                    _ => wallet_out_sum as i64 - wallet_in_sum as i64,
+                };
+                let fee = if !all_inputs_resolved {
+                    0
+                } else {
+                    input_total.saturating_sub(output_total)
+                };
+                entries.push(AddressHistoryEntry {
+                    txid: hex::encode(tx.txid()),
+                    direction: direction.to_string(),
+                    amount,
+                    fee,
+                    block_height: None,
+                    timestamp: None,
+                    confirmations: 0,
+                    coinbase: false,
+                    wallet_outputs,
+                    wallet_inputs,
+                    external_outputs,
+                    raw_hex: hex::encode(tx.to_bytes()),
+                });
+            }
+        }
+    }
+
+    // Newest first, with unconfirmed mempool entries at the top.
+    entries.sort_by(|a, b| match (a.block_height, b.block_height) {
+        (None, None) => b.timestamp.cmp(&a.timestamp),
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (Some(ah), Some(bh)) => bh.cmp(&ah),
+    });
+
+    Ok(entries)
+}
+
+fn dispatch_rpc(ctx: &Arc<NodeContext>, req: RpcRequest) -> RpcResponse {
+    match req.method.as_str() {
+        "info" => {
+            let peers = ctx.peer_list();
+            let connected_peers = ctx.connected_peer_count();
+            let ban_count = ctx.ban_count();
+            let c = ctx.chain.lock().unwrap();
+            let bits = c.next_target_bits();
+            let genesis_hash = c
+                .hash_at_height(0)
+                .map(hex::encode)
+                .unwrap_or_default();
+            let info = ChainInfo {
+                height: c.height(),
+                header_height: c.header_height(),
+                tip_hash: hex::encode(c.tip_hash()),
+                genesis_hash,
+                mempool_len: c.mempool_len(),
+                mempool_bytes: c.mempool_bytes(),
+                utxo_count: c.utxo_count(),
+                pruned_below_height: c.pruned_below_height(),
+                next_target_bits: format!("0x{bits:08x}"),
+                peers,
+                connected_peers,
+                ban_count,
+                network: format!("{:?}", c.params.network).to_lowercase(),
+                coinbase_maturity: c.params.coinbase_maturity,
+                block_reward: BLOCK_REWARD,
+                dust_floor: DUST_FLOOR,
+            };
+            ok_resp(serde_json::to_value(info).unwrap())
+        }
+
+        "utxos" => {
+            let addrs: Vec<String> = req
+                .params
+                .get("addr_hashes")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let filter: Vec<Hash32> = addrs
+                .iter()
+                .filter_map(|h| hex::decode(h).ok())
+                .filter_map(|b| b.try_into().ok())
+                .collect();
+            let c = ctx.chain.lock().unwrap();
+            let next_h = c.height() + 1;
+            let maturity = c.params.coinbase_maturity;
+            let list: Vec<SpendableUtxo> = c
+                .utxos_for_addresses(&filter)
+                .into_iter()
+                .map(|(op, u)| {
+                    let mature = !u.is_coinbase || next_h >= op.height.saturating_add(maturity);
+                    SpendableUtxo {
+                        outpoint: op,
+                        utxo: u,
+                        mature,
+                    }
+                })
+                .collect();
+            ok_resp(serde_json::to_value(list).unwrap())
+        }
+
+        "mempool" => {
+            let c = ctx.chain.lock().unwrap();
+            let entries = c.mempool_entries();
+            let total_bytes = c.mempool_bytes();
+            let txs: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "txid": hex::encode(e.tx.txid()),
+                        "fee": e.fee,
+                        "bytes": e.size,
+                        "fee_per_byte": (e.fee as f64) / (e.size.max(1) as f64),
+                        "inputs": e.tx.inputs.len(),
+                        "outputs": e.tx.outputs.len(),
+                    })
+                })
+                .collect();
+            ok_resp(serde_json::json!({
+                "count": entries.len(),
+                "bytes": total_bytes,
+                "txs": txs,
+            }))
+        }
+
+        "get_block" => {
+            let height_param = req.params.get("height").and_then(|v| v.as_u64());
+            let hash_param = req.params.get("hash").and_then(|v| v.as_str());
+
+            let c = ctx.chain.lock().unwrap();
+            let (block, resolved_height) = if let Some(h) = height_param {
+                match c.get_block_by_height(h) {
+                    Some(b) => (b, Some(h)),
+                    None => {
+                        if h < c.pruned_below_height() && c.get_header_by_height(h).is_some() {
+                            return err_resp(format!(
+                                "block at height {h} has been pruned (pruned_below_height={})",
+                                c.pruned_below_height()
+                            ));
+                        }
+                        return err_resp(format!("block not found at height {h}"));
+                    }
+                }
+            } else if let Some(hhex) = hash_param {
+                let raw = match hex::decode(hhex) {
+                    Ok(b) => b,
+                    Err(e) => return err_resp(format!("bad block hash hex: {e}")),
+                };
+                let hash: Hash32 = match raw.try_into() {
+                    Ok(a) => a,
+                    Err(_) => return err_resp("block hash must be 32 bytes (64 hex chars)"),
+                };
+                match c.get_block(&hash) {
+                    Some(b) => {
+                        let bh = b
+                            .transactions
+                            .first()
+                            .and_then(|t| t.coinbase_height);
+                        (b, bh)
+                    }
+                    None => return err_resp(format!("block not found for hash {hhex}")),
+                }
+            } else {
+                return err_resp("provide either 'height' or 'hash'");
+            };
+
+            let raw = block.to_bytes();
+            let txids: Vec<String> = block
+                .transactions
+                .iter()
+                .map(|t| hex::encode(t.txid()))
+                .collect();
+            ok_resp(serde_json::json!({
+                "height": resolved_height,
+                "hash": hex::encode(block.header.block_hash()),
+                "prev_hash": hex::encode(block.header.prev_hash),
+                "merkle_root": hex::encode(block.header.merkle_root),
+                "timestamp": block.header.timestamp,
+                "target_bits": format!("0x{:08x}", block.header.target_bits),
+                "nonce": block.header.nonce,
+                "tx_count": block.transactions.len(),
+                "bytes": raw.len(),
+                "txids": txids,
+                "raw_hex": hex::encode(&raw),
+            }))
+        }
+
+        "get_block_template" => {
+            let addr_str = match req.params.get("address").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => return err_resp("missing address"),
+            };
+            let (_ver, reward_hash) = match parse_address(addr_str) {
+                Ok(v) => v,
+                Err(e) => return err_resp(e),
+            };
+            let (block, seed, height) = ctx.chain.lock().unwrap().build_block_template(reward_hash);
+            let raw = block.to_bytes();
+            ok_resp(serde_json::json!({
+                "height": height,
+                "prev_hash": hex::encode(block.header.prev_hash),
+                "merkle_root": hex::encode(block.header.merkle_root),
+                "timestamp": block.header.timestamp,
+                "target_bits": format!("0x{:08x}", block.header.target_bits),
+                "target_bits_u32": block.header.target_bits,
+                "seed_hash": hex::encode(seed),
+                "tx_count": block.transactions.len(),
+                "header_hex": hex::encode(block.header.to_bytes()),
+                "block_hex": hex::encode(&raw),
+            }))
+        }
+
+        "submit_block" => {
+            let block_hex = match req.params.get("block_hex").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => return err_resp("missing block_hex"),
+            };
+            let raw = match hex::decode(block_hex) {
+                Ok(b) => b,
+                Err(e) => return err_resp(format!("bad block hex: {e}")),
+            };
+            if raw.len() > MAX_BLOCK_SIZE {
+                return err_resp(format!(
+                    "block exceeds 1 MB hard limit ({} > {MAX_BLOCK_SIZE})",
+                    raw.len()
+                ));
+            }
+            let block = match Block::from_bytes(&raw) {
+                Ok(b) => b,
+                Err(e) => return err_resp(format!("decode block failed: {e}")),
+            };
+            match ctx.add_block_validated(block.clone()) {
+                Ok((height, became_tip)) => {
+                    if became_tip {
+                        ctx.broadcast_block(&block);
+                    }
+                    ok_resp(serde_json::json!({
+                        "height": height,
+                        "hash": hex::encode(block.header.block_hash()),
+                        "became_tip": became_tip,
+                    }))
+                }
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
+
+        "submit_tx" => {
+            let tx_hex = match req.params.get("tx_hex").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => return err_resp("missing tx_hex"),
+            };
+            let raw = match hex::decode(tx_hex) {
+                Ok(b) => b,
+                Err(e) => return err_resp(format!("bad tx hex: {e}")),
+            };
+            let tx = match Transaction::from_bytes(&raw) {
+                Ok(t) => t,
+                Err(e) => return err_resp(format!("decode tx failed: {e}")),
+            };
+            let res = ctx.chain.lock().unwrap().add_to_mempool(tx.clone());
+            match res {
+                Ok((txid, fee)) => {
+                    // Originate transactions in Dandelion++ stem phase with embargo timer.
+                    ctx.relay_tx(&tx, true);
+                    ok_resp(serde_json::json!({
+                        "txid": hex::encode(txid),
+                        "fee": fee,
+                        "bytes": raw.len(),
+                    }))
+                }
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
+
+        "mine" => {
+            let addr_str = match req.params.get("address").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => return err_resp("missing address"),
+            };
+            let (_ver, reward_hash) = match parse_address(addr_str) {
+                Ok(v) => v,
+                Err(e) => return err_resp(e),
+            };
+            let count = req
+                .params
+                .get("blocks")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 100);
+            let threads = req
+                .params
+                .get("threads")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 64) as usize;
+            let full_mem = req
+                .params
+                .get("full_mem")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = if full_mem {
+                RandomXMode::FullMemory
+            } else {
+                RandomXMode::Light
+            };
+
+            let mut miner = RandomXMiner::new(mode);
+            let mut mined = Vec::new();
+            for _ in 0..count {
+                // Build template under short lock, search nonce across worker threads without holding chain lock.
+                let (mut block, seed, _next_h) =
+                    ctx.chain.lock().unwrap().build_block_template(reward_hash);
+                let cancel = Arc::new(AtomicBool::new(false));
+                let hash_counter = Arc::new(AtomicU64::new(0));
+                let solved = match miner.mine_header(
+                    seed,
+                    block.header.clone(),
+                    threads,
+                    Arc::clone(&cancel),
+                    Arc::clone(&hash_counter),
+                ) {
+                    Ok(Some((hdr, _hash))) => hdr,
+                    Ok(None) => return err_resp("mining cancelled"),
+                    Err(e) => return err_resp(e.to_string()),
+                };
+                block.header = solved;
+                let hashes = hash_counter.load(Ordering::Relaxed);
+                match ctx.add_block_validated(block.clone()) {
+                    Ok((height, became_tip)) => {
+                        if became_tip {
+                            ctx.broadcast_block(&block);
+                        }
+                        mined.push(serde_json::json!({
+                            "height": height,
+                            "hash": hex::encode(block.header.block_hash()),
+                            "txs": block.transactions.len(),
+                            "bytes": block.to_bytes().len(),
+                            "hashes": hashes,
+                            "threads": threads,
+                            "full_mem": full_mem,
+                        }));
+                    }
+                    Err(e) => return err_resp(e.to_string()),
+                }
+            }
+            ok_resp(serde_json::json!({ "mined": mined }))
+        }
+
+        "add_peer" => {
+            let peer = req
+                .params
+                .get("peer")
+                .or_else(|| req.params.get("address"))
+                .and_then(|v| v.as_str());
+            let Some(peer_addr) = peer else {
+                return err_resp("missing 'peer' address");
+            };
+            match ctx.add_peer(peer_addr) {
+                Ok(()) => ok_resp(serde_json::json!({
+                    "peer": peer_addr.trim(),
+                    "added": true,
+                })),
+                Err(e) => err_resp(e),
+            }
+        }
+
+        "peers" => ok_resp(serde_json::to_value(ctx.peer_infos()).unwrap()),
+
+        "ban_list" => ok_resp(serde_json::to_value(ctx.ban_list()).unwrap()),
+
+        other => err_resp(format!("unknown RPC method: {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal std-only HTTP JSON-RPC client
+// ---------------------------------------------------------------------------
+
+/// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token.
+pub fn call_rpc(
+    rpc_addr: &str,
+    method: &str,
+    params: serde_json::Value,
+    cookie: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let addr = rpc_addr
+        .strip_prefix("http://")
+        .unwrap_or(rpc_addr)
+        .trim_end_matches('/');
+
+    let mut stream = if let Ok(mut addrs) = addr.to_socket_addrs() {
+        let sock = addrs
+            .next()
+            .ok_or_else(|| format!("failed to resolve RPC address {addr}"))?;
+        TcpStream::connect_timeout(&sock, Duration::from_secs(5))
+            .map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+    } else {
+        TcpStream::connect(addr)
+            .map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+    };
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(300)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+
+    let req = RpcRequest {
+        method: method.to_string(),
+        params,
+    };
+    let body = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let auth_line = match cookie {
+        Some(c) => format!("X-Scruple-Cookie: {}\r\n", c.trim()),
+        None => String::new(),
+    };
+    let http = format!(
+        "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(http.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let (headers, json_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let status_line = headers.lines().next().unwrap_or("");
+    let resp: RpcResponse = serde_json::from_str(json_body)
+        .map_err(|e| format!("bad RPC response JSON ({status_line}): {e}"))?;
+    if resp.ok {
+        Ok(resp.result.unwrap_or(serde_json::Value::Null))
+    } else {
+        Err(resp
+            .error
+            .unwrap_or_else(|| format!("RPC error ({status_line})")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::chain::ChainState;
+    use crate::params::{Network, NetworkParams};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let rand_id: u64 = rand::random();
+        p.push(format!("scruple_rpc_test_{label}_{rand_id:016x}"));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn cookie_auth_rejects_missing_or_wrong_and_accepts_valid() {
+        let dir = temp_dir("cookie_auth");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+
+        assert_eq!(cookie.len(), 64);
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), cookie);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(RPC_COOKIE_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let addr_str = addr.to_string();
+
+        // Missing cookie -> rejected.
+        let err = call_rpc(&addr_str, "info", serde_json::json!({}), None).unwrap_err();
+        assert!(err.contains("unauthorized"), "unexpected error: {err}");
+
+        // Wrong cookie -> rejected.
+        let err = call_rpc(
+            &addr_str,
+            "info",
+            serde_json::json!({}),
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .unwrap_err();
+        assert!(err.contains("unauthorized"), "unexpected error: {err}");
+
+        // Valid X-Scruple-Cookie -> accepted!
+        let info_val =
+            call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap();
+        let info: ChainInfo = serde_json::from_value(info_val).unwrap();
+        assert_eq!(info.height, 0);
+        assert_eq!(info.ban_count, 0);
+        assert_eq!(info.mempool_bytes, 0);
+        assert_eq!(info.pruned_below_height, 0);
+
+        // Valid HTTP Basic auth (`__cookie__:<cookie>`) -> accepted!
+        let basic = encode_base64(format!("__cookie__:{cookie}").as_bytes());
+        let body = r#"{"method":"ban_list","params":{}}"#;
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nAuthorization: Basic {basic}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("\"ok\":true"), "resp={resp}");
+
+        // Oversized Content-Length -> rejected with 413 without hanging!
+        let big_req = format!(
+            "POST / HTTP/1.1\r\nHost: {addr_str}\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_RPC_BODY_LEN + 1
+        );
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(big_req.as_bytes()).unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 413"), "resp2={resp2}");
+
+        // Additional RPC endpoints smoke check.
+        let mp = call_rpc(&addr_str, "mempool", serde_json::json!({}), Some(&cookie)).unwrap();
+        assert_eq!(mp["count"], 0);
+        let gb = call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "height": 0 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(gb["height"], 0);
+        let peers = call_rpc(&addr_str, "peers", serde_json::json!({}), Some(&cookie)).unwrap();
+        assert!(peers.is_array());
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_block_template_and_submit_block_roundtrip() {
+        let dir = temp_dir("gbt_submit");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        let reward_addr = format!("xsl1:{}", hex::encode([0x42u8; 32]));
+        let tpl = call_rpc(
+            &addr_str,
+            "get_block_template",
+            serde_json::json!({ "address": reward_addr }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(tpl["height"], 1);
+        let seed_bytes: Hash32 = hex::decode(tpl["seed_hash"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let raw_block = hex::decode(tpl["block_hex"].as_str().unwrap()).unwrap();
+        let mut block = Block::from_bytes(&raw_block).unwrap();
+
+        // Solve externally using RandomXMiner just like an external CPU miner / P2Pool!
+        let mut miner = RandomXMiner::new(RandomXMode::Light);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let counter = Arc::new(AtomicU64::new(0));
+        let (solved_hdr, _) = miner
+            .mine_header(seed_bytes, block.header.clone(), 1, cancel, counter)
+            .unwrap()
+            .unwrap();
+        block.header = solved_hdr;
+
+        let sub = call_rpc(
+            &addr_str,
+            "submit_block",
+            serde_json::json!({ "block_hex": hex::encode(block.to_bytes()) }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(sub["height"], 1);
+        assert_eq!(sub["became_tip"], true);
+
+        let by_h = call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "height": 1 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(by_h["hash"], sub["hash"]);
+
+        let by_hash = call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "hash": sub["hash"] }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(by_hash["height"], 1);
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

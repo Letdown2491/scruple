@@ -1,0 +1,842 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use redb::{
+    backends::InMemoryBackend, Database, ReadableTable, ReadableTableMetadata, TableDefinition,
+};
+use thiserror::Error;
+
+use crate::codec::Decoder;
+use crate::crypto::Hash32;
+use crate::pow::U256;
+use crate::types::{Block, BlockHeader, OutPoint, Output, Utxo};
+
+const SCHEMA_VERSION: u32 = 1;
+
+const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const HEADERS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("headers");
+const ACTIVE_HEIGHT_TABLE: TableDefinition<u64, &[u8; 32]> = TableDefinition::new("active_height");
+const BEST_HEADER_HEIGHT_TABLE: TableDefinition<u64, &[u8; 32]> =
+    TableDefinition::new("best_header_height");
+const BLOCKS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("blocks");
+const UTXOS_TABLE: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("utxos");
+const ADDR_UTXOS_TABLE: TableDefinition<&[u8; 48], ()> = TableDefinition::new("addr_utxos");
+const UNDO_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("undo");
+
+const META_SCHEMA_VERSION: &str = "schema_version";
+const META_GENESIS_HASH: &str = "genesis_hash";
+const META_TIP_HASH: &str = "tip_hash";
+const META_TIP_HEIGHT: &str = "tip_height";
+const META_BEST_HEADER_HASH: &str = "best_header_hash";
+const META_BEST_HEADER_HEIGHT: &str = "best_header_height";
+const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
+
+/// Bitflags stored on each header entry in `HEADERS_TABLE`.
+pub const FLAG_HAS_BODY: u8 = 0x01;
+pub const FLAG_BODY_VALIDATED: u8 = 0x02;
+pub const FLAG_BODY_PRUNED: u8 = 0x04;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("redb database error: {0}")]
+    Database(#[from] redb::DatabaseError),
+    #[error("redb transaction error: {0}")]
+    Transaction(#[from] redb::TransactionError),
+    #[error("redb table error: {0}")]
+    Table(#[from] redb::TableError),
+    #[error("redb storage error: {0}")]
+    Storage(#[from] redb::StorageError),
+    #[error("redb commit error: {0}")]
+    Commit(#[from] redb::CommitError),
+    #[error("corrupt storage record: {0}")]
+    Corrupt(String),
+    #[error("genesis hash mismatch: database has {found}, expected {expected}")]
+    GenesisMismatch { expected: String, found: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainMeta {
+    pub genesis_hash: Hash32,
+    pub tip_hash: Hash32,
+    pub tip_height: u64,
+    pub best_header_hash: Hash32,
+    pub best_header_height: u64,
+    pub pruned_below_height: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHeaderEntry {
+    pub height: u64,
+    pub hash: Hash32,
+    pub cum_work: U256,
+    pub header: BlockHeader,
+    pub flags: u8,
+}
+
+impl StoredHeaderEntry {
+    pub fn has_body(&self) -> bool {
+        (self.flags & FLAG_HAS_BODY) != 0
+    }
+
+    pub fn is_body_validated(&self) -> bool {
+        (self.flags & FLAG_BODY_VALIDATED) != 0
+    }
+
+    pub fn is_pruned(&self) -> bool {
+        (self.flags & FLAG_BODY_PRUNED) != 0
+    }
+}
+
+/// Per-block UTXO undo log enabling O(reorg_depth) rollbacks without replaying from genesis.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockUndo {
+    /// OutPoints created by this block (removed from UTXO set when rolling back).
+    pub created: Vec<OutPoint>,
+    /// `(OutPoint, Utxo)` pairs spent by this block (restored to UTXO set when rolling back).
+    pub spent: Vec<(OutPoint, Utxo)>,
+}
+
+/// Atomic active-chain update applied inside a single `redb::WriteTransaction`.
+#[derive(Debug, Clone)]
+pub struct ActiveChainUpdate {
+    pub old_tip_height: u64,
+    pub new_tip_hash: Hash32,
+    pub new_tip_height: u64,
+    pub active_height_updates: Vec<(u64, Hash32)>,
+    pub undo_entries: Vec<(Hash32, BlockUndo)>,
+    pub utxos_removed: Vec<OutPoint>,
+    pub utxos_added: Vec<(OutPoint, Utxo)>,
+}
+
+/// Atomic block commit descriptor (handles both side-branch blocks and active-tip extensions/reorgs).
+pub struct BlockCommit<'a> {
+    pub hash: Hash32,
+    pub entry: StoredHeaderEntry,
+    pub raw_block: &'a [u8],
+    /// `(old_best_header_height, height_updates, new_best_header_hash, new_best_header_height)`
+    pub best_header_update: Option<(u64, Vec<(u64, Hash32)>, Hash32, u64)>,
+    pub active_update: Option<ActiveChainUpdate>,
+    pub prune_keep_blocks: Option<u64>,
+}
+
+/// Pure-Rust ACID key-value chain storage backed by `redb`.
+/// Works identically on disk (`open_file`) and in memory (`open_in_memory`).
+pub struct ChainStore {
+    db: Database,
+}
+
+impl ChainStore {
+    /// Open or create a persistent `redb` database file on disk.
+    pub fn open_file(path: &Path) -> Result<Self, StorageError> {
+        let db = Database::create(path)?;
+        let store = Self { db };
+        store.create_tables()?;
+        Ok(store)
+    }
+
+    /// Create an ephemeral in-memory `redb` database (same B-tree & transaction semantics as disk).
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let db = Database::builder().create_with_backend(InMemoryBackend::new())?;
+        let store = Self { db };
+        store.create_tables()?;
+        Ok(store)
+    }
+
+    fn create_tables(&self) -> Result<(), StorageError> {
+        let w = self.db.begin_write()?;
+        {
+            let _ = w.open_table(META_TABLE)?;
+            let _ = w.open_table(HEADERS_TABLE)?;
+            let _ = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let _ = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let _ = w.open_table(BLOCKS_TABLE)?;
+            let _ = w.open_table(UTXOS_TABLE)?;
+            let _ = w.open_table(ADDR_UTXOS_TABLE)?;
+            let _ = w.open_table(UNDO_TABLE)?;
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Ensure genesis is initialized or validate that the existing DB matches `genesis_block`.
+    /// Returns the loaded `ChainMeta` in O(1) without replaying historical blocks.
+    pub fn ensure_initialized(&self, genesis_block: &Block) -> Result<ChainMeta, StorageError> {
+        let expected_hash = genesis_block.header.block_hash();
+
+        // Fast read check first.
+        {
+            let r = self.db.begin_read()?;
+            let meta_tbl = r.open_table(META_TABLE)?;
+            if let Some(stored) = meta_tbl.get(META_GENESIS_HASH)? {
+                let stored_hash = decode_hash32(stored.value(), META_GENESIS_HASH)?;
+                if stored_hash != expected_hash {
+                    return Err(StorageError::GenesisMismatch {
+                        expected: hex::encode(expected_hash),
+                        found: hex::encode(stored_hash),
+                    });
+                }
+                return read_meta_from_table(&meta_tbl);
+            }
+        }
+
+        // Fresh database: atomically seed genesis block, header, height indexes, and metadata.
+        let raw_genesis = genesis_block.to_bytes();
+        let entry = StoredHeaderEntry {
+            height: 0,
+            hash: expected_hash,
+            cum_work: U256::ONE,
+            header: genesis_block.header.clone(),
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        let encoded_entry = encode_header_entry(&entry);
+        let empty_undo = encode_undo(&BlockUndo::default());
+
+        let w = self.db.begin_write()?;
+        {
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let mut active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+
+            hdr_tbl.insert(&expected_hash, encoded_entry.as_slice())?;
+            active_tbl.insert(0u64, &expected_hash)?;
+            best_hdr_tbl.insert(0u64, &expected_hash)?;
+            blk_tbl.insert(&expected_hash, raw_genesis.as_slice())?;
+            undo_tbl.insert(&expected_hash, empty_undo.as_slice())?;
+
+            meta_tbl.insert(META_SCHEMA_VERSION, SCHEMA_VERSION.to_le_bytes().as_slice())?;
+            meta_tbl.insert(META_GENESIS_HASH, expected_hash.as_slice())?;
+            meta_tbl.insert(META_TIP_HASH, expected_hash.as_slice())?;
+            meta_tbl.insert(META_TIP_HEIGHT, 0u64.to_le_bytes().as_slice())?;
+            meta_tbl.insert(META_BEST_HEADER_HASH, expected_hash.as_slice())?;
+            meta_tbl.insert(META_BEST_HEADER_HEIGHT, 0u64.to_le_bytes().as_slice())?;
+            meta_tbl.insert(META_PRUNED_BELOW_HEIGHT, 0u64.to_le_bytes().as_slice())?;
+        }
+        w.commit()?;
+
+        Ok(ChainMeta {
+            genesis_hash: expected_hash,
+            tip_hash: expected_hash,
+            tip_height: 0,
+            best_header_hash: expected_hash,
+            best_header_height: 0,
+            pruned_below_height: 0,
+        })
+    }
+
+    pub fn meta(&self) -> Result<ChainMeta, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        read_meta_from_table(&meta_tbl)
+    }
+
+    pub fn get_header_entry(
+        &self,
+        hash: &Hash32,
+    ) -> Result<Option<StoredHeaderEntry>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(HEADERS_TABLE)?;
+        match tbl.get(hash)? {
+            Some(guard) => Ok(Some(decode_header_entry(*hash, guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_block(&self, hash: &Hash32) -> Result<Option<Block>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        match tbl.get(hash)? {
+            Some(guard) => {
+                let block = Block::from_bytes(guard.value())
+                    .map_err(|e| StorageError::Corrupt(format!("block decode: {e}")))?;
+                Ok(Some(block))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_active_hash_at(&self, height: u64) -> Result<Option<Hash32>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(ACTIVE_HEIGHT_TABLE)?;
+        Ok(tbl.get(height)?.map(|g| *g.value()))
+    }
+
+    pub fn get_best_header_hash_at(&self, height: u64) -> Result<Option<Hash32>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+        Ok(tbl.get(height)?.map(|g| *g.value()))
+    }
+
+    pub fn get_undo(&self, hash: &Hash32) -> Result<Option<BlockUndo>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(UNDO_TABLE)?;
+        match tbl.get(hash)? {
+            Some(guard) => Ok(Some(decode_undo(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_utxo(&self, op: &OutPoint) -> Result<Option<Utxo>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(UTXOS_TABLE)?;
+        let key = encode_outpoint_key(op);
+        match tbl.get(&key)? {
+            Some(guard) => Ok(Some(decode_utxo(guard.value())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn utxo_count(&self) -> Result<usize, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(UTXOS_TABLE)?;
+        Ok(tbl.len()? as usize)
+    }
+
+    pub fn all_utxos(&self) -> Result<HashMap<OutPoint, Utxo>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(UTXOS_TABLE)?;
+        let mut map = HashMap::with_capacity(tbl.len()? as usize);
+        for item in tbl.iter()? {
+            let (k, v) = item?;
+            let op = decode_outpoint_key(k.value());
+            let utxo = decode_utxo(v.value())?;
+            map.insert(op, utxo);
+        }
+        Ok(map)
+    }
+
+    /// Query UTXOs matching any address hash in `addrs` via the `ADDR_UTXOS_TABLE` secondary index.
+    /// If `addrs` is empty, returns all active UTXOs.
+    pub fn utxos_for_addresses(
+        &self,
+        addrs: &[Hash32],
+    ) -> Result<Vec<(OutPoint, Utxo)>, StorageError> {
+        let r = self.db.begin_read()?;
+        let utxos_tbl = r.open_table(UTXOS_TABLE)?;
+
+        if addrs.is_empty() {
+            let mut out = Vec::with_capacity(utxos_tbl.len()? as usize);
+            for item in utxos_tbl.iter()? {
+                let (k, v) = item?;
+                out.push((decode_outpoint_key(k.value()), decode_utxo(v.value())?));
+            }
+            return Ok(out);
+        }
+
+        let addr_tbl = r.open_table(ADDR_UTXOS_TABLE)?;
+        let mut out = Vec::new();
+        for addr in addrs {
+            let mut start = [0u8; 48];
+            start[..32].copy_from_slice(addr);
+            let mut end = [0xffu8; 48];
+            end[..32].copy_from_slice(addr);
+
+            for item in addr_tbl.range::<&[u8; 48]>(&start..=&end)? {
+                let (k, _) = item?;
+                let key_bytes = k.value();
+                let mut op_key = [0u8; 16];
+                op_key.copy_from_slice(&key_bytes[32..48]);
+                if let Some(u_guard) = utxos_tbl.get(&op_key)? {
+                    out.push((decode_outpoint_key(&op_key), decode_utxo(u_guard.value())?));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically persist a validated header (headers-first sync) and optionally update
+    /// the best header chain pointer.
+    pub fn put_header(
+        &self,
+        entry: &StoredHeaderEntry,
+        best_header_update: Option<(u64, Vec<(u64, Hash32)>, Hash32, u64)>,
+    ) -> Result<(), StorageError> {
+        let encoded = encode_header_entry(entry);
+        let w = self.db.begin_write()?;
+        {
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            hdr_tbl.insert(&entry.hash, encoded.as_slice())?;
+
+            if let Some((old_best_h, updates, new_best_hash, new_best_h)) = best_header_update {
+                let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+                for (h, hash) in updates {
+                    best_hdr_tbl.insert(h, &hash)?;
+                }
+                if old_best_h > new_best_h {
+                    for h in (new_best_h + 1)..=old_best_h {
+                        best_hdr_tbl.remove(h)?;
+                    }
+                }
+                let mut meta_tbl = w.open_table(META_TABLE)?;
+                meta_tbl.insert(META_BEST_HEADER_HASH, new_best_hash.as_slice())?;
+                meta_tbl.insert(META_BEST_HEADER_HEIGHT, new_best_h.to_le_bytes().as_slice())?;
+            }
+        }
+        w.commit()?;
+        Ok(())
+    }
+
+    /// Atomically commit a validated block, optional best-header update, optional active-chain
+    /// extension or reorg (UTXOs + undo logs + active heights), and optional block pruning.
+    /// Returns the resulting `pruned_below_height`.
+    pub fn commit_block(&self, commit: BlockCommit<'_>) -> Result<u64, StorageError> {
+        let encoded_entry = encode_header_entry(&commit.entry);
+
+        let w = self.db.begin_write()?;
+        let resulting_pruned_below: u64;
+        {
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let mut active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
+            let mut addr_tbl = w.open_table(ADDR_UTXOS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+
+            hdr_tbl.insert(&commit.hash, encoded_entry.as_slice())?;
+            blk_tbl.insert(&commit.hash, commit.raw_block)?;
+
+            if let Some((old_best_h, updates, new_best_hash, new_best_h)) = commit.best_header_update
+            {
+                for (h, hash) in updates {
+                    best_hdr_tbl.insert(h, &hash)?;
+                }
+                if old_best_h > new_best_h {
+                    for h in (new_best_h + 1)..=old_best_h {
+                        best_hdr_tbl.remove(h)?;
+                    }
+                }
+                meta_tbl.insert(META_BEST_HEADER_HASH, new_best_hash.as_slice())?;
+                meta_tbl.insert(META_BEST_HEADER_HEIGHT, new_best_h.to_le_bytes().as_slice())?;
+            }
+
+            let mut current_pruned_below = match meta_tbl.get(META_PRUNED_BELOW_HEIGHT)? {
+                Some(g) => decode_u64(g.value(), META_PRUNED_BELOW_HEIGHT)?,
+                None => 0,
+            };
+
+            if let Some(active) = commit.active_update {
+                for (h, hash) in active.active_height_updates {
+                    active_tbl.insert(h, &hash)?;
+                }
+                if active.old_tip_height > active.new_tip_height {
+                    for h in (active.new_tip_height + 1)..=active.old_tip_height {
+                        active_tbl.remove(h)?;
+                    }
+                }
+
+                for (hash, undo) in active.undo_entries {
+                    let encoded_undo = encode_undo(&undo);
+                    undo_tbl.insert(&hash, encoded_undo.as_slice())?;
+                }
+
+                // Apply net UTXO removals first, keeping ADDR_UTXOS_TABLE strictly in sync.
+                for op in active.utxos_removed {
+                    let op_key = encode_outpoint_key(&op);
+                    if let Some(old_guard) = utxo_tbl.remove(&op_key)? {
+                        let old_utxo = decode_utxo(old_guard.value())?;
+                        let addr_key = encode_addr_utxo_key(&old_utxo.output.addr_hash, &op);
+                        addr_tbl.remove(&addr_key)?;
+                    }
+                }
+
+                // Apply net UTXO additions, updating ADDR_UTXOS_TABLE.
+                // If an OutPoint was overwritten during a reorg (same height/tx_idx/out_idx
+                // assigned to a different address), clean up the previous address index entry.
+                for (op, utxo) in active.utxos_added {
+                    let op_key = encode_outpoint_key(&op);
+                    let encoded_u = encode_utxo(&utxo);
+                    let addr_key = encode_addr_utxo_key(&utxo.output.addr_hash, &op);
+                    if let Some(prev_guard) = utxo_tbl.insert(&op_key, encoded_u.as_slice())? {
+                        let prev_utxo = decode_utxo(prev_guard.value())?;
+                        if prev_utxo.output.addr_hash != utxo.output.addr_hash {
+                            let old_addr_key =
+                                encode_addr_utxo_key(&prev_utxo.output.addr_hash, &op);
+                            addr_tbl.remove(&old_addr_key)?;
+                        }
+                    }
+                    addr_tbl.insert(&addr_key, ())?;
+                }
+
+                meta_tbl.insert(META_TIP_HASH, active.new_tip_hash.as_slice())?;
+                meta_tbl.insert(META_TIP_HEIGHT, active.new_tip_height.to_le_bytes().as_slice())?;
+
+                // Optional block pruning: keep the last `keep` active blocks (plus genesis 0).
+                if let Some(keep) = commit.prune_keep_blocks {
+                    let keep = keep.max(1);
+                    if active.new_tip_height > keep {
+                        let target_pruned_below = active.new_tip_height - keep + 1;
+                        if target_pruned_below > current_pruned_below {
+                            let start_h = current_pruned_below.max(1);
+                            for h in start_h..target_pruned_below {
+                                if let Some(h_guard) = active_tbl.get(h)? {
+                                    let old_hash = *h_guard.value();
+                                    drop(h_guard);
+                                    blk_tbl.remove(&old_hash)?;
+                                    undo_tbl.remove(&old_hash)?;
+                                    let updated_bytes = hdr_tbl
+                                        .get(&old_hash)?
+                                        .map(|g| {
+                                            let mut e = decode_header_entry(old_hash, g.value())?;
+                                            e.flags = (e.flags & !FLAG_HAS_BODY) | FLAG_BODY_PRUNED;
+                                            Ok::<_, StorageError>(encode_header_entry(&e))
+                                        })
+                                        .transpose()?;
+                                    if let Some(bytes) = updated_bytes {
+                                        hdr_tbl.insert(&old_hash, bytes.as_slice())?;
+                                    }
+                                }
+                            }
+                            current_pruned_below = target_pruned_below;
+                            meta_tbl.insert(
+                                META_PRUNED_BELOW_HEIGHT,
+                                current_pruned_below.to_le_bytes().as_slice(),
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            resulting_pruned_below = current_pruned_below;
+        }
+        w.commit()?;
+        Ok(resulting_pruned_below)
+    }
+
+    /// Prune already-persisted blocks on startup when a node is opened with `prune_keep_blocks`.
+    pub fn prune_to_keep(&self, keep: u64) -> Result<u64, StorageError> {
+        let keep = keep.max(1);
+        let w = self.db.begin_write()?;
+        let new_pruned_below: u64;
+        {
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+
+            let tip_height = match meta_tbl.get(META_TIP_HEIGHT)? {
+                Some(g) => decode_u64(g.value(), META_TIP_HEIGHT)?,
+                None => 0,
+            };
+            let current_pruned_below = match meta_tbl.get(META_PRUNED_BELOW_HEIGHT)? {
+                Some(g) => decode_u64(g.value(), META_PRUNED_BELOW_HEIGHT)?,
+                None => 0,
+            };
+
+            if tip_height > keep {
+                let target_pruned_below = tip_height - keep + 1;
+                if target_pruned_below > current_pruned_below {
+                    let start_h = current_pruned_below.max(1);
+                    for h in start_h..target_pruned_below {
+                        if let Some(h_guard) = active_tbl.get(h)? {
+                            let old_hash = *h_guard.value();
+                            drop(h_guard);
+                            blk_tbl.remove(&old_hash)?;
+                            undo_tbl.remove(&old_hash)?;
+                            let updated_bytes = hdr_tbl
+                                .get(&old_hash)?
+                                .map(|g| {
+                                    let mut e = decode_header_entry(old_hash, g.value())?;
+                                    e.flags = (e.flags & !FLAG_HAS_BODY) | FLAG_BODY_PRUNED;
+                                    Ok::<_, StorageError>(encode_header_entry(&e))
+                                })
+                                .transpose()?;
+                            if let Some(bytes) = updated_bytes {
+                                hdr_tbl.insert(&old_hash, bytes.as_slice())?;
+                            }
+                        }
+                    }
+                    new_pruned_below = target_pruned_below;
+                    meta_tbl.insert(
+                        META_PRUNED_BELOW_HEIGHT,
+                        new_pruned_below.to_le_bytes().as_slice(),
+                    )?;
+                } else {
+                    new_pruned_below = current_pruned_below;
+                }
+            } else {
+                new_pruned_below = current_pruned_below;
+            }
+        }
+        w.commit()?;
+        Ok(new_pruned_below)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact deterministic binary codecs for redb keys & values
+// ---------------------------------------------------------------------------
+
+fn read_meta_from_table(
+    meta_tbl: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<ChainMeta, StorageError> {
+    let genesis_hash = decode_hash32(
+        meta_tbl
+            .get(META_GENESIS_HASH)?
+            .ok_or_else(|| StorageError::Corrupt("missing genesis_hash".into()))?
+            .value(),
+        META_GENESIS_HASH,
+    )?;
+    let tip_hash = decode_hash32(
+        meta_tbl
+            .get(META_TIP_HASH)?
+            .ok_or_else(|| StorageError::Corrupt("missing tip_hash".into()))?
+            .value(),
+        META_TIP_HASH,
+    )?;
+    let tip_height = decode_u64(
+        meta_tbl
+            .get(META_TIP_HEIGHT)?
+            .ok_or_else(|| StorageError::Corrupt("missing tip_height".into()))?
+            .value(),
+        META_TIP_HEIGHT,
+    )?;
+    let best_header_hash = decode_hash32(
+        meta_tbl
+            .get(META_BEST_HEADER_HASH)?
+            .ok_or_else(|| StorageError::Corrupt("missing best_header_hash".into()))?
+            .value(),
+        META_BEST_HEADER_HASH,
+    )?;
+    let best_header_height = decode_u64(
+        meta_tbl
+            .get(META_BEST_HEADER_HEIGHT)?
+            .ok_or_else(|| StorageError::Corrupt("missing best_header_height".into()))?
+            .value(),
+        META_BEST_HEADER_HEIGHT,
+    )?;
+    let pruned_below_height = match meta_tbl.get(META_PRUNED_BELOW_HEIGHT)? {
+        Some(g) => decode_u64(g.value(), META_PRUNED_BELOW_HEIGHT)?,
+        None => 0,
+    };
+    Ok(ChainMeta {
+        genesis_hash,
+        tip_hash,
+        tip_height,
+        best_header_hash,
+        best_header_height,
+        pruned_below_height,
+    })
+}
+
+fn decode_hash32(bytes: &[u8], field: &str) -> Result<Hash32, StorageError> {
+    bytes
+        .try_into()
+        .map_err(|_| StorageError::Corrupt(format!("bad {field} length {}", bytes.len())))
+}
+
+fn decode_u64(bytes: &[u8], field: &str) -> Result<u64, StorageError> {
+    let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| StorageError::Corrupt(format!("bad {field} u64 length {}", bytes.len())))?;
+    Ok(u64::from_le_bytes(arr))
+}
+
+fn encode_outpoint_key(op: &OutPoint) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    key[0..8].copy_from_slice(&op.height.to_be_bytes());
+    key[8..12].copy_from_slice(&op.tx_index.to_be_bytes());
+    key[12..16].copy_from_slice(&op.out_index.to_be_bytes());
+    key
+}
+
+fn decode_outpoint_key(key: &[u8; 16]) -> OutPoint {
+    OutPoint {
+        height: u64::from_be_bytes(key[0..8].try_into().unwrap()),
+        tx_index: u32::from_be_bytes(key[8..12].try_into().unwrap()),
+        out_index: u32::from_be_bytes(key[12..16].try_into().unwrap()),
+    }
+}
+
+fn encode_addr_utxo_key(addr_hash: &Hash32, op: &OutPoint) -> [u8; 48] {
+    let mut key = [0u8; 48];
+    key[0..32].copy_from_slice(addr_hash);
+    key[32..48].copy_from_slice(&encode_outpoint_key(op));
+    key
+}
+
+const UTXO_BYTES: usize = 32 + 1 + 1 + 32 + 8; // 74 bytes
+
+fn encode_utxo(u: &Utxo) -> [u8; UTXO_BYTES] {
+    let mut buf = [0u8; UTXO_BYTES];
+    buf[0..32].copy_from_slice(&u.txid);
+    buf[32] = u.is_coinbase as u8;
+    buf[33] = u.output.addr_version;
+    buf[34..66].copy_from_slice(&u.output.addr_hash);
+    buf[66..74].copy_from_slice(&u.output.amount.to_le_bytes());
+    buf
+}
+
+fn decode_utxo(bytes: &[u8]) -> Result<Utxo, StorageError> {
+    if bytes.len() != UTXO_BYTES {
+        return Err(StorageError::Corrupt(format!(
+            "bad UTXO record length {}",
+            bytes.len()
+        )));
+    }
+    let txid: Hash32 = bytes[0..32].try_into().unwrap();
+    let is_coinbase = bytes[32] != 0;
+    let addr_version = bytes[33];
+    let addr_hash: Hash32 = bytes[34..66].try_into().unwrap();
+    let amount = u64::from_le_bytes(bytes[66..74].try_into().unwrap());
+    Ok(Utxo {
+        txid,
+        output: Output {
+            addr_version,
+            addr_hash,
+            amount,
+        },
+        is_coinbase,
+    })
+}
+
+const HEADER_ENTRY_BYTES: usize = 8 + 32 + BlockHeader::BYTE_LEN + 1; // 126 bytes
+
+fn encode_header_entry(e: &StoredHeaderEntry) -> [u8; HEADER_ENTRY_BYTES] {
+    let mut buf = [0u8; HEADER_ENTRY_BYTES];
+    buf[0..8].copy_from_slice(&e.height.to_le_bytes());
+    buf[8..40].copy_from_slice(&e.cum_work.to_be_bytes());
+    buf[40..125].copy_from_slice(&e.header.to_bytes());
+    buf[125] = e.flags;
+    buf
+}
+
+fn decode_header_entry(hash: Hash32, bytes: &[u8]) -> Result<StoredHeaderEntry, StorageError> {
+    if bytes.len() != HEADER_ENTRY_BYTES {
+        return Err(StorageError::Corrupt(format!(
+            "bad header entry length {}",
+            bytes.len()
+        )));
+    }
+    let height = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let work_bytes: [u8; 32] = bytes[8..40].try_into().unwrap();
+    let cum_work = U256::from_be_bytes(&work_bytes);
+    let mut dec = Decoder::new(&bytes[40..125]);
+    let header = BlockHeader::decode(&mut dec)
+        .map_err(|e| StorageError::Corrupt(format!("stored header decode: {e}")))?;
+    let flags = bytes[125];
+    Ok(StoredHeaderEntry {
+        height,
+        hash,
+        cum_work,
+        header,
+        flags,
+    })
+}
+
+fn encode_undo(undo: &BlockUndo) -> Vec<u8> {
+    let cap = 8 + undo.created.len() * 16 + undo.spent.len() * (16 + UTXO_BYTES);
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(&(undo.created.len() as u32).to_le_bytes());
+    for op in &undo.created {
+        buf.extend_from_slice(&encode_outpoint_key(op));
+    }
+    buf.extend_from_slice(&(undo.spent.len() as u32).to_le_bytes());
+    for (op, utxo) in &undo.spent {
+        buf.extend_from_slice(&encode_outpoint_key(op));
+        buf.extend_from_slice(&encode_utxo(utxo));
+    }
+    buf
+}
+
+fn decode_undo(bytes: &[u8]) -> Result<BlockUndo, StorageError> {
+    if bytes.len() < 8 {
+        return Err(StorageError::Corrupt("undo record too short".into()));
+    }
+    let mut pos = 0usize;
+    let created_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    let created_bytes = created_len
+        .checked_mul(16)
+        .ok_or_else(|| StorageError::Corrupt("undo created overflow".into()))?;
+    if pos + created_bytes + 4 > bytes.len() {
+        return Err(StorageError::Corrupt("undo created truncated".into()));
+    }
+    let mut created = Vec::with_capacity(created_len);
+    for _ in 0..created_len {
+        let key: [u8; 16] = bytes[pos..pos + 16].try_into().unwrap();
+        created.push(decode_outpoint_key(&key));
+        pos += 16;
+    }
+
+    let spent_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    let spent_bytes = spent_len
+        .checked_mul(16 + UTXO_BYTES)
+        .ok_or_else(|| StorageError::Corrupt("undo spent overflow".into()))?;
+    if pos + spent_bytes != bytes.len() {
+        return Err(StorageError::Corrupt("undo spent length mismatch".into()));
+    }
+    let mut spent = Vec::with_capacity(spent_len);
+    for _ in 0..spent_len {
+        let key: [u8; 16] = bytes[pos..pos + 16].try_into().unwrap();
+        pos += 16;
+        let utxo = decode_utxo(&bytes[pos..pos + UTXO_BYTES])?;
+        pos += UTXO_BYTES;
+        spent.push((decode_outpoint_key(&key), utxo));
+    }
+
+    Ok(BlockUndo { created, spent })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::genesis_block;
+    use crate::params::{Network, NetworkParams};
+
+    #[test]
+    fn storage_codecs_roundtrip() {
+        let op = OutPoint {
+            height: 42,
+            tx_index: 3,
+            out_index: 1,
+        };
+        assert_eq!(decode_outpoint_key(&encode_outpoint_key(&op)), op);
+
+        let utxo = Utxo {
+            txid: [0x11; 32],
+            output: Output::new_v1([0x22; 32], 123_456_789),
+            is_coinbase: true,
+        };
+        assert_eq!(decode_utxo(&encode_utxo(&utxo)).unwrap(), utxo);
+
+        let undo = BlockUndo {
+            created: vec![op],
+            spent: vec![(op, utxo)],
+        };
+        assert_eq!(decode_undo(&encode_undo(&undo)).unwrap(), undo);
+    }
+
+    #[test]
+    fn storage_genesis_init_and_mismatch_detection() {
+        let p1 = NetworkParams::for_network(Network::Devnet);
+        let p2 = NetworkParams::with_nostr_anchor(
+            Network::Devnet,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            p1.genesis_timestamp,
+        )
+        .unwrap();
+        let gen1 = genesis_block(&p1);
+        let gen2 = genesis_block(&p2);
+
+        let store = ChainStore::open_in_memory().unwrap();
+        let meta = store.ensure_initialized(&gen1).unwrap();
+        assert_eq!(meta.genesis_hash, gen1.header.block_hash());
+        assert_eq!(meta.tip_height, 0);
+
+        // Re-initializing with the same genesis succeeds cleanly.
+        let meta2 = store.ensure_initialized(&gen1).unwrap();
+        assert_eq!(meta, meta2);
+
+        // Re-initializing with a different Nostr-anchored genesis fails cleanly.
+        assert!(matches!(
+            store.ensure_initialized(&gen2),
+            Err(StorageError::GenesisMismatch { .. })
+        ));
+    }
+}

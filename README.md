@@ -1,0 +1,169 @@
+# ℈ Scruple (`XSL`)
+
+A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wallet written in pure Rust.
+
+- **Name:** Scruple · **Ticker:** `XSL` · **Symbol:** `℈` (U+2108)
+- **Base Unit:** `grains` (`1 ℈` = `1 XSL` = `100,000,000 grains`)
+- **Addresses:** `xsl1:<64-hex>` (1-byte versioned BLAKE3 commitment to an 83-byte SQIsign Round-3 Level 1 public key)
+- **Protocol Specification:** See [SPEC.md](./SPEC.md) for the frozen consensus rules, wire format, LWMA math, RandomX epoch rotation, and Nostr fair-launch proof.
+
+---
+
+## Architecture & Core Design
+
+- **PoW:** RandomX (CPU-first, automatic 2,048-block epoch seed rotation with 64-block lag; Light ~256 MB mode for validating nodes and multi-threaded Full-Memory ~2 GB mode for solo CPU miners)
+- **Post-Quantum Signatures:** Pure-Rust SQIsign Round-3 Level 1 (`83 B` pubkey + `176 B` compressed sig = `259 B`)
+- **Hashing:** Domain-separated BLAKE3 across addresses, non-malleable `txid`s, `wtxid`s, dual Merkle roots, reorg-safe sighashes, and headers
+- **Emission:** `1 ℈` (`1 XSL`) per block forever (no halvings, no premine, ~`105,120 XSL/year`)
+- **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
+- **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, and optional block pruning (`--prune <N>`)
+- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`), gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), and pending outgoing spend locking
+- **Network & RPC:** Persistent framed TCP P2P (`XSL1`), headers-first sync, `/16` IPv4 outbound subnet diversity, misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
+
+---
+
+## Building from Source
+
+```bash
+cargo build --release --workspace
+```
+
+This builds two binaries:
+- `./target/release/scruple` — headless full node, solo miner controller, wallet CLI, and Nostr genesis verifier (zero GUI dependencies)
+- `./target/release/scruple-gui` — pure-Rust `eframe`/`egui` desktop node, HD wallet, and multi-threaded RandomX solo miner
+
+---
+
+## Nostr Fair-Launch Verification & Mainnet Launch
+
+Scruple launches directly on mainnet with **no premine and no private early mining**. At launch time, the founder publishes a signed Nostr announcement note containing a recent external entropy beacon (e.g., latest Bitcoin block hash). Its 32-byte Nostr `event_id` and `created_at` Unix timestamp cryptographically anchor both the **Genesis Block** (`Block 0`) and the **RandomX Epoch-0 Seed** (`Heights 1..=2111`), making it mathematically impossible to pre-mine Block 1 before the announcement.
+
+### 1. Verify the Launch Genesis Proof
+
+Anyone can independently verify the exact genesis hash and RandomX Epoch-0 seed for a Nostr announcement event ID:
+
+```bash
+./target/release/scruple genesis \
+  --network mainnet \
+  --nostr-event <64-HEX-NOSTR-EVENT-ID> \
+  --timestamp <NOSTR-CREATED-AT-UNIX-TS>
+```
+
+Check that:
+1. The Nostr event's Schnorr signature and SHA-256 `event_id` validate across multiple public Nostr relays.
+2. `genesis_hash` and `randomx_epoch0_seed` printed above match `scruple info` (and Block 1's `prev_hash == genesis_hash`).
+
+### 2. Launch a Mainnet Node & Solo Miner
+
+```bash
+# 1. Create a 24-word HD SQIsign wallet (encrypted at rest with a passphrase)
+./target/release/scruple wallet new \
+  --wallet ./mainnet-wallet.json \
+  --passphrase "choose-a-strong-passphrase"
+# -> Write down the printed 24-word recovery phrase offline!
+
+# 2. Start your mainnet node anchored to the Nostr launch event
+./target/release/scruple node \
+  --network mainnet \
+  --data-dir ./mainnet-data \
+  --nostr-anchor <64-HEX-NOSTR-EVENT-ID> \
+  --genesis-time <NOSTR-CREATED-AT-UNIX-TS> \
+  --p2p 0.0.0.0:18333 \
+  --rpc 127.0.0.1:18332 \
+  --seed <SEED-HOST:18333> \
+  --prune 2000
+
+# 3. Inspect chain status (automatically authenticates via ./mainnet-data/.cookie)
+./target/release/scruple info --data-dir ./mainnet-data --rpc 127.0.0.1:18332
+
+# 4. Solo mine with N CPU threads in 2 GB Full-Memory RandomX mode
+./target/release/scruple mine \
+  --data-dir ./mainnet-data \
+  --rpc 127.0.0.1:18332 \
+  --wallet ./mainnet-wallet.json \
+  --passphrase "choose-a-strong-passphrase" \
+  --threads 8 \
+  --full-mem \
+  --blocks 1
+```
+
+Or launch the desktop GUI with the same Nostr launch anchor:
+
+```bash
+./target/release/scruple-gui \
+  --network mainnet \
+  --data-dir ./mainnet-data \
+  --wallet ./mainnet-wallet.json \
+  --nostr-anchor <64-HEX-NOSTR-EVENT-ID> \
+  --genesis-time <NOSTR-CREATED-AT-UNIX-TS> \
+  --seed <SEED-HOST:18333>
+```
+
+---
+
+## Wallet Recovery & Rescan
+
+A single 24-word BIP-39 phrase deterministically recovers every receiving and change SQIsign address:
+
+```bash
+# Recover wallet from 24-word phrase (optional --passphrase to encrypt on disk)
+./target/release/scruple wallet recover \
+  --mnemonic "word1 word2 ... word24" \
+  --wallet ./recovered.json \
+  --passphrase "choose-a-strong-passphrase"
+
+# Rescan active UTXO set on a synced node (automatically expands past gap limit)
+./target/release/scruple wallet rescan \
+  --data-dir ./mainnet-data \
+  --rpc 127.0.0.1:18332 \
+  --wallet ./recovered.json \
+  --passphrase "choose-a-strong-passphrase"
+
+# List derived addresses and check balance
+./target/release/scruple wallet list --wallet ./recovered.json --passphrase "choose-a-strong-passphrase"
+./target/release/scruple balance --data-dir ./mainnet-data --rpc 127.0.0.1:18332 --wallet ./recovered.json --passphrase "choose-a-strong-passphrase"
+```
+
+---
+
+## Quickstart: Local 2-Node Devnet
+
+```bash
+# 1. Start Node 1 (writes ./n1/.cookie automatically)
+./target/release/scruple node --network devnet --data-dir ./n1 --p2p 127.0.0.1:18333 --rpc 127.0.0.1:18332
+
+# 2. Start Node 2 connected to Node 1 (headers-first P2P sync)
+./target/release/scruple node --network devnet --data-dir ./n2 --p2p 127.0.0.1:18334 --rpc 127.0.0.1:18335 --seed 127.0.0.1:18333
+
+# 3. Create Alice and Bob HD wallets
+./target/release/scruple wallet new --wallet alice.json
+./target/release/scruple wallet new --wallet bob.json
+
+# 4. Mine 3 RandomX blocks to Alice on Node 1
+./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --threads 2 --blocks 3
+
+# 5. Verify Node 2 synced all 3 blocks via headers-first sync
+./target/release/scruple info --data-dir ./n2 --rpc 127.0.0.1:18335
+
+# 6. Send 0.4 XSL from Alice to Bob (SQIsign Round-3 + Dandelion++ stem relay)
+./target/release/scruple send --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --to <BOB_XSL1_ADDR> --amount 0.4 --fee 0.001
+
+# 7. Mine 1 confirmation block and check Bob's balance on Node 2
+./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --blocks 1
+./target/release/scruple balance --data-dir ./n2 --rpc 127.0.0.1:18335 --wallet bob.json
+```
+
+---
+
+## Production Security Checklist
+
+- [ ] **Verify Nostr Launch Anchor:** Never mine or accept mainnet coins on the all-zero placeholder anchor (`is_placeholder_anchor == true`). Always cross-check the Nostr event ID across multiple relays and verify `scruple genesis` output before starting your node.
+- [ ] **Back Up Your 24-Word Phrase Offline:** Write down your BIP-39 recovery phrase on paper/metal before receiving or mining coins; never store it in cloud notes or screenshots.
+- [ ] **Encrypt Wallets at Rest:** Always supply `--passphrase` (or click **Encrypt Wallet** in the GUI) so your SQIsign private keys and HD master seed are protected with Argon2id + ChaCha20-Poly1305 (`0600` file permissions).
+- [ ] **Keep JSON-RPC Bound to Localhost:** Bind `--rpc 127.0.0.1:18332` (never `0.0.0.0` on an untrusted network) and protect `<data-dir>/.cookie` (`0600`).
+- [ ] **Prune Carefully if Running a Mining/Wallet Node:** `--prune <N>` keeps all headers and the full active UTXO set while limiting disk usage, but cannot reorg deeper than `N` blocks. Use `N >= 1000` (or archive mode) on production nodes.
+- [ ] **Hardware Sizing:** Validating nodes need ~256 MB RAM (RandomX Light mode); solo miners enabling `--full-mem` need at least ~2.5 GB free RAM for the shared 2 GB RandomX dataset.
+- [ ] **Run the Test Suite Before Deploying:**
+  ```bash
+  cargo test --release --workspace
+  ```

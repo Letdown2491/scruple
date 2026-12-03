@@ -1,0 +1,17 @@
+[package]
+name = "scruple-gui"
+version = "0.1.0-alpha.1"
+edition = "2021"
+description = "Minimalist pure-Rust desktop GUI for the Scruple (XSL / ℈) node and wallet"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "wayland",
+    "x11",
+    "clipboard",
+] }
+hex = "0.4"
+scruple = { path = ".." }
