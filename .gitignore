@@ -1,5 +1,13 @@
 target/
 n1/
 n2/
+ntest/
+data/
+testnet-data/
+*.redb
+*.bak
 *.cookie
 wallet*.json
+peers.json
+pending-multisig.json
+REVIEW.md
