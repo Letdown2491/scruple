@@ -63,7 +63,8 @@ Check that:
 # -> Write down the printed 24-word recovery phrase offline!
 
 # 2. Start your mainnet node anchored to the Nostr launch event
-#    (--p2p defaults to 127.0.0.1:18333; pass 0.0.0.0:18333 to accept inbound P2P)
+#    (--p2p defaults to 127.0.0.1:18333; pass 0.0.0.0:18333 to accept inbound P2P,
+#    and pass numeric --external-addr <PUBLIC_IP>:18333 on a VPS for peer gossip)
 ./target/release/scruple node \
   --network mainnet \
   --data-dir ./mainnet-data \
@@ -74,7 +75,8 @@ Check that:
   --seed <SEED-HOST:18333> \
   --prune 2000
 
-# 3. Inspect chain status (automatically authenticates via ./mainnet-data/.cookie)
+# 3. Inspect chain status (automatically reads ./mainnet-data/.cookie, which is
+#    regenerated with a fresh random token on every node restart)
 ./target/release/scruple info --data-dir ./mainnet-data --rpc 127.0.0.1:18332
 
 # 4. Continuous headless solo miner (uses get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
@@ -116,7 +118,7 @@ Each hostname may publish multiple `A`/`AAAA` records; Scruple expands all retur
 
 ### 2. Deploy a Public VPS Testnet Seed / Archive Node
 
-Bind P2P to `0.0.0.0:28333`, keep JSON-RPC on localhost (`127.0.0.1:28332` by default for `--network testnet`), and advertise your public numeric IP via `--external-addr <PUBLIC_VPS_IP>:28333` so peers validate and gossip a routable address in `MSG_HELLO` (and the VPS never self-dials):
+Bind P2P to `0.0.0.0:28333`, keep JSON-RPC on localhost (`127.0.0.1:28332` by default for `--network testnet`), and advertise your public **numeric** IP via `--external-addr <PUBLIC_IP>:28333` (for example `203.0.113.10:28333` or `[2001:db8::1]:28333` — **do not** pass a DNS hostname here, because peer gossip rejects non-numeric hostnames to prevent SSRF/DNS amplification; using a numeric IP ensures peers validate and gossip your node in `MSG_HELLO` / `MSG_PEERS` and the VPS never self-dials):
 
 ```bash
 # Open TCP 28333 in your VPS firewall (keep 28332 closed / localhost-only!)
@@ -124,7 +126,7 @@ Bind P2P to `0.0.0.0:28333`, keep JSON-RPC on localhost (`127.0.0.1:28332` by de
   --network testnet \
   --data-dir ./testnet-vps-data \
   --p2p 0.0.0.0:28333 \
-  --external-addr <PUBLIC_VPS_IP>:28333 \
+  --external-addr <PUBLIC_IP>:28333 \
   --txindex
 ```
 
@@ -231,6 +233,8 @@ echo "2-of-3 Vault: $VAULT"
 ./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --to "$VAULT" --blocks 3
 
 # 4. Propose an unsigned spend from the vault (writes partial.json; change returns to $VAULT)
+#    Tracks pending vault outpoints in <data-dir>/pending-multisig.json (auto-cleared once confirmed);
+#    pass --exclude <height:tx:out> to skip specific UTXOs or --ignore-pending if an older draft was abandoned.
 ./target/release/scruple multisig propose \
   --data-dir ./n1 --rpc 127.0.0.1:18332 \
   --threshold 2 --pubkey "$PK_A" --pubkey "$PK_B" --pubkey "$PK_C" \
@@ -260,7 +264,7 @@ To serve a block explorer or inspect historical transactions by `txid`, start yo
   --txindex
 ```
 
-Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` or HTTP Basic `__cookie__:<hex>`):
+Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` or HTTP Basic `__cookie__:<hex>`; note that `<data-dir>/.cookie` and any `--rpc-cookie` mirror are **regenerated with a fresh random token on every node restart**, so explorers, scripts, and miners should re-read `.cookie` from disk rather than caching a token across restarts):
 
 - **`info`** — includes `"txindex": true|false` alongside chain height, tip hash, UTXO count, mempool stats, and peer info.
 - **`get_tx`** — params `{"txid": "<64-hex>"}`. Resolves mempool transactions (even when `--txindex` is disabled) and confirmed transactions (requires `--txindex`), returning status (`"mempool"` / `"confirmed"`), confirmations, block height/hash/timestamp, `tx_index`, `bytes`, `fee`, `fee_per_byte`, decoded `inputs` (with resolved `address` and `amount`), decoded `outputs`, and `raw_hex`.
@@ -274,7 +278,8 @@ Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` 
 - [ ] **Verify Nostr Launch Anchor:** `scruple node` and `scruple-gui` refuse to start mainnet on the all-zero placeholder anchor (`is_placeholder_anchor == true`). Always cross-check the Nostr event ID across multiple relays and verify `scruple genesis` output before starting your node.
 - [ ] **Back Up Your 24-Word Phrase Offline:** Write down your BIP-39 recovery phrase on paper/metal before receiving or mining coins; never store it in cloud notes, clipboard history, or screenshots.
 - [ ] **Encrypt Wallets at Rest:** Use `--encrypt` (or `$SCRUPLE_PASSPHRASE`, or **Encrypt Wallet** in the GUI) instead of `--passphrase` on the command line so your passphrase stays out of shell history and `ps`; your SQIsign private keys and HD master seed are protected with Argon2id + ChaCha20-Poly1305 (`0600` file permissions).
-- [ ] **Keep JSON-RPC Bound to Localhost:** Bind `--rpc 127.0.0.1:18332` (the default; never `0.0.0.0` on an untrusted network) and protect `<data-dir>/.cookie` (`0600`).
+- [ ] **Keep JSON-RPC Bound to Localhost:** Bind `--rpc 127.0.0.1:18332` (the default; never `0.0.0.0` on an untrusted network) and protect `<data-dir>/.cookie` (`0600`). Remember `.cookie` is freshly regenerated on every node restart, so external RPC clients should always read it dynamically from disk.
+- [ ] **Use Numeric `--external-addr` for Public Peer Gossip:** When advertising a public VPS node bound to `0.0.0.0`, pass a numeric IP and port (`--external-addr <PUBLIC_IP>:18333` on mainnet or `<PUBLIC_IP>:28333` on testnet) rather than a DNS hostname so peer gossip accepts and relays it.
 - [ ] **Prune Carefully if Running a Mining/Wallet Node:** `--prune <N>` (minimum `288` blocks) keeps all headers and the full active UTXO set while limiting disk usage, but cannot reorg deeper than `N` blocks. Use `N >= 1000` (or archive mode) on production nodes.
 - [ ] **Hardware Sizing:** Validating nodes need ~256 MB RAM (RandomX Light mode); solo miners enabling `--full-mem` need at least ~2.5 GB free RAM for the shared 2 GB RandomX dataset.
 - [ ] **Run the Test Suite Before Deploying:**

@@ -139,7 +139,8 @@ fn multisig_2of3_full_lifecycle_fund_mine_and_spend() {
         fee,
     )
     .expect("propose 2-input vault spend");
-    assert_eq!(partial.inputs.len(), 2);
+    assert_eq!(partial.spent_inputs.len(), 2);
+    assert_eq!(partial.inputs().len(), 2);
     assert_eq!(partial.outputs.len(), 2);
     assert!(partial.finalize().is_err(), "0-of-3 must not finalize");
     partial.save(&partial_path).unwrap();

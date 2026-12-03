@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use redb::{
@@ -23,6 +23,8 @@ const UTXOS_TABLE: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("utx
 const ADDR_UTXOS_TABLE: TableDefinition<&[u8; 48], ()> = TableDefinition::new("addr_utxos");
 const UNDO_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("undo");
 const TX_INDEX_TABLE: TableDefinition<&[u8; 32], &[u8; 12]> = TableDefinition::new("tx_index");
+const INVALID_HEADERS_TABLE: TableDefinition<&[u8; 32], u8> =
+    TableDefinition::new("invalid_headers");
 
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_GENESIS_HASH: &str = "genesis_hash";
@@ -54,6 +56,8 @@ pub enum StorageError {
     Corrupt(String),
     #[error("genesis hash mismatch: database has {found}, expected {expected}")]
     GenesisMismatch { expected: String, found: String },
+    #[error("unsupported storage schema version: found {found}, supported {supported}")]
+    UnsupportedSchemaVersion { found: u32, supported: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,20 +164,36 @@ impl ChainStore {
             let _ = w.open_table(ADDR_UTXOS_TABLE)?;
             let _ = w.open_table(UNDO_TABLE)?;
             let _ = w.open_table(TX_INDEX_TABLE)?;
+            let _ = w.open_table(INVALID_HEADERS_TABLE)?;
         }
         w.commit()?;
         Ok(())
     }
 
-    /// Ensure genesis is initialized or validate that the existing DB matches `genesis_block`.
+    /// Ensure genesis is initialized or validate that the existing DB matches `genesis_block`
+    /// and a supported `SCHEMA_VERSION`.
     /// Returns the loaded `ChainMeta` in O(1) without replaying historical blocks.
     pub fn ensure_initialized(&self, genesis_block: &Block) -> Result<ChainMeta, StorageError> {
         let expected_hash = genesis_block.header.block_hash();
+        let raw_genesis = genesis_block.to_bytes();
 
         // Fast read check first.
         {
             let r = self.db.begin_read()?;
             let meta_tbl = r.open_table(META_TABLE)?;
+            if let Some(ver_guard) = meta_tbl.get(META_SCHEMA_VERSION)? {
+                let found_ver = decode_u32(ver_guard.value(), META_SCHEMA_VERSION)?;
+                if found_ver != SCHEMA_VERSION {
+                    return Err(StorageError::UnsupportedSchemaVersion {
+                        found: found_ver,
+                        supported: SCHEMA_VERSION,
+                    });
+                }
+            } else if meta_tbl.get(META_GENESIS_HASH)?.is_some() {
+                return Err(StorageError::Corrupt(
+                    "missing schema_version in initialized database".into(),
+                ));
+            }
             if let Some(stored) = meta_tbl.get(META_GENESIS_HASH)? {
                 let stored_hash = decode_hash32(stored.value(), META_GENESIS_HASH)?;
                 if stored_hash != expected_hash {
@@ -182,12 +202,52 @@ impl ChainStore {
                         found: hex::encode(stored_hash),
                     });
                 }
+                let active_tbl = r.open_table(ACTIVE_HEIGHT_TABLE)?;
+                match active_tbl.get(0u64)? {
+                    Some(g) if *g.value() == expected_hash => {}
+                    _ => {
+                        return Err(StorageError::Corrupt(
+                            "height-0 active hash missing or does not match genesis".into(),
+                        ));
+                    }
+                }
+                let hdr_tbl = r.open_table(HEADERS_TABLE)?;
+                match hdr_tbl.get(&expected_hash)? {
+                    Some(g) => {
+                        let entry = decode_header_entry(expected_hash, g.value())?;
+                        if entry.height != 0 || entry.header != genesis_block.header {
+                            return Err(StorageError::Corrupt(
+                                "stored genesis header entry does not match expected genesis"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    None => {
+                        return Err(StorageError::Corrupt(
+                            "missing stored genesis header entry".into(),
+                        ));
+                    }
+                }
+                let blk_tbl = r.open_table(BLOCKS_TABLE)?;
+                match blk_tbl.get(&expected_hash)? {
+                    Some(raw_guard) if raw_guard.value() == raw_genesis.as_slice() => {}
+                    Some(_) => {
+                        return Err(StorageError::Corrupt(
+                            "stored height-0 genesis block bytes do not match expected genesis"
+                                .into(),
+                        ));
+                    }
+                    None => {
+                        return Err(StorageError::Corrupt(
+                            "missing stored height-0 genesis block body".into(),
+                        ));
+                    }
+                }
                 return read_meta_from_table(&meta_tbl);
             }
         }
 
         // Fresh database: atomically seed genesis block, header, height indexes, and metadata.
-        let raw_genesis = genesis_block.to_bytes();
         let entry = StoredHeaderEntry {
             height: 0,
             hash: expected_hash,
@@ -274,6 +334,174 @@ impl ChainStore {
         let r = self.db.begin_read()?;
         let tbl = r.open_table(BEST_HEADER_HEIGHT_TABLE)?;
         Ok(tbl.get(height)?.map(|g| *g.value()))
+    }
+
+    pub fn is_header_invalid(&self, hash: &Hash32) -> Result<bool, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(INVALID_HEADERS_TABLE)?;
+        Ok(tbl.get(hash)?.is_some())
+    }
+
+    pub fn all_invalid_headers(&self) -> Result<HashSet<Hash32>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(INVALID_HEADERS_TABLE)?;
+        let mut set = HashSet::with_capacity(tbl.len()? as usize);
+        for item in tbl.iter()? {
+            let (k, _) = item?;
+            set.insert(*k.value());
+        }
+        Ok(set)
+    }
+
+    /// Atomically mark `hash` permanently invalid in `INVALID_HEADERS_TABLE`.
+    /// If `hash` lies on the current best-header chain, immediately recomputes
+    /// `META_BEST_HEADER_HASH` / `META_BEST_HEADER_HEIGHT` and `BEST_HEADER_HEIGHT_TABLE`
+    /// excluding all invalidated headers and their descendants (preferring body-validated
+    /// headers on equal-work ties). Returns the resulting best valid `StoredHeaderEntry`.
+    pub fn mark_header_invalid(&self, hash: &Hash32) -> Result<StoredHeaderEntry, StorageError> {
+        let w = self.db.begin_write()?;
+        let resulting_best: StoredHeaderEntry;
+        {
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let mut invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+
+            invalid_tbl.insert(hash, 1u8)?;
+            let meta = read_meta_from_table(&meta_tbl)?;
+
+            let mut best_affected = meta.best_header_hash == *hash;
+            if !best_affected {
+                if let Some(h_guard) = hdr_tbl.get(hash)? {
+                    let entry = decode_header_entry(*hash, h_guard.value())?;
+                    if best_hdr_tbl.get(entry.height)?.map(|g| *g.value()) == Some(*hash) {
+                        best_affected = true;
+                    }
+                }
+            }
+
+            if !best_affected {
+                let best_guard = hdr_tbl
+                    .get(&meta.best_header_hash)?
+                    .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
+                resulting_best = decode_header_entry(meta.best_header_hash, best_guard.value())?;
+            } else {
+                let mut invalid_set: HashSet<Hash32> = HashSet::new();
+                for item in invalid_tbl.iter()? {
+                    let (k, _) = item?;
+                    invalid_set.insert(*k.value());
+                }
+
+                let mut all_headers: HashMap<Hash32, StoredHeaderEntry> =
+                    HashMap::with_capacity(hdr_tbl.len()? as usize);
+                for item in hdr_tbl.iter()? {
+                    let (k, v) = item?;
+                    let h = *k.value();
+                    all_headers.insert(h, decode_header_entry(h, v.value())?);
+                }
+
+                let mut validity: HashMap<Hash32, bool> =
+                    HashMap::with_capacity(all_headers.len());
+                let keys: Vec<Hash32> = all_headers.keys().copied().collect();
+                let mut path: Vec<Hash32> = Vec::new();
+                for start in keys {
+                    if validity.contains_key(&start) {
+                        continue;
+                    }
+                    path.clear();
+                    let mut cur = start;
+                    let is_valid = loop {
+                        if let Some(&cached) = validity.get(&cur) {
+                            break cached;
+                        }
+                        if invalid_set.contains(&cur) {
+                            break false;
+                        }
+                        let Some(entry) = all_headers.get(&cur) else {
+                            break false;
+                        };
+                        path.push(cur);
+                        if entry.height == 0 {
+                            break true;
+                        }
+                        let prev = entry.header.prev_hash;
+                        if all_headers
+                            .get(&prev)
+                            .map(|p| p.height >= entry.height)
+                            .unwrap_or(false)
+                        {
+                            break false;
+                        }
+                        cur = prev;
+                    };
+                    for node in &path {
+                        validity.insert(*node, is_valid);
+                    }
+                }
+
+                let mut best_opt: Option<&StoredHeaderEntry> = None;
+                for entry in all_headers.values() {
+                    if !validity.get(&entry.hash).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let better = match best_opt {
+                        None => true,
+                        Some(cur) => {
+                            (
+                                entry.cum_work,
+                                entry.is_body_validated(),
+                                entry.hash == meta.tip_hash,
+                                entry.height,
+                                entry.hash,
+                            ) > (
+                                cur.cum_work,
+                                cur.is_body_validated(),
+                                cur.hash == meta.tip_hash,
+                                cur.height,
+                                cur.hash,
+                            )
+                        }
+                    };
+                    if better {
+                        best_opt = Some(entry);
+                    }
+                }
+
+                let new_best = best_opt
+                    .cloned()
+                    .ok_or_else(|| StorageError::Corrupt("no valid header found".into()))?;
+
+                let mut updates: Vec<(u64, Hash32)> = Vec::new();
+                let mut cursor = new_best.hash;
+                while let Some(entry) = all_headers.get(&cursor) {
+                    if best_hdr_tbl.get(entry.height)?.map(|g| *g.value()) == Some(entry.hash) {
+                        break;
+                    }
+                    updates.push((entry.height, entry.hash));
+                    if entry.height == 0 {
+                        break;
+                    }
+                    cursor = entry.header.prev_hash;
+                }
+                for (h, hh) in updates.into_iter().rev() {
+                    best_hdr_tbl.insert(h, &hh)?;
+                }
+                if meta.best_header_height > new_best.height {
+                    for h in (new_best.height + 1)..=meta.best_header_height {
+                        best_hdr_tbl.remove(h)?;
+                    }
+                }
+
+                meta_tbl.insert(META_BEST_HEADER_HASH, new_best.hash.as_slice())?;
+                meta_tbl.insert(
+                    META_BEST_HEADER_HEIGHT,
+                    new_best.height.to_le_bytes().as_slice(),
+                )?;
+                resulting_best = new_best;
+            }
+        }
+        w.commit()?;
+        Ok(resulting_best)
     }
 
     pub fn get_undo(&self, hash: &Hash32) -> Result<Option<BlockUndo>, StorageError> {
@@ -765,6 +993,13 @@ fn decode_hash32(bytes: &[u8], field: &str) -> Result<Hash32, StorageError> {
         .map_err(|_| StorageError::Corrupt(format!("bad {field} length {}", bytes.len())))
 }
 
+fn decode_u32(bytes: &[u8], field: &str) -> Result<u32, StorageError> {
+    let arr: [u8; 4] = bytes
+        .try_into()
+        .map_err(|_| StorageError::Corrupt(format!("bad {field} u32 length {}", bytes.len())))?;
+    Ok(u32::from_le_bytes(arr))
+}
+
 fn decode_u64(bytes: &[u8], field: &str) -> Result<u64, StorageError> {
     let arr: [u8; 8] = bytes
         .try_into()
@@ -1086,5 +1321,166 @@ mod tests {
         assert_eq!(hdrs[0].3, Some(gen.to_bytes().len()));
         assert!(store.headers_range(1, 10).unwrap().is_empty());
         assert!(store.headers_range(0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn schema_version_and_genesis_body_validated_on_open() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let gen = genesis_block(&params);
+        let gen_hash = gen.header.block_hash();
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&gen).unwrap();
+
+        // Unknown future schema version must be rejected cleanly.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl
+                    .insert(META_SCHEMA_VERSION, 2u32.to_le_bytes().as_slice())
+                    .unwrap();
+            }
+            w.commit().unwrap();
+        }
+        assert!(matches!(
+            store.ensure_initialized(&gen),
+            Err(StorageError::UnsupportedSchemaVersion {
+                found: 2,
+                supported: 1
+            })
+        ));
+
+        // Missing schema_version on an initialized DB must be rejected as corrupt.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_SCHEMA_VERSION).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        assert!(matches!(
+            store.ensure_initialized(&gen),
+            Err(StorageError::Corrupt(_))
+        ));
+
+        // Restore schema_version = 1, then tamper with stored genesis block body bytes.
+        let mut tampered_raw = gen.to_bytes();
+        let last = tampered_raw.len() - 1;
+        tampered_raw[last] ^= 0xff;
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl
+                    .insert(META_SCHEMA_VERSION, SCHEMA_VERSION.to_le_bytes().as_slice())
+                    .unwrap();
+                let mut blk_tbl = w.open_table(BLOCKS_TABLE).unwrap();
+                blk_tbl.insert(&gen_hash, tampered_raw.as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        assert!(matches!(
+            store.ensure_initialized(&gen),
+            Err(StorageError::Corrupt(_))
+        ));
+
+        // Restoring original genesis bytes succeeds again.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut blk_tbl = w.open_table(BLOCKS_TABLE).unwrap();
+                blk_tbl
+                    .insert(&gen_hash, gen.to_bytes().as_slice())
+                    .unwrap();
+            }
+            w.commit().unwrap();
+        }
+        store.ensure_initialized(&gen).unwrap();
+    }
+
+    #[test]
+    fn invalid_headers_table_excludes_descendants_and_recomputes_best_header() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let gen = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&gen).unwrap();
+
+        // Build valid body-validated chain: gen -> h1 -> a2.
+        let mut hdr1 = gen.header.clone();
+        hdr1.prev_hash = gen.header.block_hash();
+        hdr1.timestamp += 300;
+        let e1 = StoredHeaderEntry {
+            height: 1,
+            hash: hdr1.block_hash(),
+            cum_work: U256::from_u64(10),
+            header: hdr1.clone(),
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .put_header(&e1, Some((0, vec![(1, e1.hash)], e1.hash, 1)))
+            .unwrap();
+
+        let mut hdr_a2 = hdr1.clone();
+        hdr_a2.prev_hash = e1.hash;
+        hdr_a2.timestamp += 300;
+        hdr_a2.nonce = 1;
+        let ea2 = StoredHeaderEntry {
+            height: 2,
+            hash: hdr_a2.block_hash(),
+            cum_work: U256::from_u64(20),
+            header: hdr_a2,
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .put_header(&ea2, Some((1, vec![(2, ea2.hash)], ea2.hash, 2)))
+            .unwrap();
+
+        // Build competing header-only chain: gen -> h1 -> evil2 -> evil3 (heavier!).
+        let mut hdr_e2 = hdr1.clone();
+        hdr_e2.prev_hash = e1.hash;
+        hdr_e2.timestamp += 301;
+        hdr_e2.nonce = 2;
+        let ee2 = StoredHeaderEntry {
+            height: 2,
+            hash: hdr_e2.block_hash(),
+            cum_work: U256::from_u64(20),
+            header: hdr_e2.clone(),
+            flags: 0,
+        };
+        store.put_header(&ee2, None).unwrap();
+
+        let mut hdr_e3 = hdr_e2.clone();
+        hdr_e3.prev_hash = ee2.hash;
+        hdr_e3.timestamp += 300;
+        hdr_e3.nonce = 3;
+        let ee3 = StoredHeaderEntry {
+            height: 3,
+            hash: hdr_e3.block_hash(),
+            cum_work: U256::from_u64(30),
+            header: hdr_e3,
+            flags: 0,
+        };
+        store
+            .put_header(
+                &ee3,
+                Some((2, vec![(2, ee2.hash), (3, ee3.hash)], ee3.hash, 3)),
+            )
+            .unwrap();
+
+        assert_eq!(store.meta().unwrap().best_header_hash, ee3.hash);
+        assert_eq!(store.meta().unwrap().best_header_height, 3);
+
+        // Invalidate evil2 -> evil3 descendant must also be excluded, restoring best header to a2!
+        let new_best = store.mark_header_invalid(&ee2.hash).unwrap();
+        assert_eq!(new_best.hash, ea2.hash);
+        assert_eq!(new_best.height, 2);
+        assert!(store.is_header_invalid(&ee2.hash).unwrap());
+        assert!(store.all_invalid_headers().unwrap().contains(&ee2.hash));
+        let meta = store.meta().unwrap();
+        assert_eq!(meta.best_header_hash, ea2.hash);
+        assert_eq!(meta.best_header_height, 2);
+        assert_eq!(store.get_best_header_hash_at(2).unwrap(), Some(ea2.hash));
+        assert_eq!(store.get_best_header_hash_at(3).unwrap(), None);
     }
 }

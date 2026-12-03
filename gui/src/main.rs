@@ -45,7 +45,7 @@ struct Args {
     /// HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>)
     #[arg(long)]
     rpc: Option<String>,
-    /// Public reachable host:port advertised in P2P HELLO instead of --p2p
+    /// Public reachable numeric IP:port advertised in P2P HELLO instead of --p2p (use numeric <PUBLIC_IP>:<PORT> for peer gossip, e.g. 203.0.113.10:28333)
     #[arg(long)]
     external_addr: Option<String>,
     /// Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
@@ -310,9 +310,13 @@ impl ScrupleApp {
                 return;
             };
             if !w.pending_spent.is_empty() || w.tx_history.iter().any(|e| !e.confirmed) {
-                let before = w.pending_spent.len();
+                let before_pending = w.pending_spent.len();
+                let before_unconfirmed = w.tx_history.iter().filter(|e| !e.confirmed).count();
                 w.reconcile_with_owned_outpoints(live_outpoints);
-                if w.pending_spent.len() != before {
+                let after_unconfirmed = w.tx_history.iter().filter(|e| !e.confirmed).count();
+                if w.pending_spent.len() != before_pending
+                    || after_unconfirmed != before_unconfirmed
+                {
                     let _ = self.save_wallet_locked(w);
                     true
                 } else {
@@ -513,7 +517,7 @@ impl ScrupleApp {
             .as_mut()
             .ok_or_else(|| "Unlock or create a wallet before mining.".to_string())?;
         if w.keys.is_empty() {
-            let rec = w.next_address();
+            let rec = w.try_next_address().map_err(|e| e.to_string())?;
             self.save_wallet_locked(w)?;
             rec.addr_hash().map_err(|e| e.to_string())
         } else {
@@ -1515,11 +1519,13 @@ impl eframe::App for ScrupleApp {
                                 let res = {
                                     let mut guard = self.wallet.lock().unwrap();
                                     match guard.as_mut() {
-                                        Some(w) => {
-                                            let rec = w.next_address();
-                                            let addr = rec.address.clone();
-                                            self.save_wallet_locked(w).map(|()| addr)
-                                        }
+                                        Some(w) => w
+                                            .try_next_address()
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|rec| {
+                                                let addr = rec.address.clone();
+                                                self.save_wallet_locked(w).map(|()| addr)
+                                            }),
                                         None => Err("Wallet locked.".into()),
                                     }
                                 };

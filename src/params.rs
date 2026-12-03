@@ -136,7 +136,7 @@ impl NetworkParams {
                 network,
                 target_block_time_secs: 300, // 5 minutes
                 coinbase_maturity: 12,       // ~1 hour
-                // Compact target: 0x1e0fffff (~65k expected RandomX hashes)
+                // Compact target: 0x1e0fffff (~1,048,577 expected RandomX hashes, ~2^20)
                 initial_target_bits: 0x1e0f_ffff,
                 max_target_bits: 0x1f7f_ffff,
                 // LAUNCH DAY: update to the Nostr announcement event's `created_at` unix timestamp.
@@ -152,7 +152,7 @@ impl NetworkParams {
                 network,
                 target_block_time_secs: 300, // 5 minutes
                 coinbase_maturity: 6,        // ~30 minutes
-                // Compact target: 0x1f0fffff (~4k expected RandomX hashes; fast start then LWMA adapts)
+                // Compact target: 0x1f0fffff (~4,096 expected RandomX hashes, 2^12; fast start then LWMA adapts)
                 initial_target_bits: 0x1f0f_ffff,
                 max_target_bits: 0x207f_ffff,
                 genesis_timestamp: 1_796_256_000, // 2026-12-03 00:00:00 UTC
@@ -305,5 +305,19 @@ mod tests {
         // NetworkParams remains Copy.
         let copy_check: NetworkParams = test;
         assert_eq!(copy_check, test);
+
+        // Verify expected RandomX hashes (work_from_bits) match documented comments.
+        assert_eq!(
+            crate::pow::work_from_bits(main.initial_target_bits).unwrap(),
+            crate::pow::U256::from_u64(1_048_577)
+        );
+        assert_eq!(
+            crate::pow::work_from_bits(test.initial_target_bits).unwrap(),
+            crate::pow::U256::from_u64(4_096)
+        );
+        assert_eq!(
+            crate::pow::work_from_bits(dev.initial_target_bits).unwrap(),
+            crate::pow::U256::from_u64(16)
+        );
     }
 }

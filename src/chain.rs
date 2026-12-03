@@ -2,9 +2,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
@@ -26,6 +27,16 @@ use crate::types::{Block, BlockHeader, OutPoint, Output, Transaction, TxAuth, Ut
 
 /// Maximum number of headers returned in a single `headers_range` / `get_headers` call.
 pub const MAX_HEADERS_RANGE: usize = 2000;
+
+/// Maximum seconds `mine_one_block_to` / `mine_one_block_mt` will wait when `MTP + 1` briefly
+/// exceeds `now + MAX_FUTURE_BLOCK_TIME` before failing cleanly with `ChainError::BadTimestamp`.
+const MAX_TEMPLATE_TIME_WAIT_SECS: u64 = 5;
+
+/// Upper bound on queued reorg-requeued transactions held for P2P relay drainage.
+const MAX_REORG_REQUEUED_TXS: usize = 4_096;
+
+/// Upper bound on queued newly confirmed non-coinbase txids held for Dandelion stem-pool cleanup.
+const MAX_CONFIRMED_TXIDS_QUEUE: usize = 16_384;
 
 /// Storage and indexing configuration for opening a persistent `ChainState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -74,6 +85,8 @@ pub enum ChainError {
     BadTargetBits { got: u32, expected: u32 },
     #[error("invalid RandomX proof-of-work")]
     InvalidPow,
+    #[error("invalid block: {0}")]
+    InvalidBlock(String),
     #[error("merkle root mismatch")]
     BadMerkleRoot,
     #[error("invalid coinbase: {0}")]
@@ -247,11 +260,15 @@ pub struct ChainState {
     txindex: bool,
     tip_entry: BlockIndexEntry,
     best_header_entry: BlockIndexEntry,
+    best_header_body_validated: bool,
+    invalid_headers: HashSet<Hash32>,
     pruned_below_height: u64,
     mempool: HashMap<Hash32, MempoolEntry>,
     mempool_spent: HashSet<OutPoint>,
     mempool_bytes: usize,
     max_mempool_bytes: usize,
+    reorg_requeued_txs: Vec<Transaction>,
+    newly_confirmed_txids: Vec<Hash32>,
 }
 
 impl ChainState {
@@ -373,6 +390,8 @@ impl ChainState {
         let best_hdr_stored = store
             .get_header_entry(&meta.best_header_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing best header entry".into()))?;
+        let best_header_body_validated = best_hdr_stored.is_body_validated();
+        let invalid_headers = store.all_invalid_headers()?;
 
         Ok(Self {
             params,
@@ -381,11 +400,15 @@ impl ChainState {
             txindex,
             tip_entry: tip_stored.into(),
             best_header_entry: best_hdr_stored.into(),
+            best_header_body_validated,
+            invalid_headers,
             pruned_below_height: meta.pruned_below_height,
             mempool: HashMap::new(),
             mempool_spent: HashSet::new(),
             mempool_bytes: 0,
             max_mempool_bytes: MAX_MEMPOOL_BYTES,
+            reorg_requeued_txs: Vec::new(),
+            newly_confirmed_txids: Vec::new(),
         })
     }
 
@@ -788,6 +811,49 @@ impl ChainState {
         self.mempool.contains_key(txid)
     }
 
+    /// Returns `true` iff `hash` was permanently invalidated due to a consensus-invalid body.
+    pub fn is_header_invalid(&self, hash: &Hash32) -> bool {
+        self.invalid_headers.contains(hash)
+    }
+
+    /// Drain valid non-coinbase transactions that were re-added to the mempool during a reorg,
+    /// filtered to transactions still present in the mempool and deduplicated by `txid`.
+    /// Intended for P2P/RPC callers to re-fluff reorg-disconnected transactions to peers.
+    pub fn take_reorg_requeued_txs(&mut self) -> Vec<Transaction> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for tx in self.reorg_requeued_txs.drain(..) {
+            let txid = tx.txid();
+            if self.mempool.contains_key(&txid) && seen.insert(txid) {
+                out.push(tx);
+            }
+        }
+        out
+    }
+
+    /// Drain non-coinbase txids newly confirmed on the active chain (covering both normal tip
+    /// extensions and reorg-connected fork blocks), deduplicated, for Dandelion stem-pool cleanup.
+    pub fn take_confirmed_txids(&mut self) -> Vec<Hash32> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for txid in self.newly_confirmed_txids.drain(..) {
+            if seen.insert(txid) {
+                out.push(txid);
+            }
+        }
+        out
+    }
+
+    /// Stateless helper returning all non-coinbase transaction IDs contained in `block`.
+    pub fn confirmed_txids_in_block(block: &Block) -> Vec<Hash32> {
+        block
+            .transactions
+            .iter()
+            .filter(|tx| !tx.is_coinbase())
+            .map(Transaction::txid)
+            .collect()
+    }
+
     // -----------------------------------------------------------------------
     // Headers-first sync & locators
     // -----------------------------------------------------------------------
@@ -934,6 +1000,16 @@ impl ChainState {
         pow: &mut RandomXEngine,
     ) -> Result<(u64, bool), ChainError> {
         let hash = header.block_hash();
+        if self.invalid_headers.contains(&hash) {
+            return Err(ChainError::InvalidBlock(
+                "header belongs to a previously invalidated block".into(),
+            ));
+        }
+        if self.has_invalid_ancestor(header.prev_hash)? {
+            return Err(ChainError::InvalidBlock(
+                "header builds on an invalidated ancestor".into(),
+            ));
+        }
         if self.store.get_header_entry(&hash)?.is_some() {
             return Err(ChainError::DuplicateBlock);
         }
@@ -947,6 +1023,8 @@ impl ChainState {
             flags: 0, // header-only until full block body arrives
         };
 
+        // Header-only entries only displace best_header_entry on strictly greater work;
+        // on equal work, keep any existing entry (and body-validated entries win in `add_block`).
         let became_best = cum_work > self.best_header_entry.cum_work;
         let best_header_update = if became_best {
             let updates = self.compute_best_header_updates(&entry)?;
@@ -958,8 +1036,80 @@ impl ChainState {
         self.store.put_header(&entry, best_header_update)?;
         if became_best {
             self.best_header_entry = entry.into();
+            self.best_header_body_validated = false;
         }
         Ok((height, became_best))
+    }
+
+    fn has_invalid_ancestor(&self, mut cursor: Hash32) -> Result<bool, ChainError> {
+        if self.invalid_headers.is_empty() {
+            return Ok(false);
+        }
+        loop {
+            if self.invalid_headers.contains(&cursor) {
+                return Ok(true);
+            }
+            let Some(entry) = self.store.get_header_entry(&cursor)? else {
+                return Ok(false);
+            };
+            // Every block on the active chain is body-validated all the way to genesis.
+            if self.store.get_active_hash_at(entry.height)? == Some(entry.hash) {
+                return Ok(false);
+            }
+            if entry.height == 0 {
+                return Ok(false);
+            }
+            cursor = entry.header.prev_hash;
+        }
+    }
+
+    fn mark_header_invalid(&mut self, hash: Hash32) -> Result<(), ChainError> {
+        if hash == self.genesis_hash() {
+            return Ok(());
+        }
+        let new_best = self.store.mark_header_invalid(&hash)?;
+        self.invalid_headers.insert(hash);
+        self.best_header_body_validated = new_best.is_body_validated();
+        self.best_header_entry = new_best.into();
+        Ok(())
+    }
+
+    /// Returns `true` iff the txid or wtxid Merkle tree exhibits CVE-2012-2459 odd-leaf/subtree
+    /// duplication malleability (adjacent equal sibling hashes at a level of length > 2), meaning
+    /// a shorter honest transaction list can share the exact same `merkle_root`.
+    fn has_merkle_malleability(txs: &[Transaction]) -> bool {
+        fn tree_malleated(leaves: &[Hash32]) -> bool {
+            if leaves.len() <= 2 {
+                return false;
+            }
+            let mut level: Vec<Hash32> = leaves
+                .iter()
+                .map(|leaf| blake3_domain(b"scruple-merkle-leaf", leaf))
+                .collect();
+            while level.len() > 2 {
+                let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                for pair in level.chunks(2) {
+                    if pair.len() == 2 && pair[0] == pair[1] {
+                        return true;
+                    }
+                    let left = pair[0];
+                    let right = if pair.len() == 2 { pair[1] } else { pair[0] };
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(b"scruple-merkle-node");
+                    hasher.update(&left);
+                    hasher.update(&right);
+                    next.push(*hasher.finalize().as_bytes());
+                }
+                level = next;
+            }
+            false
+        }
+        let txids: Vec<Hash32> = txs.iter().map(Transaction::txid).collect();
+        if tree_malleated(&txids) {
+            return true;
+        }
+        let wtxids: Vec<Hash32> = txs.iter().map(Transaction::wtxid).collect();
+        tree_malleated(&wtxids)
     }
 
     // -----------------------------------------------------------------------
@@ -1498,6 +1648,17 @@ impl ChainState {
         }
         let hash = block.header.block_hash();
 
+        if self.invalid_headers.contains(&hash) {
+            return Err(ChainError::InvalidBlock(
+                "block was previously marked invalid".into(),
+            ));
+        }
+        if self.has_invalid_ancestor(block.header.prev_hash)? {
+            return Err(ChainError::InvalidBlock(
+                "block builds on an invalidated ancestor".into(),
+            ));
+        }
+
         let existing = self.store.get_header_entry(&hash)?;
         if let Some(ref e) = existing {
             if e.is_body_validated() {
@@ -1524,20 +1685,29 @@ impl ChainState {
             self.validate_header_against_parent(&block.header, pow)?
         };
 
-        // Merkle root check.
-        if block.transactions.is_empty() {
-            return Err(ChainError::BadCoinbase("block has no transactions".into()));
-        }
+        // Merkle root check first: if the transaction list does not commit to `header.merkle_root`,
+        // reject WITHOUT marking the header invalid so a peer sending bogus transactions cannot
+        // poison a genuine header.
         let computed_root = Block::compute_merkle_root(&block.transactions);
         if block.header.merkle_root != computed_root {
             return Err(ChainError::BadMerkleRoot);
         }
+        if block.transactions.is_empty() {
+            // The header committed to an empty tx list (unrepairable consensus failure).
+            self.mark_header_invalid(hash)?;
+            return Err(ChainError::BadCoinbase("block has no transactions".into()));
+        }
         // Reject duplicate txids up front (closes CVE-2012-2459 odd-leaf Merkle mutation where a
         // mutated tx list with duplicated trailing leaves produces the identical block_hash).
+        // Only invalidate the header when the Merkle tree is NOT malleable, so a peer cannot
+        // poison an honest header by appending a duplicate trailing transaction.
         {
             let mut seen_txids = HashSet::with_capacity(block.transactions.len());
             for tx in &block.transactions {
                 if !seen_txids.insert(tx.txid()) {
+                    if !Self::has_merkle_malleability(&block.transactions) {
+                        self.mark_header_invalid(hash)?;
+                    }
                     return Err(ChainError::InvalidTx("duplicate txid in block".into()));
                 }
             }
@@ -1547,11 +1717,22 @@ impl ChainState {
         let became_tip = cum_work > self.tip_entry.cum_work;
 
         let mut disconnected_txs: Vec<Transaction> = Vec::new();
+        let mut confirmed_txids: Vec<Hash32> = Vec::new();
         let active_update = if extends_tip {
             // Fast path: directly extend the active tip with zero UTXO cloning.
             let mut overlay = UtxoOverlay::new(&self.store);
-            let undo = Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)?;
+            let undo =
+                match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                            self.mark_header_invalid(hash)?;
+                        }
+                        return Err(e);
+                    }
+                };
             if became_tip {
+                confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                 let (utxos_removed, utxos_added) = overlay.into_diff();
                 let txindex_update = if self.txindex {
                     let added = block
@@ -1626,9 +1807,12 @@ impl ChainState {
                     }
                 })?;
                 let su = Self::apply_block_txs_overlay(&self.params, &sblk, sh, &mut overlay)?;
-                if became_tip && self.txindex {
-                    for (i, tx) in sblk.transactions.iter().enumerate() {
-                        txindex_added.push((tx.txid(), sh, i as u32));
+                if became_tip {
+                    confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
+                    if self.txindex {
+                        for (i, tx) in sblk.transactions.iter().enumerate() {
+                            txindex_added.push((tx.txid(), sh, i as u32));
+                        }
                     }
                 }
                 active_height_updates.push((sh, *shash));
@@ -1637,10 +1821,21 @@ impl ChainState {
 
             // Validate & apply the incoming block itself.
             let new_undo =
-                Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)?;
-            if became_tip && self.txindex {
-                for (i, tx) in block.transactions.iter().enumerate() {
-                    txindex_added.push((tx.txid(), height, i as u32));
+                match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                            self.mark_header_invalid(hash)?;
+                        }
+                        return Err(e);
+                    }
+                };
+            if became_tip {
+                confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
+                if self.txindex {
+                    for (i, tx) in block.transactions.iter().enumerate() {
+                        txindex_added.push((tx.txid(), height, i as u32));
+                    }
                 }
             }
             active_height_updates.push((height, hash));
@@ -1676,7 +1871,12 @@ impl ChainState {
             flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
         };
 
-        let became_best_header = cum_work > self.best_header_entry.cum_work;
+        // On equal-work ties, prefer a body-validated block over a header-only entry so an honest
+        // block immediately displaces a withheld or unvalidated header at the same work.
+        let became_best_header = hash != self.best_header_entry.hash
+            && (cum_work > self.best_header_entry.cum_work
+                || (cum_work == self.best_header_entry.cum_work
+                    && !self.best_header_body_validated));
         let best_header_update = if became_best_header {
             let updates = self.compute_best_header_updates(&stored_entry)?;
             Some((self.best_header_entry.height, updates, hash, height))
@@ -1696,13 +1896,31 @@ impl ChainState {
         self.pruned_below_height = new_pruned_below;
         if became_best_header {
             self.best_header_entry = stored_entry.clone().into();
+            self.best_header_body_validated = true;
+        } else if hash == self.best_header_entry.hash {
+            self.best_header_body_validated = true;
         }
         if became_tip {
             self.tip_entry = stored_entry.into();
+            for txid in confirmed_txids {
+                if self.newly_confirmed_txids.len() >= MAX_CONFIRMED_TXIDS_QUEUE {
+                    let drop_count = MAX_CONFIRMED_TXIDS_QUEUE / 2;
+                    self.newly_confirmed_txids.drain(..drop_count);
+                }
+                self.newly_confirmed_txids.push(txid);
+            }
             self.prune_mempool();
-            // Re-submit non-coinbase txs from any disconnected fork blocks if still valid.
+            // Re-submit non-coinbase txs from any disconnected fork blocks if still valid,
+            // recording newly re-added txs so P2P/RPC can re-fluff them to peers.
             for tx in disconnected_txs {
-                let _ = self.add_to_mempool(tx);
+                let txid = tx.txid();
+                let was_absent = !self.mempool.contains_key(&txid);
+                if self.add_to_mempool(tx.clone()).is_ok()
+                    && was_absent
+                    && self.reorg_requeued_txs.len() < MAX_REORG_REQUEUED_TXS
+                {
+                    self.reorg_requeued_txs.push(tx);
+                }
             }
         }
 
@@ -1841,17 +2059,61 @@ impl ChainState {
                 self.mempool.insert(txid, entry);
             }
         }
+        if !self.reorg_requeued_txs.is_empty() {
+            let mempool = &self.mempool;
+            self.reorg_requeued_txs
+                .retain(|tx| mempool.contains_key(&tx.txid()));
+        }
     }
 
     // -----------------------------------------------------------------------
     // Block template construction & solo CPU mining
     // -----------------------------------------------------------------------
 
+    /// Returns how many seconds local wall clock must advance before `MTP + 1` is within
+    /// `now + MAX_FUTURE_BLOCK_TIME` (`0` if a block template can be mined immediately).
+    pub fn template_timestamp_wait_secs(&self) -> u64 {
+        let mtp = self.median_time_past(self.tip_hash());
+        let min_ts = mtp.saturating_add(1);
+        let max_allowed = now_unix_secs().saturating_add(MAX_FUTURE_BLOCK_TIME);
+        min_ts.saturating_sub(max_allowed)
+    }
+
     /// Build a candidate block template packed by highest fee-per-byte up to `MAX_BLOCK_SIZE`,
     /// paying the coinbase reward to a v1 single-sig address hash.
     /// Returns `(candidate_block, randomx_seed_hash, next_height)`.
     pub fn build_block_template(&self, reward_addr: Hash32) -> (Block, Hash32, u64) {
         self.build_block_template_to(ADDR_VERSION_SQISIGN_L1, reward_addr)
+    }
+
+    /// Checked variant of `build_block_template` that returns `Err(ChainError::BadTimestamp)`
+    /// if `MTP + 1` exceeds `now + MAX_FUTURE_BLOCK_TIME` (preventing mining a self-rejecting block).
+    pub fn try_build_block_template(
+        &self,
+        reward_addr: Hash32,
+    ) -> Result<(Block, Hash32, u64), ChainError> {
+        self.try_build_block_template_to(ADDR_VERSION_SQISIGN_L1, reward_addr)
+    }
+
+    /// Checked variant of `build_block_template_to` that returns `Err(ChainError::BadTimestamp)`
+    /// if `MTP + 1` exceeds `now + MAX_FUTURE_BLOCK_TIME`.
+    pub fn try_build_block_template_to(
+        &self,
+        reward_version: u8,
+        reward_addr: Hash32,
+    ) -> Result<(Block, Hash32, u64), ChainError> {
+        let parent_hash = self.tip_hash();
+        let mtp = self.median_time_past(parent_hash);
+        let now = now_unix_secs();
+        let min_ts = mtp.saturating_add(1);
+        let max_allowed = now.saturating_add(MAX_FUTURE_BLOCK_TIME);
+        if min_ts > max_allowed {
+            return Err(ChainError::BadTimestamp(format!(
+                "minimum valid block timestamp {min_ts} (MTP+1) exceeds local max future timestamp {max_allowed} (wait {}s)",
+                min_ts - max_allowed
+            )));
+        }
+        Ok(self.build_block_template_with_time(reward_version, reward_addr, now.max(min_ts)))
     }
 
     /// Build a candidate block template packed by highest fee-per-byte up to `MAX_BLOCK_SIZE`,
@@ -1863,11 +2125,21 @@ impl ChainState {
         reward_addr: Hash32,
     ) -> (Block, Hash32, u64) {
         let parent_hash = self.tip_hash();
+        let mtp = self.median_time_past(parent_hash);
+        let timestamp = now_unix_secs().max(mtp.saturating_add(1));
+        self.build_block_template_with_time(reward_version, reward_addr, timestamp)
+    }
+
+    fn build_block_template_with_time(
+        &self,
+        reward_version: u8,
+        reward_addr: Hash32,
+        timestamp: u64,
+    ) -> (Block, Hash32, u64) {
+        let parent_hash = self.tip_hash();
         let next_height = self.height() + 1;
         let recent = self.recent_headers_ending_at(parent_hash, LWMA_WINDOW + 1);
         let target_bits = next_target_bits(&self.params, &recent);
-        let mtp = self.median_time_past(parent_hash);
-        let timestamp = now_unix_secs().max(mtp + 1);
         let seed = self.randomx_seed_for(next_height, parent_hash);
 
         // Sort mempool entries by descending fee-per-byte.
@@ -1938,6 +2210,40 @@ impl ChainState {
         )
     }
 
+    fn wait_for_valid_template_timestamp(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), ChainError> {
+        let mtp = self.median_time_past(self.tip_hash());
+        let min_ts = mtp.saturating_add(1);
+        let initial_wait = min_ts.saturating_sub(now_unix_secs().saturating_add(MAX_FUTURE_BLOCK_TIME));
+        if initial_wait == 0 {
+            return Ok(());
+        }
+        if initial_wait > MAX_TEMPLATE_TIME_WAIT_SECS {
+            return Err(ChainError::BadTimestamp(format!(
+                "minimum valid block timestamp {min_ts} (MTP+1) exceeds local max future timestamp by {initial_wait}s"
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs(MAX_TEMPLATE_TIME_WAIT_SECS + 1);
+        while min_ts > now_unix_secs().saturating_add(MAX_FUTURE_BLOCK_TIME) {
+            if let Some(c) = cancel {
+                if c.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                let rem =
+                    min_ts.saturating_sub(now_unix_secs().saturating_add(MAX_FUTURE_BLOCK_TIME));
+                return Err(ChainError::BadTimestamp(format!(
+                    "minimum valid block timestamp {min_ts} (MTP+1) still exceeds local max future timestamp by {rem}s after waiting"
+                )));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
     /// Mine a single block on the current CPU using RandomX Light Mode until a valid nonce is found.
     pub fn mine_one_block(
         &mut self,
@@ -1949,13 +2255,17 @@ impl ChainState {
 
     /// Mine a single block paying the coinbase reward to `(reward_version, reward_addr)`
     /// (supports both `v1` single-sig and `v2` multisig vaults).
+    /// Waits briefly (up to 5s) if `MTP + 1` slightly exceeds `now + MAX_FUTURE_BLOCK_TIME`,
+    /// or returns `Err(ChainError::BadTimestamp)` so mined blocks never self-reject.
     pub fn mine_one_block_to(
         &mut self,
         reward_version: u8,
         reward_addr: Hash32,
         pow: &mut RandomXEngine,
     ) -> Result<(Block, u64, u64), ChainError> {
-        let (mut block, seed, _height) = self.build_block_template_to(reward_version, reward_addr);
+        self.wait_for_valid_template_timestamp(None)?;
+        let (mut block, seed, _height) =
+            self.try_build_block_template_to(reward_version, reward_addr)?;
         let mut hashes: u64 = 0;
         loop {
             hashes += 1;
@@ -1966,7 +2276,7 @@ impl ChainState {
             block.header.nonce = block.header.nonce.wrapping_add(1);
             if block.header.nonce % 10_000 == 0 {
                 let mtp = self.median_time_past(block.header.prev_hash);
-                block.header.timestamp = now_unix_secs().max(mtp + 1);
+                block.header.timestamp = now_unix_secs().max(mtp.saturating_add(1));
             }
         }
     }
@@ -1981,13 +2291,17 @@ impl ChainState {
         cancel: Arc<AtomicBool>,
         hash_counter: Arc<AtomicU64>,
     ) -> Result<Option<(Block, u64)>, ChainError> {
+        self.wait_for_valid_template_timestamp(Some(&cancel))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let mode = if full_mem {
             RandomXMode::FullMemory
         } else {
             RandomXMode::Light
         };
         let mut miner = RandomXMiner::new(mode);
-        let (mut block, seed, _next_h) = self.build_block_template(reward_addr);
+        let (mut block, seed, _next_h) = self.try_build_block_template(reward_addr)?;
         let Some((solved_header, _hash)) =
             miner.mine_header(seed, block.header.clone(), threads, cancel, hash_counter)?
         else {
@@ -2810,5 +3124,259 @@ mod tests {
         assert!(b6.transactions.iter().any(|t| t.txid() == mixed_txid));
         assert_eq!(chain.utxos_for_addresses(&[bob_hash]).len(), 1);
         assert!(chain.utxos_for_addresses(&[vault_hash]).is_empty());
+    }
+
+    #[test]
+    fn invalid_body_header_poisoning_persists_and_honest_equal_work_wins() {
+        let dir = temp_dir("invalid_body_poison");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+
+        let honest_addr = [0x11; 32];
+        let evil_addr = [0xee; 32];
+
+        let b1_hash;
+        let evil_b2;
+        let evil_b2_hash;
+        let evil_h3;
+        let evil_h4;
+        let honest_b2;
+        let withheld_h2;
+        {
+            let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+            let (b1, h1, _) = chain.mine_one_block(honest_addr, &mut pow).unwrap();
+            assert_eq!(h1, 1);
+            b1_hash = b1.header.block_hash();
+
+            // Build valid-PoW block at height 2 with an inflated coinbase (invalid body).
+            let (mut bad_tmpl, _, _) = chain.build_block_template(evil_addr);
+            bad_tmpl.transactions = vec![Transaction::new_coinbase(2, evil_addr, BLOCK_REWARD + 1)];
+            bad_tmpl.header.merkle_root = Block::compute_merkle_root(&bad_tmpl.transactions);
+            evil_b2 = solve_custom_block(&chain, bad_tmpl, &mut pow);
+            evil_b2_hash = evil_b2.header.block_hash();
+
+            // Build valid-PoW honest block at height 2 (same work as evil_b2).
+            let (honest_tmpl, _, _) = chain.build_block_template(honest_addr);
+            honest_b2 = solve_custom_block(&chain, honest_tmpl, &mut pow);
+
+            // Build another valid-PoW header at height 2 whose body is withheld.
+            let (withheld_tmpl, _, _) = chain.build_block_template([0x99; 32]);
+            withheld_h2 = solve_custom_block(&chain, withheld_tmpl, &mut pow).header;
+
+            // Feed evil_b2 header -> accepted as best header (height 2).
+            let (eh2, became_best2) = chain.add_header(evil_b2.header.clone(), &mut pow).unwrap();
+            assert_eq!((eh2, became_best2), (2, true));
+            assert_eq!(chain.best_header_hash(), evil_b2_hash);
+
+            // Build a valid-PoW descendant header evil_h3 building on evil_b2.
+            let recent_for_3 = chain.recent_headers_ending_at(evil_b2_hash, LWMA_WINDOW + 1);
+            let bits_3 = next_target_bits(&params, &recent_for_3);
+            let mtp_3 = chain.median_time_past(evil_b2_hash);
+            let seed_3 = chain.randomx_seed_for(3, evil_b2_hash);
+            let mut h3 = BlockHeader {
+                version: BLOCK_VERSION,
+                prev_hash: evil_b2_hash,
+                merkle_root: [0x33; 32],
+                timestamp: now_unix_secs().max(mtp_3 + 1),
+                target_bits: bits_3,
+                nonce: 0,
+            };
+            while !pow.verify_header(seed_3, &h3).unwrap() {
+                h3.nonce = h3.nonce.wrapping_add(1);
+            }
+            evil_h3 = h3;
+            let (eh3, became_best3) = chain.add_header(evil_h3.clone(), &mut pow).unwrap();
+            assert_eq!((eh3, became_best3), (3, true));
+            assert_eq!(chain.header_height(), 3);
+            assert_eq!(chain.best_header_hash(), evil_h3.block_hash());
+
+            // Pre-build a child header evil_h4 on top of evil_h3 before evil_b2 is invalidated.
+            let evil_h3_hash = evil_h3.block_hash();
+            let recent_for_4 = chain.recent_headers_ending_at(evil_h3_hash, LWMA_WINDOW + 1);
+            let bits_4 = next_target_bits(&params, &recent_for_4);
+            let mtp_4 = chain.median_time_past(evil_h3_hash);
+            let seed_4 = chain.randomx_seed_for(4, evil_h3_hash);
+            let mut h4 = BlockHeader {
+                version: BLOCK_VERSION,
+                prev_hash: evil_h3_hash,
+                merkle_root: [0x44; 32],
+                timestamp: now_unix_secs().max(mtp_4 + 1),
+                target_bits: bits_4,
+                nonce: 0,
+            };
+            while !pow.verify_header(seed_4, &h4).unwrap() {
+                h4.nonce = h4.nonce.wrapping_add(1);
+            }
+            evil_h4 = h4;
+
+            // Delivering evil_b2's invalid body must reject, mark evil_b2 invalid, and immediately
+            // roll best_header_entry back to b1 (excluding evil_b2 and descendant evil_h3!).
+            assert!(matches!(
+                chain.add_block(evil_b2.clone(), &mut pow),
+                Err(ChainError::BadCoinbase(_))
+            ));
+            assert!(chain.is_header_invalid(&evil_b2_hash));
+            assert_eq!(chain.best_header_hash(), b1_hash);
+            assert_eq!(chain.header_height(), 1);
+            assert!(chain.missing_blocks_on_best_header_chain(10).is_empty());
+
+            // Re-submitting evil_b2, evil_h3, or evil_h4 (descendant) is rejected with InvalidBlock!
+            assert!(matches!(
+                chain.add_header(evil_b2.header.clone(), &mut pow),
+                Err(ChainError::InvalidBlock(_))
+            ));
+            assert!(matches!(
+                chain.add_block(evil_b2.clone(), &mut pow),
+                Err(ChainError::InvalidBlock(_))
+            ));
+            assert!(matches!(
+                chain.add_header(evil_h3.clone(), &mut pow),
+                Err(ChainError::InvalidBlock(_))
+            ));
+            assert!(matches!(
+                chain.add_header(evil_h4.clone(), &mut pow),
+                Err(ChainError::InvalidBlock(_))
+            ));
+        }
+
+        // Reopen from disk: invalidation must persist across restarts!
+        {
+            let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+            assert!(chain.is_header_invalid(&evil_b2_hash));
+            assert_eq!(chain.best_header_hash(), b1_hash);
+            assert_eq!(chain.header_height(), 1);
+            assert!(matches!(
+                chain.add_header(evil_b2.header.clone(), &mut pow),
+                Err(ChainError::InvalidBlock(_))
+            ));
+            assert!(matches!(
+                chain.add_header(evil_h4.clone(), &mut pow),
+                Err(ChainError::InvalidBlock(_))
+            ));
+
+            // Equal-work tie-breaker: withheld header-only entry at height 2 becomes best header,
+            // then an honest body-validated block at height 2 with EQUAL work immediately displaces it!
+            let (wh, wbest) = chain.add_header(withheld_h2.clone(), &mut pow).unwrap();
+            assert_eq!((wh, wbest), (2, true));
+            assert_eq!(chain.best_header_hash(), withheld_h2.block_hash());
+            assert_eq!(
+                chain.missing_blocks_on_best_header_chain(10),
+                vec![withheld_h2.block_hash()]
+            );
+
+            // Also verify BadMerkleRoot with bogus txs against honest_b2's header does NOT poison it.
+            let mut bogus_body = honest_b2.clone();
+            bogus_body.transactions[0].outputs[0].amount += 1;
+            assert!(matches!(
+                chain.add_block(bogus_body, &mut pow),
+                Err(ChainError::BadMerkleRoot)
+            ));
+            assert!(!chain.is_header_invalid(&honest_b2.header.block_hash()));
+
+            // Honest equal-work block connects and immediately wins both tip and best header!
+            let (h2, became_tip) = chain.add_block(honest_b2.clone(), &mut pow).unwrap();
+            assert_eq!((h2, became_tip), (2, true));
+            assert_eq!(chain.tip_hash(), honest_b2.header.block_hash());
+            assert_eq!(chain.best_header_hash(), honest_b2.header.block_hash());
+            assert!(chain.missing_blocks_on_best_header_chain(10).is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_timestamp_guard_and_mine_wait_under_future_mtp() {
+        let mut pow = RandomXEngine::new();
+        let miner = [0x22; 32];
+
+        // 1) Far-future MTP (> MAX_TEMPLATE_TIME_WAIT_SECS beyond now + MAX_FUTURE_BLOCK_TIME):
+        //    both try_build_block_template_to and mine_one_block_to fail cleanly with BadTimestamp.
+        let mut far_params = NetworkParams::for_network(Network::Devnet);
+        far_params.genesis_timestamp = now_unix_secs() + MAX_FUTURE_BLOCK_TIME + 60;
+        let mut far_chain = ChainState::new_in_memory(far_params);
+        assert!(far_chain.template_timestamp_wait_secs() > MAX_TEMPLATE_TIME_WAIT_SECS);
+        assert!(matches!(
+            far_chain.try_build_block_template_to(ADDR_VERSION_SQISIGN_L1, miner),
+            Err(ChainError::BadTimestamp(_))
+        ));
+        assert!(matches!(
+            far_chain.mine_one_block_to(ADDR_VERSION_SQISIGN_L1, miner, &mut pow),
+            Err(ChainError::BadTimestamp(_))
+        ));
+
+        // 2) Boundary future MTP (mtp + 1 == now + MAX_FUTURE_BLOCK_TIME + 1, wait <= 2s):
+        //    try_build_block_template_to rejects immediately, while mine_one_block_to waits
+        //    briefly until valid and mines without self-rejecting!
+        let mut near_params = NetworkParams::for_network(Network::Devnet);
+        near_params.genesis_timestamp = now_unix_secs() + MAX_FUTURE_BLOCK_TIME;
+        let mut near_chain = ChainState::new_in_memory(near_params);
+        assert!(matches!(
+            near_chain.try_build_block_template_to(ADDR_VERSION_SQISIGN_L1, miner),
+            Err(ChainError::BadTimestamp(_))
+        ));
+        let (_blk, h, _hashes) = near_chain
+            .mine_one_block_to(ADDR_VERSION_SQISIGN_L1, miner, &mut pow)
+            .expect("mine_one_block_to should wait briefly and succeed");
+        assert_eq!(h, 1);
+    }
+
+    #[test]
+    fn reorg_exposes_requeued_txs_and_confirmed_txids() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x77; 32];
+        let carol_hash = [0x88; 32];
+        let miner_b = [0x99; 32];
+
+        let mut chain_a = ChainState::new_in_memory(params);
+        let mut chain_b = ChainState::new_in_memory(params);
+        for _ in 0..4 {
+            let (blk, _, _) = chain_a.mine_one_block(alice_hash, &mut pow).unwrap();
+            chain_b.add_block(blk, &mut pow).unwrap();
+        }
+        assert!(chain_a.take_confirmed_txids().is_empty());
+        assert!(chain_a.take_reorg_requeued_txs().is_empty());
+
+        let mut utxos = chain_a.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+
+        // tx_a spends block 1's coinbase and confirms on chain_a (block 5).
+        let tx_a = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let tx_a_id = tx_a.txid();
+        chain_a.add_to_mempool(tx_a.clone()).unwrap();
+        let (blk5_a, _, _) = chain_a.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(ChainState::confirmed_txids_in_block(&blk5_a), vec![tx_a_id]);
+        assert_eq!(chain_a.take_confirmed_txids(), vec![tx_a_id]);
+        assert!(chain_a.take_confirmed_txids().is_empty());
+        assert!(chain_a.take_reorg_requeued_txs().is_empty());
+
+        // tx_b spends block 2's coinbase and confirms on competing chain_b (block 5), followed by block 6.
+        let tx_b = alice
+            .build_and_sign_tx(&[utxos[1].clone()], carol_hash, 40_000_000, 100_000)
+            .unwrap();
+        let tx_b_id = tx_b.txid();
+        chain_b.add_to_mempool(tx_b).unwrap();
+        let (b5, _, _) = chain_b.mine_one_block(miner_b, &mut pow).unwrap();
+        let (b6, _, _) = chain_b.mine_one_block(miner_b, &mut pow).unwrap();
+
+        // Trigger reorg on chain_a: blk5_a (tx_a) disconnected, b5 (tx_b) + b6 connected!
+        chain_a.add_block(b5, &mut pow).unwrap();
+        let (new_h, became_tip) = chain_a.add_block(b6, &mut pow).unwrap();
+        assert_eq!((new_h, became_tip), (6, true));
+
+        let requeued = chain_a.take_reorg_requeued_txs();
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(requeued[0].txid(), tx_a_id);
+        // Drained cleanly on second call.
+        assert!(chain_a.take_reorg_requeued_txs().is_empty());
+
+        // Newly confirmed txids include tx_b from the reorg-connected side block b5!
+        assert_eq!(chain_a.take_confirmed_txids(), vec![tx_b_id]);
+        assert!(chain_a.take_confirmed_txids().is_empty());
     }
 }

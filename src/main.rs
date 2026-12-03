@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -17,8 +17,8 @@ use scruple::params::{
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    call_rpc, read_rpc_cookie, run_continuous_miner, start_rpc, ChainInfo, ContinuousMineConfig,
-    SpendableUtxo, RPC_COOKIE_FILENAME,
+    call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner, start_rpc, ChainInfo,
+    ContinuousMineConfig, SpendableUtxo, RPC_COOKIE_FILENAME,
 };
 use scruple::types::OutPoint;
 use scruple::wallet::{
@@ -71,6 +71,10 @@ const PASSPHRASE_ENV: &str = "SCRUPLE_PASSPHRASE";
 /// deeper than `N` blocks. 288 blocks = 1 day at the 5-minute target.
 const MIN_PRUNE_KEEP: u64 = 288;
 
+/// Local CLI tracking file inside `--data-dir` recording vault outpoints reserved by
+/// proposed or unconfirmed broadcast multisig transactions (auto-reconciled against live UTXOs).
+const PENDING_MULTISIG_FILENAME: &str = "pending-multisig.json";
+
 #[derive(Parser)]
 #[command(
     name = "scruple",
@@ -107,7 +111,7 @@ enum Commands {
         /// HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>, e.g. 18332 mainnet/devnet, 28332 testnet)
         #[arg(long)]
         rpc: Option<String>,
-        /// Public reachable host:port advertised in P2P HELLO instead of --p2p (recommended when binding 0.0.0.0)
+        /// Public reachable numeric IP:port advertised in P2P HELLO instead of --p2p (use numeric <PUBLIC_IP>:<PORT> for peer gossip, e.g. 203.0.113.10:28333)
         #[arg(long)]
         external_addr: Option<String>,
         /// Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
@@ -342,6 +346,12 @@ enum MultisigAction {
         /// Output path for the unsigned PartialTx JSON file
         #[arg(long)]
         out: PathBuf,
+        /// Specific outpoint(s) to exclude from coin selection (`<height>:<tx_index>:<out_index>`, repeatable)
+        #[arg(long = "exclude")]
+        exclude: Vec<String>,
+        /// Ignore tracked pending multisig outpoints in `<data-dir>/pending-multisig.json`
+        #[arg(long, default_value_t = false)]
+        ignore_pending: bool,
     },
     /// Offline-sign a PartialTx JSON file with any matching SQIsign cosigner key(s) in a local wallet
     Sign {
@@ -417,6 +427,145 @@ fn format_scruples(grains: u64) -> String {
         grains / GRAINS_PER_SCRUPLE,
         grains % GRAINS_PER_SCRUPLE
     )
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct PendingMultisigStore {
+    /// Map of lowercase 64-hex vault `addr_hash` -> pending `OutPoint`s.
+    #[serde(default)]
+    by_vault: BTreeMap<String, Vec<OutPoint>>,
+}
+
+static PENDING_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+impl PendingMultisigStore {
+    fn load(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join(PENDING_MULTISIG_FILENAME);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let data = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        serde_json::from_str(&data)
+            .map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    }
+
+    fn save(&self, data_dir: &Path) -> Result<(), String> {
+        let path = data_dir.join(PENDING_MULTISIG_FILENAME);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("failed to create directory {}: {e}", parent.display())
+                })?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("failed to serialize pending multisig store: {e}"))?;
+        let seq = PENDING_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = data_dir.join(format!(
+            ".{PENDING_MULTISIG_FILENAME}.tmp.{}.{nanos}.{seq}",
+            std::process::id()
+        ));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write {}: {e}", path.display()));
+        }
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to replace {}: {e}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Reconcile tracked pending outpoints for `vault_hash_hex` against live RPC outpoints.
+    /// Any outpoint no longer in `live_outpoints` has been confirmed/spent and is cleared.
+    fn reconcile_vault(
+        &mut self,
+        vault_hash_hex: &str,
+        live_outpoints: &HashSet<OutPoint>,
+    ) -> bool {
+        let Some(entries) = self.by_vault.get_mut(vault_hash_hex) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|op| live_outpoints.contains(op));
+        let changed = entries.len() != before;
+        if entries.is_empty() {
+            self.by_vault.remove(vault_hash_hex);
+        }
+        changed
+    }
+
+    fn pending_for_vault(&self, vault_hash_hex: &str) -> HashSet<OutPoint> {
+        self.by_vault
+            .get(vault_hash_hex)
+            .map(|v| v.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    fn record_outpoints(&mut self, vault_hash_hex: &str, outpoints: &[OutPoint]) {
+        let entry = self
+            .by_vault
+            .entry(vault_hash_hex.to_string())
+            .or_default();
+        for op in outpoints {
+            if !entry.contains(op) {
+                entry.push(*op);
+            }
+        }
+        entry.sort();
+    }
+}
+
+/// Parse an outpoint specification `<height>:<tx_index>:<out_index>` (e.g. `1:0:0`).
+fn parse_outpoint_arg(input: &str) -> Result<OutPoint, String> {
+    let s = input.trim();
+    let mut parts = s.split(':');
+    let h_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid outpoint {input:?}: expected <height>:<tx>:<out>"))?;
+    let tx_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid outpoint {input:?}: expected <height>:<tx>:<out>"))?;
+    let out_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid outpoint {input:?}: expected <height>:<tx>:<out>"))?;
+    if parts.next().is_some() {
+        return Err(format!(
+            "invalid outpoint {input:?}: expected <height>:<tx>:<out>"
+        ));
+    }
+    let height: u64 = h_str
+        .parse()
+        .map_err(|_| format!("invalid outpoint height in {input:?}"))?;
+    let tx_index: u32 = tx_str
+        .parse()
+        .map_err(|_| format!("invalid outpoint tx_index in {input:?}"))?;
+    let out_index: u32 = out_str
+        .parse()
+        .map_err(|_| format!("invalid outpoint out_index in {input:?}"))?;
+    Ok(OutPoint {
+        height,
+        tx_index,
+        out_index,
+    })
 }
 
 fn resolve_rpc_cookie(cookie_arg: Option<&str>, data_dir: &Path) -> Result<String, String> {
@@ -740,7 +889,7 @@ fn run() -> Result<(), String> {
                     }
                     let (mut w, _was_encrypted, save_pass) =
                         load_existing_wallet(&wallet, passphrase)?;
-                    let rec = w.next_address();
+                    let rec = w.try_next_address().map_err(|e| e.to_string())?;
                     w.save_with_passphrase(&wallet, pass_str(&save_pass))
                         .map_err(|e| e.to_string())?;
                     let idx_label = rec
@@ -911,11 +1060,14 @@ fn run() -> Result<(), String> {
                 amount,
                 fee,
                 out,
+                exclude,
+                ignore_pending,
             } => {
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
                     .map_err(|e| e.to_string())?;
                 let ms_hash = desc.addr_hash().map_err(|e| e.to_string())?;
+                let ms_hash_hex = hex::encode(ms_hash);
                 let ms_addr = desc.address().map_err(|e| e.to_string())?;
                 let (recipient_ver, recipient_hash) = parse_address(&to)?;
                 let amount_grains = parse_scruples(&amount)?;
@@ -924,22 +1076,51 @@ fn run() -> Result<(), String> {
                 }
                 let fee_grains = parse_scruples(&fee)?;
 
+                let mut excluded: HashSet<OutPoint> = HashSet::new();
+                for raw_op in &exclude {
+                    excluded.insert(parse_outpoint_arg(raw_op)?);
+                }
+
                 let val = call_rpc(
                     &rpc,
                     "utxos",
-                    serde_json::json!({ "addr_hashes": [hex::encode(ms_hash)] }),
+                    serde_json::json!({ "addr_hashes": [ms_hash_hex] }),
                     Some(&rpc_cookie),
                 )?;
                 let list: Vec<SpendableUtxo> =
                     serde_json::from_value(val).map_err(|e| e.to_string())?;
-                let mature: Vec<_> = list
-                    .into_iter()
-                    .filter(|u| {
-                        u.mature
-                            && u.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
-                    })
-                    .map(|u| (u.outpoint, u.utxo))
-                    .collect();
+                let live_outpoints: HashSet<OutPoint> = list.iter().map(|u| u.outpoint).collect();
+
+                let mut pending_store = PendingMultisigStore::load(&data_dir)?;
+                let reconciled = pending_store.reconcile_vault(&ms_hash_hex, &live_outpoints);
+                if reconciled {
+                    let _ = pending_store.save(&data_dir);
+                }
+                let tracked_pending = if ignore_pending {
+                    HashSet::new()
+                } else {
+                    pending_store.pending_for_vault(&ms_hash_hex)
+                };
+
+                let mut pending_skipped_count: usize = 0;
+                let mut pending_skipped_grains: u64 = 0;
+                let mut mature: Vec<_> = Vec::new();
+                for u in list {
+                    if !u.mature || u.utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
+                    {
+                        continue;
+                    }
+                    if excluded.contains(&u.outpoint) {
+                        continue;
+                    }
+                    if tracked_pending.contains(&u.outpoint) {
+                        pending_skipped_count += 1;
+                        pending_skipped_grains =
+                            pending_skipped_grains.saturating_add(u.utxo.output.amount);
+                        continue;
+                    }
+                    mature.push((u.outpoint, u.utxo));
+                }
 
                 let partial = PartialTx::propose(
                     desc,
@@ -949,8 +1130,21 @@ fn run() -> Result<(), String> {
                     amount_grains,
                     fee_grains,
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    if pending_skipped_count > 0 {
+                        format!(
+                            "{e} ({pending_skipped_grains} grains across {pending_skipped_count} UTXO(s) reserved in {}; pass --ignore-pending if an earlier proposal was abandoned)",
+                            data_dir.join(PENDING_MULTISIG_FILENAME).display()
+                        )
+                    } else {
+                        e.to_string()
+                    }
+                })?;
                 partial.save(&out).map_err(|e| e.to_string())?;
+
+                let selected_inputs = partial.inputs();
+                pending_store.record_outpoints(&ms_hash_hex, &selected_inputs);
+                pending_store.save(&data_dir)?;
 
                 println!(
                     "Proposed {}-of-{} multisig PartialTx to {}:",
@@ -960,8 +1154,18 @@ fn run() -> Result<(), String> {
                 );
                 println!("  vault:   {ms_addr}");
                 println!("  txid:    {}", hex::encode(partial.txid()));
-                println!("  inputs:  {}", partial.inputs.len());
+                println!("  inputs:  {}", partial.spent_inputs.len());
+                for op in &selected_inputs {
+                    println!("    - {}:{}:{}", op.height, op.tx_index, op.out_index);
+                }
                 println!("  outputs: {}", partial.outputs.len());
+                if pending_skipped_count > 0 {
+                    println!(
+                        "  skipped: {} pending UTXO(s) tracked in {}",
+                        pending_skipped_count,
+                        data_dir.join(PENDING_MULTISIG_FILENAME).display()
+                    );
+                }
             }
             MultisigAction::Sign {
                 input,
@@ -1003,6 +1207,28 @@ fn run() -> Result<(), String> {
                         serde_json::json!({ "tx_hex": tx_hex }),
                         Some(&rpc_cookie),
                     )?;
+                    match PendingMultisigStore::load(&data_dir) {
+                        Ok(mut store) => {
+                            for inp in &partial.spent_inputs {
+                                store.record_outpoints(
+                                    &hex::encode(inp.utxo.output.addr_hash),
+                                    &[inp.outpoint],
+                                );
+                            }
+                            if let Err(e) = store.save(&data_dir) {
+                                eprintln!(
+                                    "[warn] failed to record pending multisig outpoints in {}: {e}",
+                                    data_dir.join(PENDING_MULTISIG_FILENAME).display()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[warn] failed to load pending multisig store {}: {e}",
+                                data_dir.join(PENDING_MULTISIG_FILENAME).display()
+                            );
+                        }
+                    }
                     println!(
                         "Broadcasted SQIsign multisig transaction ({} bytes):",
                         raw.len()
@@ -1217,7 +1443,7 @@ fn run() -> Result<(), String> {
                 } else {
                     let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&path, passphrase)?;
                     if w.keys.is_empty() {
-                        let rec = w.next_address();
+                        let rec = w.try_next_address().map_err(|e| e.to_string())?;
                         w.save_with_passphrase(&path, pass_str(&save_pass))
                             .map_err(|e| e.to_string())?;
                         println!("Generated new mining address: {}", rec.address);
@@ -1269,16 +1495,21 @@ fn run() -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                let res = call_rpc(
+                let target_blocks = blocks.unwrap_or(1);
+                eprintln!(
+                    "[mine] requesting synchronous RPC mine (blocks={target_blocks}, threads={thread_count}); tip: on mainnet/testnet prefer `scruple mine --continuous` for live H/s, 2s stale-tip cancellation, and Ctrl-C shutdown"
+                );
+                let res = call_rpc_with_timeout(
                     &rpc,
                     "mine",
                     serde_json::json!({
                         "address": address,
-                        "blocks": blocks.unwrap_or(1),
+                        "blocks": target_blocks,
                         "threads": thread_count,
                         "full_mem": full_mem,
                     }),
                     Some(&rpc_cookie),
+                    None,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             }
@@ -1700,5 +1931,120 @@ mod tests {
             }
             _ => panic!("expected Multisig Finalize"),
         }
+
+        let cli_prop_excl = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "propose",
+            "--threshold",
+            "2",
+            "--pubkey",
+            &pk_a,
+            "--pubkey",
+            &pk_b,
+            "--to",
+            &format!("xsl2:{}", "aa".repeat(32)),
+            "--amount",
+            "0.5",
+            "--out",
+            "partial.json",
+            "--exclude",
+            "1:0:0",
+            "--exclude",
+            "5:2:1",
+            "--ignore-pending",
+        ])
+        .unwrap();
+        match cli_prop_excl.command {
+            Commands::Multisig {
+                action:
+                    MultisigAction::Propose {
+                        exclude,
+                        ignore_pending,
+                        ..
+                    },
+            } => {
+                assert_eq!(exclude, vec!["1:0:0".to_string(), "5:2:1".to_string()]);
+                assert!(ignore_pending);
+            }
+            _ => panic!("expected Multisig Propose"),
+        }
+    }
+
+    #[test]
+    fn parse_outpoint_and_pending_multisig_store_reconciles_per_vault() {
+        assert_eq!(
+            parse_outpoint_arg("12:3:1").unwrap(),
+            OutPoint {
+                height: 12,
+                tx_index: 3,
+                out_index: 1,
+            }
+        );
+        for bad in ["", "1:0", "1:0:0:0", "a:0:0", "1:-1:0", "1:0:999999999999"] {
+            assert!(parse_outpoint_arg(bad).is_err(), "should reject {bad:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_cli_pending_ms_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let op1 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op2 = OutPoint {
+            height: 2,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op_other = OutPoint {
+            height: 3,
+            tx_index: 0,
+            out_index: 0,
+        };
+
+        let mut store = PendingMultisigStore::load(&dir).unwrap();
+        assert!(store.by_vault.is_empty());
+        store.record_outpoints("vault_a", &[op2, op1, op1]);
+        store.record_outpoints("vault_b", &[op_other]);
+        store.save(&dir).unwrap();
+
+        let mut reloaded = PendingMultisigStore::load(&dir).unwrap();
+        assert_eq!(
+            reloaded.pending_for_vault("vault_a"),
+            HashSet::from([op1, op2])
+        );
+        assert_eq!(
+            reloaded.pending_for_vault("vault_b"),
+            HashSet::from([op_other])
+        );
+
+        // Reconciling vault_a when op1 is spent on-chain clears op1 while keeping op2 AND
+        // leaving vault_b untouched.
+        assert!(reloaded.reconcile_vault("vault_a", &HashSet::from([op2])));
+        assert_eq!(reloaded.pending_for_vault("vault_a"), HashSet::from([op2]));
+        assert_eq!(
+            reloaded.pending_for_vault("vault_b"),
+            HashSet::from([op_other])
+        );
+
+        // Reconciling vault_a when op2 is also spent clears vault_a completely.
+        assert!(reloaded.reconcile_vault("vault_a", &HashSet::new()));
+        assert!(reloaded.pending_for_vault("vault_a").is_empty());
+        assert!(!reloaded.by_vault.contains_key("vault_a"));
+        assert_eq!(
+            reloaded.pending_for_vault("vault_b"),
+            HashSet::from([op_other])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -31,6 +31,12 @@ pub const RPC_REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 pub const MAX_CONCURRENT_RPC_CONNS: usize = 64;
 /// Maximum number of address hashes accepted in a single `utxos` / `address_history` RPC call.
 pub const MAX_ADDR_HASH_FILTER: usize = 1_000;
+/// Default page size returned by `address_history` when `limit` is omitted.
+pub const DEFAULT_ADDRESS_HISTORY_LIMIT: usize = 100;
+/// Maximum page size allowed by `address_history`.
+pub const MAX_ADDRESS_HISTORY_LIMIT: usize = 1_000;
+/// Number of blocks fetched per `chain` mutex acquisition during `address_history`.
+const ADDRESS_HISTORY_LOCK_BATCH: u64 = 128;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -659,129 +665,170 @@ fn build_address_history(
     ctx: &Arc<NodeContext>,
     addr_hashes: &[Hash32],
     include_mempool: bool,
+    limit: usize,
+    offset: usize,
 ) -> Result<Vec<AddressHistoryEntry>, String> {
-    if addr_hashes.is_empty() {
+    if addr_hashes.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
 
     let wanted: HashSet<Hash32> = addr_hashes.iter().copied().collect();
-    let c = ctx.chain.lock().unwrap();
-    let tip = c.height();
+    let tip = ctx.chain.lock().unwrap().height();
     let mut outpoint_map: HashMap<OutPoint, (Hash32, u64, bool)> = HashMap::new();
     let mut entries: Vec<AddressHistoryEntry> = Vec::new();
 
-    for height in 0..=tip {
-        let Some(block) = c.get_block_by_height(height) else {
-            continue;
+    let mut start_h: u64 = 0;
+    loop {
+        if ctx.is_shutdown() {
+            return Err("node is shutting down".into());
+        }
+        let end_h = start_h
+            .saturating_add(ADDRESS_HISTORY_LOCK_BATCH - 1)
+            .min(tip);
+
+        // Hold the chain mutex only long enough to fetch a bounded batch of blocks, then
+        // release it before scanning/serializing transactions so P2P validation and mining
+        // are never stalled across long chain histories.
+        let batch: Vec<(u64, Block)> = {
+            let c = ctx.chain.lock().unwrap();
+            let mut blocks = Vec::with_capacity((end_h - start_h + 1) as usize);
+            for height in start_h..=end_h {
+                if let Some(block) = c.get_block_by_height(height) {
+                    blocks.push((height, block));
+                }
+            }
+            blocks
         };
 
-        for (tx_index, tx) in block.transactions.iter().enumerate() {
-            let coinbase = tx.is_coinbase();
-            let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
-            let mut input_total: u64 = 0;
-            let mut all_inputs_resolved = true;
+        for (height, block) in batch {
+            for (tx_index, tx) in block.transactions.iter().enumerate() {
+                let coinbase = tx.is_coinbase();
+                let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
+                let mut input_total: u64 = 0;
+                let mut all_inputs_resolved = true;
 
-            for op in &tx.inputs {
-                match outpoint_map.remove(op) {
-                    Some((addr_hash, amount, _)) => {
-                        input_total = input_total.saturating_add(amount);
-                        if wanted.contains(&addr_hash) {
-                            wallet_inputs.push(HistoryInput {
-                                outpoint: *op,
-                                addr_hash: hex::encode(addr_hash),
-                                amount,
-                            });
+                for op in &tx.inputs {
+                    match outpoint_map.remove(op) {
+                        Some((addr_hash, amount, _)) => {
+                            input_total = input_total.saturating_add(amount);
+                            if wanted.contains(&addr_hash) {
+                                wallet_inputs.push(HistoryInput {
+                                    outpoint: *op,
+                                    addr_hash: hex::encode(addr_hash),
+                                    amount,
+                                });
+                            }
                         }
+                        None => all_inputs_resolved = false,
                     }
-                    None => all_inputs_resolved = false,
                 }
-            }
 
-            let mut wallet_outputs: Vec<HistoryOutput> = Vec::new();
-            let mut external_outputs: Vec<HistoryOutput> = Vec::new();
-            let mut output_total: u64 = 0;
-            for (out_index, out) in tx.outputs.iter().enumerate() {
-                output_total = output_total.saturating_add(out.amount);
-                let item = HistoryOutput {
-                    out_index: out_index as u32,
-                    addr_hash: hex::encode(out.addr_hash),
-                    amount: out.amount,
-                };
-                if wanted.contains(&out.addr_hash) {
-                    wallet_outputs.push(item);
-                } else {
-                    external_outputs.push(item);
-                }
-            }
-
-            let wallet_in_sum: u64 = wallet_inputs.iter().map(|i| i.amount).sum();
-            let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
-
-            let direction = if coinbase {
-                if wallet_outputs.is_empty() {
-                    None
-                } else {
-                    Some("mined")
-                }
-            } else if !wallet_inputs.is_empty() {
-                if external_outputs.is_empty() {
-                    Some("self")
-                } else {
-                    Some("sent")
-                }
-            } else if !wallet_outputs.is_empty() {
-                Some("received")
-            } else {
-                None
-            };
-
-            if let Some(direction) = direction {
-                let amount: i64 = match direction {
-                    "mined" | "received" => {
-                        i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
-                    }
-                    _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
-                        .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-                };
-                let fee = if coinbase || !all_inputs_resolved {
-                    0
-                } else {
-                    input_total.saturating_sub(output_total)
-                };
-                entries.push(AddressHistoryEntry {
-                    txid: hex::encode(tx.txid()),
-                    direction: direction.to_string(),
-                    amount,
-                    fee,
-                    block_height: Some(height),
-                    timestamp: Some(block.header.timestamp),
-                    confirmations: tip.saturating_sub(height).saturating_add(1),
-                    coinbase,
-                    wallet_outputs,
-                    wallet_inputs,
-                    external_outputs,
-                    raw_hex: hex::encode(tx.to_bytes()),
-                });
-            }
-
-            // Insert outputs only after the transaction is classified. Intra-block
-            // chaining is forbidden by consensus, so this cannot hide valid spends.
-            for (out_index, out) in tx.outputs.iter().enumerate() {
-                outpoint_map.insert(
-                    OutPoint {
-                        height,
-                        tx_index: tx_index as u32,
+                let mut wallet_outputs: Vec<HistoryOutput> = Vec::new();
+                let mut external_outputs: Vec<HistoryOutput> = Vec::new();
+                let mut output_total: u64 = 0;
+                for (out_index, out) in tx.outputs.iter().enumerate() {
+                    output_total = output_total.saturating_add(out.amount);
+                    let item = HistoryOutput {
                         out_index: out_index as u32,
-                    },
-                    (out.addr_hash, out.amount, coinbase),
-                );
+                        addr_hash: hex::encode(out.addr_hash),
+                        amount: out.amount,
+                    };
+                    if wanted.contains(&out.addr_hash) {
+                        wallet_outputs.push(item);
+                    } else {
+                        external_outputs.push(item);
+                    }
+                }
+
+                let wallet_in_sum: u64 = wallet_inputs.iter().map(|i| i.amount).sum();
+                let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
+
+                let direction = if coinbase {
+                    if wallet_outputs.is_empty() {
+                        None
+                    } else {
+                        Some("mined")
+                    }
+                } else if !wallet_inputs.is_empty() {
+                    if external_outputs.is_empty() {
+                        Some("self")
+                    } else {
+                        Some("sent")
+                    }
+                } else if !wallet_outputs.is_empty() {
+                    Some("received")
+                } else {
+                    None
+                };
+
+                if let Some(direction) = direction {
+                    let amount: i64 = match direction {
+                        "mined" | "received" => {
+                            i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
+                        }
+                        _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
+                            .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+                    };
+                    let fee = if coinbase || !all_inputs_resolved {
+                        0
+                    } else {
+                        input_total.saturating_sub(output_total)
+                    };
+                    entries.push(AddressHistoryEntry {
+                        txid: hex::encode(tx.txid()),
+                        direction: direction.to_string(),
+                        amount,
+                        fee,
+                        block_height: Some(height),
+                        timestamp: Some(block.header.timestamp),
+                        confirmations: tip.saturating_sub(height).saturating_add(1),
+                        coinbase,
+                        wallet_outputs,
+                        wallet_inputs,
+                        external_outputs,
+                        raw_hex: hex::encode(tx.to_bytes()),
+                    });
+                }
+
+                // Insert outputs only after the transaction is classified. Intra-block
+                // chaining is forbidden by consensus, so this cannot hide valid spends.
+                for (out_index, out) in tx.outputs.iter().enumerate() {
+                    outpoint_map.insert(
+                        OutPoint {
+                            height,
+                            tx_index: tx_index as u32,
+                            out_index: out_index as u32,
+                        },
+                        (out.addr_hash, out.amount, coinbase),
+                    );
+                }
             }
         }
+
+        if end_h >= tip {
+            break;
+        }
+        start_h = end_h + 1;
     }
 
     if include_mempool {
-        let active: HashMap<OutPoint, Utxo> = c.utxos();
-        for mem in c.mempool_entries() {
+        // Snapshot mempool entries and look up only the missing spent UTXOs under a short lock.
+        let (mem_entries, extra_utxos) = {
+            let c = ctx.chain.lock().unwrap();
+            let mem_entries = c.mempool_entries();
+            let mut extra: HashMap<OutPoint, Utxo> = HashMap::new();
+            for mem in &mem_entries {
+                for op in &mem.tx.inputs {
+                    if !outpoint_map.contains_key(op) && !extra.contains_key(op) {
+                        if let Some(u) = c.get_utxo(op) {
+                            extra.insert(*op, u);
+                        }
+                    }
+                }
+            }
+            (mem_entries, extra)
+        };
+        for mem in mem_entries {
             let tx = &mem.tx;
             let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
             let mut input_total: u64 = 0;
@@ -791,7 +838,11 @@ fn build_address_history(
                 let info = outpoint_map
                     .get(op)
                     .map(|(h, a, _)| (*h, *a))
-                    .or_else(|| active.get(op).map(|u| (u.output.addr_hash, u.output.amount)));
+                    .or_else(|| {
+                        extra_utxos
+                            .get(op)
+                            .map(|u| (u.output.addr_hash, u.output.amount))
+                    });
                 match info {
                     Some((addr_hash, amount)) => {
                         input_total = input_total.saturating_add(amount);
@@ -870,13 +921,13 @@ fn build_address_history(
 
     // Newest first, with unconfirmed mempool entries at the top.
     entries.sort_by(|a, b| match (a.block_height, b.block_height) {
-        (None, None) => b.timestamp.cmp(&a.timestamp),
+        (None, None) => b.timestamp.cmp(&a.timestamp).then_with(|| a.txid.cmp(&b.txid)),
         (None, Some(_)) => std::cmp::Ordering::Less,
         (Some(_), None) => std::cmp::Ordering::Greater,
         (Some(ah), Some(bh)) => bh.cmp(&ah),
     });
 
-    Ok(entries)
+    Ok(entries.into_iter().skip(offset).take(limit).collect())
 }
 
 fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash32>>, String> {
@@ -1090,7 +1141,22 @@ fn dispatch_rpc(
                     None => return err_resp("'include_mempool' must be a boolean"),
                 },
             };
-            match build_address_history(ctx, &filter, include_mempool) {
+            let limit = match req.params.get("limit") {
+                None | Some(serde_json::Value::Null) => DEFAULT_ADDRESS_HISTORY_LIMIT,
+                Some(v) => match v.as_u64() {
+                    Some(0) => return err_resp("'limit' must be at least 1"),
+                    Some(n) => n.min(MAX_ADDRESS_HISTORY_LIMIT as u64) as usize,
+                    None => return err_resp("'limit' must be a positive integer"),
+                },
+            };
+            let offset = match req.params.get("offset") {
+                None | Some(serde_json::Value::Null) => 0usize,
+                Some(v) => match v.as_u64() {
+                    Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+                    None => return err_resp("'offset' must be a non-negative integer"),
+                },
+            };
+            match build_address_history(ctx, &filter, include_mempool, limit, offset) {
                 Ok(entries) => ok_resp(serde_json::to_value(entries).unwrap()),
                 Err(e) => err_resp(e),
             }
@@ -1324,11 +1390,15 @@ fn dispatch_rpc(
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
-            let (block, seed, height) = ctx
+            let (block, seed, height) = match ctx
                 .chain
                 .lock()
                 .unwrap()
-                .build_block_template_to(ver, reward_hash);
+                .try_build_block_template_to(ver, reward_hash)
+            {
+                Ok(v) => v,
+                Err(e) => return err_resp(e.to_string()),
+            };
             let raw = block.to_bytes();
             ok_resp(serde_json::json!({
                 "height": height,
@@ -1370,17 +1440,12 @@ fn dispatch_rpc(
                 Ok(b) => b,
                 Err(e) => return err_resp(format!("decode block failed: {e}")),
             };
-            match ctx.add_block_validated(block.clone()) {
-                Ok((height, became_tip)) => {
-                    if became_tip {
-                        ctx.broadcast_block(&block);
-                    }
-                    ok_resp(serde_json::json!({
-                        "height": height,
-                        "hash": hex::encode(block.header.block_hash()),
-                        "became_tip": became_tip,
-                    }))
-                }
+            match ctx.submit_local_block(block.clone()) {
+                Ok((height, became_tip)) => ok_resp(serde_json::json!({
+                    "height": height,
+                    "hash": hex::encode(block.header.block_hash()),
+                    "became_tip": became_tip,
+                })),
                 Err(e) => err_resp(e.to_string()),
             }
         }
@@ -1470,11 +1535,15 @@ fn dispatch_rpc(
                     return err_resp("node is shutting down");
                 }
                 // Build template under short lock, search nonce across worker threads without holding chain lock.
-                let (mut block, seed, _next_h) = ctx
+                let (mut block, seed, _next_h) = match ctx
                     .chain
                     .lock()
                     .unwrap()
-                    .build_block_template_to(ver, reward_hash);
+                    .try_build_block_template_to(ver, reward_hash)
+                {
+                    Ok(v) => v,
+                    Err(e) => return err_resp(e.to_string()),
+                };
                 let cancel = Arc::new(AtomicBool::new(false));
                 let watcher_done = Arc::new(AtomicBool::new(false));
                 let w_ctx = Arc::clone(ctx);
@@ -1506,11 +1575,8 @@ fn dispatch_rpc(
                 };
                 block.header = solved;
                 let hashes = hash_counter.load(Ordering::Relaxed);
-                match ctx.add_block_validated(block.clone()) {
-                    Ok((height, became_tip)) => {
-                        if became_tip {
-                            ctx.broadcast_block(&block);
-                        }
+                match ctx.submit_local_block(block.clone()) {
+                    Ok((height, _became_tip)) => {
                         mined.push(serde_json::json!({
                             "height": height,
                             "hash": hex::encode(block.header.block_hash()),
@@ -1557,12 +1623,32 @@ fn dispatch_rpc(
 // Minimal std-only HTTP JSON-RPC client
 // ---------------------------------------------------------------------------
 
-/// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token.
+/// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token
+/// using the default 300-second read timeout.
 pub fn call_rpc(
     rpc_addr: &str,
     method: &str,
     params: serde_json::Value,
     cookie: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    call_rpc_with_timeout(
+        rpc_addr,
+        method,
+        params,
+        cookie,
+        Some(Duration::from_secs(300)),
+    )
+}
+
+/// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token and
+/// an explicit read timeout (`None` disables the read timeout, useful for long-running
+/// synchronous RPCs such as `mine` on high-difficulty networks).
+pub fn call_rpc_with_timeout(
+    rpc_addr: &str,
+    method: &str,
+    params: serde_json::Value,
+    cookie: Option<&str>,
+    timeout: Option<Duration>,
 ) -> Result<serde_json::Value, String> {
     let addr = rpc_addr
         .strip_prefix("http://")
@@ -1581,7 +1667,7 @@ pub fn call_rpc(
     };
 
     stream
-        .set_read_timeout(Some(Duration::from_secs(300)))
+        .set_read_timeout(timeout)
         .map_err(|e| e.to_string())?;
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
@@ -2476,6 +2562,168 @@ mod tests {
             Some(&cookie),
         )
         .is_err());
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_rpc_with_timeout_respects_short_and_none_timeouts() {
+        // Spawn a slow mock HTTP JSON-RPC server that delays 250ms before responding.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                thread::sleep(Duration::from_millis(250));
+                let body = r#"{"ok":true,"result":{"pong":1}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let addr_str = addr.to_string();
+        // Short timeout (50ms) must fail before the 250ms server delay finishes.
+        let timed_out = call_rpc_with_timeout(
+            &addr_str,
+            "info",
+            serde_json::json!({}),
+            None,
+            Some(Duration::from_millis(50)),
+        );
+        assert!(timed_out.is_err(), "expected short timeout to error");
+
+        // `None` timeout disables read timeout and waits for the slow response cleanly.
+        let ok = call_rpc_with_timeout(&addr_str, "info", serde_json::json!({}), None, None)
+            .expect("None timeout should wait for slow RPC response");
+        assert_eq!(ok["pong"], 1);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn address_history_pagination_and_validation() {
+        let dir = temp_dir("addr_history_pagination");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = crate::pow::RandomXEngine::new();
+
+        let mut alice = crate::wallet::Wallet::default();
+        let alice_rec = alice.new_address();
+        let alice_hash = alice_rec.addr_hash().unwrap();
+        let alice_hex = hex::encode(alice_hash);
+        let bob_hash = [0x77; 32];
+
+        // Mine 5 blocks to Alice so we have 5 mined entries + 1 unconfirmed mempool spend = 6 entries.
+        for _ in 0..5 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 30_000_000, 100_000)
+            .unwrap();
+        let mempool_txid = hex::encode(tx.txid());
+        chain.add_to_mempool(tx).unwrap();
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        // 1) Default (omitted limit/offset) returns all 6 entries, mempool first then heights 5..=1.
+        let full: Vec<AddressHistoryEntry> = serde_json::from_value(
+            call_rpc(
+                &addr_str,
+                "address_history",
+                serde_json::json!({ "addr_hashes": [&alice_hex] }),
+                Some(&cookie),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(full.len(), 6);
+        assert_eq!(full[0].txid, mempool_txid);
+        assert_eq!(full[0].block_height, None);
+        assert_eq!(full[0].direction, "sent");
+        assert_eq!(full[0].fee, 100_000);
+        assert_eq!(full[1].block_height, Some(5));
+        assert_eq!(full[5].block_height, Some(1));
+
+        // 2) Paginate in slices of 2 and verify exact reconstruction.
+        let mut stitched = Vec::new();
+        for offset in [0usize, 2, 4] {
+            let page: Vec<AddressHistoryEntry> = serde_json::from_value(
+                call_rpc(
+                    &addr_str,
+                    "address_history",
+                    serde_json::json!({
+                        "addr_hashes": [&alice_hex],
+                        "limit": 2,
+                        "offset": offset,
+                    }),
+                    Some(&cookie),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(page.len(), 2);
+            stitched.extend(page);
+        }
+        let full_txids: Vec<&str> = full.iter().map(|e| e.txid.as_str()).collect();
+        let stitched_txids: Vec<&str> = stitched.iter().map(|e| e.txid.as_str()).collect();
+        assert_eq!(stitched_txids, full_txids);
+
+        // 3) Offset past end returns empty array; huge limit clamps cleanly.
+        let past: Vec<AddressHistoryEntry> = serde_json::from_value(
+            call_rpc(
+                &addr_str,
+                "address_history",
+                serde_json::json!({
+                    "addr_hashes": [&alice_hex],
+                    "limit": 5000,
+                    "offset": 100,
+                }),
+                Some(&cookie),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(past.is_empty());
+
+        let clamped: Vec<AddressHistoryEntry> = serde_json::from_value(
+            call_rpc(
+                &addr_str,
+                "address_history",
+                serde_json::json!({
+                    "addr_hashes": [&alice_hex],
+                    "limit": u64::MAX,
+                }),
+                Some(&cookie),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(clamped.len(), 6);
+
+        // 4) Invalid limit / offset types and limit == 0 are rejected cleanly.
+        for bad in [
+            serde_json::json!({ "addr_hashes": [&alice_hex], "limit": 0 }),
+            serde_json::json!({ "addr_hashes": [&alice_hex], "limit": -1 }),
+            serde_json::json!({ "addr_hashes": [&alice_hex], "limit": "10" }),
+            serde_json::json!({ "addr_hashes": [&alice_hex], "offset": -1 }),
+            serde_json::json!({ "addr_hashes": [&alice_hex], "offset": "0" }),
+        ] {
+            assert!(
+                call_rpc(&addr_str, "address_history", bad.clone(), Some(&cookie)).is_err(),
+                "expected error for params {bad}"
+            );
+        }
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);

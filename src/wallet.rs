@@ -217,7 +217,9 @@ impl Wallet {
             tx_history: Vec::new(),
         };
         // Pre-derive index 0 so the first receive/mining address is ready immediately.
-        wallet.next_address();
+        wallet
+            .try_next_address()
+            .expect("fresh HD wallet must derive index 0");
         (wallet, phrase)
     }
 
@@ -239,7 +241,7 @@ impl Wallet {
             tx_history: Vec::new(),
         };
         for _ in 0..gap_limit {
-            wallet.next_address();
+            wallet.try_next_address()?;
         }
         Ok(wallet)
     }
@@ -266,6 +268,31 @@ impl Wallet {
 
     fn validate_and_normalize(&mut self) -> Result<(), WalletError> {
         let _ = self.decode_master_seed()?;
+        // Verify every KeyRecord's pubkey (83 B), addr_hash commitment, and formatted xsl1: address.
+        for (i, rec) in self.keys.iter().enumerate() {
+            let pk = rec.pubkey_bytes().map_err(|e| {
+                WalletError::Msg(format!("corrupt wallet key[{i}] pubkey: {e}"))
+            })?;
+            let addr_hash = rec.addr_hash().map_err(|e| {
+                WalletError::Msg(format!("corrupt wallet key[{i}] addr_hash: {e}"))
+            })?;
+            let expected_hash = address_hash_from_pubkey(&pk);
+            if addr_hash != expected_hash {
+                return Err(WalletError::Msg(format!(
+                    "corrupt wallet key[{i}]: addr_hash_hex does not match pubkey_hex"
+                )));
+            }
+            let expected_addr = format_address(ADDR_VERSION_SQISIGN_L1, &addr_hash);
+            if rec.address != expected_addr {
+                return Err(WalletError::Msg(format!(
+                    "corrupt wallet key[{i}]: address {:?} does not match derived address {:?}",
+                    rec.address, expected_addr
+                )));
+            }
+            let _ = rec.secret_key_bytes().map_err(|e| {
+                WalletError::Msg(format!("corrupt wallet key[{i}] secret key: {e}"))
+            })?;
+        }
         // Ensure `next_index` is strictly greater than any existing HD key index.
         if let Some(max_idx) = self.keys.iter().filter_map(|k| k.index).max() {
             let min_next = max_idx
@@ -297,17 +324,20 @@ impl Wallet {
         Ok(rec)
     }
 
-    /// Derive and store the next deterministic SQIsign Round-3 Level 1 address
-    /// (incrementing `next_index`), or fall back to OS randomness for legacy non-HD wallets.
-    pub fn next_address(&mut self) -> KeyRecord {
+    /// Fallible version of [`Wallet::next_address`]: derives and stores the next deterministic
+    /// SQIsign Round-3 Level 1 address (incrementing `next_index`), or falls back to OS
+    /// randomness for legacy non-HD wallets. Returns `Err` instead of panicking if `next_index`
+    /// would overflow `u32::MAX` or if `master_seed_hex` is corrupt.
+    pub fn try_next_address(&mut self) -> Result<KeyRecord, WalletError> {
         if self.master_seed_hex.is_some() {
             let idx = self.next_index;
-            let rec = self
-                .derive_key_at(idx)
-                .expect("validated HD master seed must derive key");
-            self.next_index = idx.checked_add(1).expect("HD derivation index overflow");
+            let next = idx
+                .checked_add(1)
+                .ok_or_else(|| WalletError::Msg("HD derivation index overflow".into()))?;
+            let rec = self.derive_key_at(idx)?;
+            self.next_index = next;
             self.keys.push(rec.clone());
-            rec
+            Ok(rec)
         } else {
             let (pk, mut sk) = generate_keypair();
             let hash = address_hash_from_pubkey(&pk);
@@ -320,8 +350,18 @@ impl Wallet {
             };
             sk.zeroize();
             self.keys.push(rec.clone());
-            rec
+            Ok(rec)
         }
+    }
+
+    /// Derive and store the next deterministic SQIsign Round-3 Level 1 address
+    /// (incrementing `next_index`), or fall back to OS randomness for legacy non-HD wallets.
+    ///
+    /// Prefer [`Wallet::try_next_address`] in fallible contexts to handle `u32::MAX` overflow
+    /// without panicking.
+    pub fn next_address(&mut self) -> KeyRecord {
+        self.try_next_address()
+            .expect("validated HD master seed must derive key without index overflow")
     }
 
     /// Alias for [`Wallet::next_address`] retained for backward compatibility.
@@ -365,10 +405,7 @@ impl Wallet {
 
             // Keep deriving new addresses until `gap_limit` consecutive unused addresses exist.
             while consecutive_unused < gap_limit {
-                if self.next_index == u32::MAX {
-                    return Err(WalletError::Msg("HD derivation index overflow".into()));
-                }
-                let rec = self.next_address();
+                let rec = self.try_next_address()?;
                 derived_keys += 1;
                 let hash = rec.addr_hash()?;
                 if used_hashes.contains(&hash) {
@@ -449,10 +486,7 @@ impl Wallet {
                 let mut batch_records = Vec::with_capacity(need.min(1024));
                 let mut batch_hashes = Vec::with_capacity(need.min(1024));
                 for _ in 0..need {
-                    if self.next_index == u32::MAX {
-                        return Err(WalletError::Msg("HD derivation index overflow".into()));
-                    }
-                    let rec = self.next_address();
+                    let rec = self.try_next_address()?;
                     derived_keys += 1;
                     let hash = rec.addr_hash()?;
                     batch_hashes.push(hash);
@@ -988,7 +1022,7 @@ impl Wallet {
         // Build outputs; derive a fresh HD change address if change >= DUST_FLOOR (otherwise donate to fee).
         let mut outputs = vec![Output::new(recipient_version, recipient_hash, amount)];
         if change >= DUST_FLOOR {
-            let change_rec = self.next_address();
+            let change_rec = self.try_next_address()?;
             outputs.push(Output::new_v1(change_rec.addr_hash()?, change));
         }
         // Canonical sort of outputs (prevents change-position wallet fingerprinting).
@@ -1132,20 +1166,182 @@ pub struct PartialSig {
     pub sig_hex: String,
 }
 
+/// A single input `OutPoint` structurally bound to its spent [`Utxo`] inside a [`PartialTx`].
+///
+/// Storing each `outpoint` together with its `utxo` makes positional desynchronization
+/// between `inputs[i]` and `spent_utxos[i]` structurally impossible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialInput {
+    pub outpoint: OutPoint,
+    pub utxo: Utxo,
+}
+
 /// Offline-cosignable unsigned transaction bundle serialized as JSON (`partial.json`).
 ///
 /// Supports both pure `xsl2:` M-of-N multisig spends and mixed `xsl1:` + `xsl2:` transactions.
+/// Inputs and spent UTXOs are stored as paired [`PartialInput`] entries strictly sorted ascending
+/// by `outpoint` and validated on `load`, `sighash`, `sign_with_wallet`, `merge_signatures`, and
+/// `finalize`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PartialTx {
-    pub inputs: Vec<OutPoint>,
+    pub spent_inputs: Vec<PartialInput>,
     pub outputs: Vec<Output>,
-    pub spent_utxos: Vec<Utxo>,
     pub multisig_descriptors: Vec<MultisigDescriptor>,
     #[serde(default)]
     pub signatures: Vec<PartialSig>,
 }
 
+fn decode_partial_sig(ps: &PartialSig) -> Option<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> {
+    let ah: Hash32 = hex::decode(ps.addr_hash_hex.trim()).ok()?.try_into().ok()?;
+    let pk: [u8; PK_LEN] = hex::decode(ps.pubkey_hex.trim()).ok()?.try_into().ok()?;
+    let sig: [u8; SIG_LEN] = hex::decode(ps.sig_hex.trim()).ok()?.try_into().ok()?;
+    Some((ah, pk, sig))
+}
+
+fn has_valid_partial_sig(
+    signatures: &[PartialSig],
+    expected_addr_hash: &Hash32,
+    expected_pk: &[u8; PK_LEN],
+    sighash: &Hash32,
+) -> bool {
+    for ps in signatures {
+        let Some((ah, pk, sig)) = decode_partial_sig(ps) else {
+            continue;
+        };
+        if &ah == expected_addr_hash
+            && &pk == expected_pk
+            && verify_signature(&pk, sighash, &sig).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl PartialTx {
+    /// Return the canonically ordered input `OutPoint`s.
+    pub fn inputs(&self) -> Vec<OutPoint> {
+        self.spent_inputs.iter().map(|i| i.outpoint).collect()
+    }
+
+    /// Return the spent `Utxo`s in exact 1-to-1 canonical `OutPoint` order.
+    pub fn spent_utxos(&self) -> Vec<Utxo> {
+        self.spent_inputs.iter().map(|i| i.utxo.clone()).collect()
+    }
+
+    /// Validate all structural, canonical-ordering, value, descriptor, and size invariants.
+    pub fn validate(&self) -> Result<(), WalletError> {
+        if self.spent_inputs.is_empty() || self.spent_inputs.len() > MAX_TX_IO {
+            return Err(WalletError::Msg(format!(
+                "input count {} out of range 1..={MAX_TX_IO}",
+                self.spent_inputs.len()
+            )));
+        }
+        if self.outputs.is_empty() || self.outputs.len() > MAX_TX_IO {
+            return Err(WalletError::Msg(format!(
+                "output count {} out of range 1..={MAX_TX_IO}",
+                self.outputs.len()
+            )));
+        }
+        for w in self.spent_inputs.windows(2) {
+            if w[0].outpoint >= w[1].outpoint {
+                return Err(WalletError::Msg(
+                    "PartialTx spent_inputs must be strictly sorted ascending by outpoint".into(),
+                ));
+            }
+        }
+        for w in self.outputs.windows(2) {
+            if w[0] > w[1] {
+                return Err(WalletError::Msg(
+                    "PartialTx outputs must be canonically sorted".into(),
+                ));
+            }
+        }
+
+        let mut total_out: u64 = 0;
+        for out in &self.outputs {
+            if !is_supported_addr_version(out.addr_version) {
+                return Err(WalletError::Msg(format!(
+                    "unsupported output address version {}",
+                    out.addr_version
+                )));
+            }
+            if out.amount < DUST_FLOOR {
+                return Err(WalletError::Msg(format!(
+                    "output amount {} is below dust floor {DUST_FLOOR}",
+                    out.amount
+                )));
+            }
+            total_out = total_out
+                .checked_add(out.amount)
+                .ok_or_else(|| WalletError::Msg("output sum overflow".into()))?;
+        }
+
+        let mut total_in: u64 = 0;
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
+        for inp in &self.spent_inputs {
+            if !is_supported_addr_version(inp.utxo.output.addr_version) {
+                return Err(WalletError::Msg(format!(
+                    "unsupported spent UTXO address version {}",
+                    inp.utxo.output.addr_version
+                )));
+            }
+            total_in = total_in
+                .checked_add(inp.utxo.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            required_addrs.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
+        }
+        if total_in < total_out {
+            return Err(WalletError::Msg(format!(
+                "insufficient input value ({total_in} < {total_out})"
+            )));
+        }
+
+        let mut desc_map: BTreeMap<Hash32, &MultisigDescriptor> = BTreeMap::new();
+        for desc in &self.multisig_descriptors {
+            desc.validate()?;
+            let h = desc.addr_hash()?;
+            if let Some(prev) = desc_map.get(&h) {
+                if *prev != desc {
+                    return Err(WalletError::Msg(
+                        "conflicting multisig descriptors for same address hash".into(),
+                    ));
+                }
+            } else {
+                desc_map.insert(h, desc);
+            }
+        }
+
+        let mut auth_bytes: usize = 0;
+        for &(ver, hash) in &required_addrs {
+            if ver == ADDR_VERSION_SQISIGN_L1 {
+                auth_bytes = auth_bytes.saturating_add(MIN_TX_AUTH_BYTES);
+            } else {
+                let desc = desc_map.get(&hash).ok_or_else(|| {
+                    WalletError::Msg(format!(
+                        "missing multisig descriptor for {}",
+                        format_address(ver, &hash)
+                    ))
+                })?;
+                auth_bytes = auth_bytes.saturating_add(desc.auth_encoded_len());
+            }
+        }
+
+        let unsigned = self.unsigned_tx();
+        let mut enc = Encoder::with_capacity(256);
+        unsigned.encode_body(&mut enc);
+        enc.write_varint(required_addrs.len() as u64);
+        let exact_size = enc.as_slice().len().saturating_add(auth_bytes);
+        if exact_size > MAX_TX_SIZE {
+            return Err(WalletError::Msg(format!(
+                "transaction size {exact_size} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+            )));
+        }
+        Ok(())
+    }
+
     /// Propose a canonical spend from a single `xsl2:` multisig vault, selecting mature UTXOs
     /// largest-first, deduplicating/sorting inputs and outputs, routing change `>= DUST_FLOOR`
     /// back to the multisig address, and enforcing `DUST_FLOOR`, `MAX_TX_IO`, and `MAX_TX_SIZE`.
@@ -1236,66 +1432,17 @@ impl PartialTx {
         multisig_descriptors: Vec<MultisigDescriptor>,
     ) -> Result<Self, WalletError> {
         let mut seen_ops: HashSet<OutPoint> = HashSet::new();
-        let mut deduped: Vec<(OutPoint, Utxo)> = Vec::new();
+        let mut spent_inputs: Vec<PartialInput> = Vec::new();
         for (op, u) in selected_utxos {
             if seen_ops.insert(*op) {
-                deduped.push((*op, u.clone()));
+                spent_inputs.push(PartialInput {
+                    outpoint: *op,
+                    utxo: u.clone(),
+                });
             }
         }
-        if deduped.is_empty() || deduped.len() > MAX_TX_IO {
-            return Err(WalletError::Msg(format!(
-                "input count {} out of range 1..={MAX_TX_IO}",
-                deduped.len()
-            )));
-        }
-        if outputs.is_empty() || outputs.len() > MAX_TX_IO {
-            return Err(WalletError::Msg(format!(
-                "output count {} out of range 1..={MAX_TX_IO}",
-                outputs.len()
-            )));
-        }
-
-        deduped.sort_by_key(|(op, _)| *op);
+        spent_inputs.sort_by_key(|i| i.outpoint);
         outputs.sort();
-
-        let mut total_out: u64 = 0;
-        for out in &outputs {
-            if !is_supported_addr_version(out.addr_version) {
-                return Err(WalletError::Msg(format!(
-                    "unsupported output address version {}",
-                    out.addr_version
-                )));
-            }
-            if out.amount < DUST_FLOOR {
-                return Err(WalletError::Msg(format!(
-                    "output amount {} is below dust floor {DUST_FLOOR}",
-                    out.amount
-                )));
-            }
-            total_out = total_out
-                .checked_add(out.amount)
-                .ok_or_else(|| WalletError::Msg("output sum overflow".into()))?;
-        }
-
-        let mut total_in: u64 = 0;
-        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for (_, u) in &deduped {
-            if !is_supported_addr_version(u.output.addr_version) {
-                return Err(WalletError::Msg(format!(
-                    "unsupported spent UTXO address version {}",
-                    u.output.addr_version
-                )));
-            }
-            total_in = total_in
-                .checked_add(u.output.amount)
-                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
-            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
-        }
-        if total_in < total_out {
-            return Err(WalletError::Msg(format!(
-                "insufficient input value ({total_in} < {total_out})"
-            )));
-        }
 
         let mut desc_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
         for desc in multisig_descriptors {
@@ -1312,54 +1459,21 @@ impl PartialTx {
             }
         }
 
-        // Compute exact finalized transaction size before returning.
-        let inputs: Vec<OutPoint> = deduped.iter().map(|(op, _)| *op).collect();
-        let spent_utxos: Vec<Utxo> = deduped.into_iter().map(|(_, u)| u).collect();
-        let mut auth_bytes: usize = 0;
-        for &(ver, hash) in &required_addrs {
-            if ver == ADDR_VERSION_SQISIGN_L1 {
-                auth_bytes = auth_bytes.saturating_add(MIN_TX_AUTH_BYTES);
-            } else {
-                let desc = desc_map.get(&hash).ok_or_else(|| {
-                    WalletError::Msg(format!(
-                        "missing multisig descriptor for {}",
-                        format_address(ver, &hash)
-                    ))
-                })?;
-                auth_bytes = auth_bytes.saturating_add(desc.auth_encoded_len());
-            }
-        }
-
-        let unsigned = Transaction {
-            coinbase_height: None,
-            inputs: inputs.clone(),
-            outputs: outputs.clone(),
-            auth: Vec::new(),
-        };
-        let mut enc = Encoder::with_capacity(256);
-        unsigned.encode_body(&mut enc);
-        enc.write_varint(required_addrs.len() as u64);
-        let exact_size = enc.as_slice().len().saturating_add(auth_bytes);
-        if exact_size > MAX_TX_SIZE {
-            return Err(WalletError::Msg(format!(
-                "transaction size {exact_size} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
-            )));
-        }
-
-        Ok(Self {
-            inputs,
+        let partial = Self {
+            spent_inputs,
             outputs,
-            spent_utxos,
             multisig_descriptors: desc_map.into_values().collect(),
             signatures: Vec::new(),
-        })
+        };
+        partial.validate()?;
+        Ok(partial)
     }
 
     /// Return the unsigned `Transaction` body corresponding to this `PartialTx`.
     pub fn unsigned_tx(&self) -> Transaction {
         Transaction {
             coinbase_height: None,
-            inputs: self.inputs.clone(),
+            inputs: self.inputs(),
             outputs: self.outputs.clone(),
             auth: Vec::new(),
         }
@@ -1370,19 +1484,18 @@ impl PartialTx {
         self.unsigned_tx().txid()
     }
 
-    /// Reorg-safe sighash bound to `txid` and every spent UTXO.
+    /// Reorg-safe sighash bound to `txid` and every spent UTXO in canonical ascending `OutPoint` order.
     pub fn sighash(&self) -> Result<Hash32, WalletError> {
-        if self.inputs.is_empty() || self.inputs.len() != self.spent_utxos.len() {
-            return Err(WalletError::Msg(
-                "PartialTx inputs and spent_utxos must be non-empty and equal length".into(),
-            ));
-        }
-        Ok(self.unsigned_tx().sighash(&self.spent_utxos))
+        self.validate()?;
+        let spent_utxos = self.spent_utxos();
+        Ok(self.unsigned_tx().sighash(&spent_utxos))
     }
 
     /// Offline-sign this `PartialTx` with every matching SQIsign key in `wallet` (both `xsl1:`
-    /// single-sig inputs and `xsl2:` multisig cosigner keys). Idempotent: already-present
-    /// `(addr_hash, pubkey)` pairs are not duplicated. Returns the number of newly added signatures.
+    /// single-sig inputs and `xsl2:` multisig cosigner keys). Idempotent when a valid signature
+    /// for `(addr_hash, pubkey)` is already present; if an existing entry for that key is stale
+    /// or invalid for `sighash`, it is replaced with a fresh valid signature. Returns the number
+    /// of newly added or refreshed signatures.
     pub fn sign_with_wallet(&mut self, wallet: &Wallet) -> Result<usize, WalletError> {
         let sighash = self.sighash()?;
 
@@ -1399,15 +1512,9 @@ impl PartialTx {
             desc_map.insert(d.addr_hash()?, d.clone());
         }
 
-        let mut existing: HashSet<(String, String)> = self
-            .signatures
-            .iter()
-            .map(|s| (s.addr_hash_hex.to_lowercase(), s.pubkey_hex.to_lowercase()))
-            .collect();
-
         let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for u in &self.spent_utxos {
-            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
+        for inp in &self.spent_inputs {
+            required_addrs.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
         }
 
         let mut added = 0usize;
@@ -1416,8 +1523,12 @@ impl PartialTx {
             if ver == ADDR_VERSION_SQISIGN_L1 {
                 if let Some(rec) = addr_map.get(&addr_hash) {
                     let pk = rec.pubkey_bytes()?;
-                    let pk_hex = hex::encode(pk);
-                    if existing.insert((addr_hex.clone(), pk_hex.clone())) {
+                    if !has_valid_partial_sig(&self.signatures, &addr_hash, &pk, &sighash) {
+                        let pk_hex = hex::encode(pk);
+                        self.signatures.retain(|s| {
+                            !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
+                                && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
+                        });
                         let sk = Zeroizing::new(rec.secret_key_bytes()?);
                         let sig = sign_message(&sk, &sighash)?;
                         self.signatures.push(PartialSig {
@@ -1432,8 +1543,12 @@ impl PartialTx {
                 if let Some(desc) = desc_map.get(&addr_hash) {
                     for pk in &desc.pubkeys {
                         if let Some(rec) = pk_map.get(pk) {
-                            let pk_hex = hex::encode(pk);
-                            if existing.insert((addr_hex.clone(), pk_hex.clone())) {
+                            if !has_valid_partial_sig(&self.signatures, &addr_hash, pk, &sighash) {
+                                let pk_hex = hex::encode(pk);
+                                self.signatures.retain(|s| {
+                                    !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
+                                        && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
+                                });
                                 let sk = Zeroizing::new(rec.secret_key_bytes()?);
                                 let sig = sign_message(&sk, &sighash)?;
                                 self.signatures.push(PartialSig {
@@ -1451,182 +1566,131 @@ impl PartialTx {
         Ok(added)
     }
 
-    /// Merge signatures collected in parallel on another `PartialTx` for the exact same unsigned tx.
-    /// Returns the number of newly merged signatures.
+    /// Merge valid signatures collected in parallel on another `PartialTx` for the exact same
+    /// unsigned tx (replacing any stale/invalid entries for the same `(addr_hash, pubkey)`).
+    /// Returns the number of newly merged valid signatures.
     pub fn merge_signatures(&mut self, other: &PartialTx) -> Result<usize, WalletError> {
-        if self.sighash()? != other.sighash()? || self.txid() != other.txid() {
+        let sighash = self.sighash()?;
+        if sighash != other.sighash()? || self.txid() != other.txid() {
             return Err(WalletError::Msg(
                 "cannot merge signatures from a different PartialTx".into(),
             ));
         }
-        let mut existing: HashSet<(String, String)> = self
-            .signatures
-            .iter()
-            .map(|s| (s.addr_hash_hex.to_lowercase(), s.pubkey_hex.to_lowercase()))
-            .collect();
         let mut added = 0usize;
-        for sig in &other.signatures {
-            let key = (
-                sig.addr_hash_hex.to_lowercase(),
-                sig.pubkey_hex.to_lowercase(),
-            );
-            if existing.insert(key) {
-                self.signatures.push(sig.clone());
-                added += 1;
+        for ps in &other.signatures {
+            let Some((ah, pk, sig)) = decode_partial_sig(ps) else {
+                continue;
+            };
+            if verify_signature(&pk, &sighash, &sig).is_err() {
+                continue;
             }
+            if has_valid_partial_sig(&self.signatures, &ah, &pk, &sighash) {
+                continue;
+            }
+            let addr_hex = hex::encode(ah);
+            let pk_hex = hex::encode(pk);
+            self.signatures.retain(|s| {
+                !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
+                    && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
+            });
+            self.signatures.push(ps.clone());
+            added += 1;
         }
         Ok(added)
     }
 
-    /// Return `(formatted_address, collected_valid_or_matching_count, required_threshold)` for
+    /// Return `(formatted_address, valid_distinct_signature_count, required_threshold)` for
     /// each unique address spent by this `PartialTx`.
     pub fn signature_progress(&self) -> Result<Vec<(String, usize, usize)>, WalletError> {
+        let sighash = self.sighash()?;
         let mut desc_map: BTreeMap<Hash32, &MultisigDescriptor> = BTreeMap::new();
         for d in &self.multisig_descriptors {
             d.validate()?;
             desc_map.insert(d.addr_hash()?, d);
         }
         let mut required: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for u in &self.spent_utxos {
-            required.insert((u.output.addr_version, u.output.addr_hash));
+        for inp in &self.spent_inputs {
+            required.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
         }
+        let parsed_sigs: Vec<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> = self
+            .signatures
+            .iter()
+            .filter_map(decode_partial_sig)
+            .collect();
         let mut out = Vec::with_capacity(required.len());
         for (ver, hash) in required {
-            let hash_hex = hex::encode(hash);
-            let mut distinct_pks: HashSet<String> = HashSet::new();
-            for s in &self.signatures {
-                if s.addr_hash_hex.eq_ignore_ascii_case(&hash_hex) {
-                    distinct_pks.insert(s.pubkey_hex.to_lowercase());
-                }
-            }
-            let needed = if ver == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
-                desc_map
-                    .get(&hash)
-                    .map(|d| d.threshold as usize)
-                    .unwrap_or(0)
+            if ver == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                let mut valid_idxs: BTreeSet<u8> = BTreeSet::new();
+                let needed = if let Some(desc) = desc_map.get(&hash) {
+                    for &(ah, pk, sig) in &parsed_sigs {
+                        if ah != hash {
+                            continue;
+                        }
+                        if let Ok(pos) = desc.pubkeys.binary_search(&pk) {
+                            let idx = pos as u8;
+                            if !valid_idxs.contains(&idx)
+                                && verify_signature(&pk, &sighash, &sig).is_ok()
+                            {
+                                valid_idxs.insert(idx);
+                            }
+                        }
+                    }
+                    desc.threshold as usize
+                } else {
+                    0
+                };
+                out.push((format_address(ver, &hash), valid_idxs.len(), needed));
             } else {
-                1
-            };
-            out.push((format_address(ver, &hash), distinct_pks.len(), needed));
+                let has_valid = parsed_sigs.iter().any(|&(ah, pk, sig)| {
+                    ah == hash
+                        && address_hash_from_pubkey(&pk) == hash
+                        && verify_signature(&pk, &sighash, &sig).is_ok()
+                });
+                out.push((format_address(ver, &hash), usize::from(has_valid), 1));
+            }
         }
         Ok(out)
     }
 
-    /// Verify all collected SQIsign signatures against the sighash, construct canonical
-    /// `TxAuth` entries (sorted strictly ascending by `(addr_version, addr_hash)` with strictly
-    /// ascending multisig `signer_idx`), and return the ready-to-broadcast `Transaction`.
+    /// Verify collected SQIsign signatures against the sighash, construct canonical `TxAuth`
+    /// entries (sorted strictly ascending by `(addr_version, addr_hash)` with strictly ascending
+    /// multisig `signer_idx`), and return the ready-to-broadcast `Transaction`.
+    ///
+    /// Malformed, stale, or invalid candidate signatures are skipped rather than aborting
+    /// finalization, so `finalize` succeeds whenever `threshold` (or `1` for `xsl1:`) distinct
+    /// valid signatures are present.
     pub fn finalize(&self) -> Result<Transaction, WalletError> {
-        if self.inputs.is_empty() || self.inputs.len() > MAX_TX_IO {
-            return Err(WalletError::Msg("invalid input count in PartialTx".into()));
-        }
-        if self.inputs.len() != self.spent_utxos.len() {
-            return Err(WalletError::Msg(
-                "PartialTx inputs and spent_utxos length mismatch".into(),
-            ));
-        }
-        if self.outputs.is_empty() || self.outputs.len() > MAX_TX_IO {
-            return Err(WalletError::Msg("invalid output count in PartialTx".into()));
-        }
-        for w in self.inputs.windows(2) {
-            if w[0] >= w[1] {
-                return Err(WalletError::Msg(
-                    "PartialTx inputs must be strictly sorted ascending".into(),
-                ));
-            }
-        }
-        for w in self.outputs.windows(2) {
-            if w[0] > w[1] {
-                return Err(WalletError::Msg(
-                    "PartialTx outputs must be canonically sorted".into(),
-                ));
-            }
-        }
-        let mut total_out: u64 = 0;
-        for out in &self.outputs {
-            if !is_supported_addr_version(out.addr_version) {
-                return Err(WalletError::Msg(format!(
-                    "unsupported output address version {}",
-                    out.addr_version
-                )));
-            }
-            if out.amount < DUST_FLOOR {
-                return Err(WalletError::Msg(format!(
-                    "output amount {} below dust floor {DUST_FLOOR}",
-                    out.amount
-                )));
-            }
-            total_out = total_out
-                .checked_add(out.amount)
-                .ok_or_else(|| WalletError::Msg("output sum overflow".into()))?;
-        }
+        let sighash = self.sighash()?;
 
-        let mut total_in: u64 = 0;
         let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for u in &self.spent_utxos {
-            if !is_supported_addr_version(u.output.addr_version) {
-                return Err(WalletError::Msg(format!(
-                    "unsupported spent UTXO address version {}",
-                    u.output.addr_version
-                )));
-            }
-            total_in = total_in
-                .checked_add(u.output.amount)
-                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
-            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
-        }
-        if total_in < total_out {
-            return Err(WalletError::Msg(format!(
-                "insufficient input value ({total_in} < {total_out})"
-            )));
+        for inp in &self.spent_inputs {
+            required_addrs.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
         }
 
         let mut desc_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
         for desc in &self.multisig_descriptors {
             desc.validate()?;
-            let h = desc.addr_hash()?;
-            if let Some(prev) = desc_map.get(&h) {
-                if prev != desc {
-                    return Err(WalletError::Msg(
-                        "conflicting multisig descriptors for same address hash".into(),
-                    ));
-                }
-            } else {
-                desc_map.insert(h, desc.clone());
-            }
+            desc_map.insert(desc.addr_hash()?, desc.clone());
         }
 
-        // Decode all attached partial signatures.
-        let mut parsed_sigs: Vec<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> =
-            Vec::with_capacity(self.signatures.len());
-        for ps in &self.signatures {
-            let ah: Hash32 = hex::decode(ps.addr_hash_hex.trim())
-                .map_err(|e| WalletError::Msg(format!("bad partial sig addr_hash hex: {e}")))?
-                .try_into()
-                .map_err(|_| WalletError::Msg("partial sig addr_hash must be 32 bytes".into()))?;
-            let pk: [u8; PK_LEN] = hex::decode(ps.pubkey_hex.trim())
-                .map_err(|e| WalletError::Msg(format!("bad partial sig pubkey hex: {e}")))?
-                .try_into()
-                .map_err(|_| {
-                    WalletError::Msg(format!("partial sig pubkey must be {PK_LEN} bytes"))
-                })?;
-            let sig: [u8; SIG_LEN] = hex::decode(ps.sig_hex.trim())
-                .map_err(|e| WalletError::Msg(format!("bad partial sig hex: {e}")))?
-                .try_into()
-                .map_err(|_| {
-                    WalletError::Msg(format!("partial sig must be {SIG_LEN} bytes"))
-                })?;
-            parsed_sigs.push((ah, pk, sig));
-        }
+        // Decode candidate signatures, ignoring malformed/corrupt entries so a poisoned
+        // cosigner entry cannot block finalization when valid threshold signatures exist.
+        let parsed_sigs: Vec<(Hash32, [u8; PK_LEN], [u8; SIG_LEN])> = self
+            .signatures
+            .iter()
+            .filter_map(decode_partial_sig)
+            .collect();
 
-        let sighash = self.sighash()?;
         let mut auth: Vec<TxAuth> = Vec::with_capacity(required_addrs.len());
 
         for (ver, addr_hash) in required_addrs {
             if ver == ADDR_VERSION_SQISIGN_L1 {
                 let mut found: Option<([u8; PK_LEN], [u8; SIG_LEN])> = None;
                 for &(ah, pk, sig) in &parsed_sigs {
-                    if ah == addr_hash && address_hash_from_pubkey(&pk) == addr_hash {
-                        verify_signature(&pk, &sighash, &sig)?;
+                    if ah == addr_hash
+                        && address_hash_from_pubkey(&pk) == addr_hash
+                        && verify_signature(&pk, &sighash, &sig).is_ok()
+                    {
                         found = Some((pk, sig));
                         break;
                     }
@@ -1651,14 +1715,19 @@ impl PartialTx {
                         continue;
                     }
                     if let Ok(pos) = desc.pubkeys.binary_search(&pk) {
-                        verify_signature(&pk, &sighash, &sig)?;
-                        valid_by_idx.entry(pos as u8).or_insert(sig);
+                        let idx = pos as u8;
+                        if valid_by_idx.contains_key(&idx) {
+                            continue;
+                        }
+                        if verify_signature(&pk, &sighash, &sig).is_ok() {
+                            valid_by_idx.insert(idx, sig);
+                        }
                     }
                 }
                 let need = desc.threshold as usize;
                 if valid_by_idx.len() < need {
                     return Err(WalletError::Msg(format!(
-                        "insufficient multisig signatures for {}: have {}, need {need}",
+                        "insufficient valid multisig signatures for {}: have {}, need {need}",
                         format_address(ver, &addr_hash),
                         valid_by_idx.len()
                     )));
@@ -1670,7 +1739,7 @@ impl PartialTx {
 
         let tx = Transaction {
             coinbase_height: None,
-            inputs: self.inputs.clone(),
+            inputs: self.inputs(),
             outputs: self.outputs.clone(),
             auth,
         };
@@ -1689,10 +1758,11 @@ impl PartialTx {
         write_file_atomic_0600(path, &json)
     }
 
-    /// Load a `PartialTx` JSON file from disk.
+    /// Load and validate a `PartialTx` JSON file from disk.
     pub fn load(path: &Path) -> Result<Self, WalletError> {
         let data = fs::read_to_string(path)?;
         let partial: Self = serde_json::from_str(&data)?;
+        partial.validate()?;
         Ok(partial)
     }
 }
@@ -2254,7 +2324,8 @@ mod tests {
             100_000,
         )
         .expect("propose multisig spend");
-        assert_eq!(partial.inputs, vec![ms_op]);
+        assert_eq!(partial.inputs(), vec![ms_op]);
+        assert_eq!(partial.spent_inputs.len(), 1);
         assert_eq!(partial.outputs.len(), 2);
         assert!(partial
             .outputs
@@ -2309,5 +2380,276 @@ mod tests {
         // Wire roundtrip of finalized multisig tx.
         let raw = final_tx.to_bytes();
         assert_eq!(Transaction::from_bytes(&raw).unwrap(), final_tx);
+    }
+
+    #[test]
+    fn partial_tx_paired_inputs_rejects_reordered_or_unpaired_json() {
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (w3, _) = Wallet::create_new();
+        let desc = MultisigDescriptor::new(
+            2,
+            vec![
+                w1.keys[0].pubkey_bytes().unwrap(),
+                w2.keys[0].pubkey_bytes().unwrap(),
+                w3.keys[0].pubkey_bytes().unwrap(),
+            ],
+        )
+        .unwrap();
+        let ms_hash = desc.addr_hash().unwrap();
+
+        let op_a = OutPoint {
+            height: 2,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op_b = OutPoint {
+            height: 5,
+            tx_index: 1,
+            out_index: 0,
+        };
+        let utxo_a = Utxo {
+            txid: [0x11; 32],
+            output: Output::new_v2(ms_hash, 40_000_000),
+            is_coinbase: false,
+        };
+        let utxo_b = Utxo {
+            txid: [0x22; 32],
+            output: Output::new_v2(ms_hash, 50_000_000),
+            is_coinbase: false,
+        };
+
+        // Pass inputs in reverse order; PartialTx must bind each OutPoint to its exact Utxo in
+        // strictly ascending OutPoint order.
+        let partial = PartialTx::propose(
+            desc.clone(),
+            &[(op_b, utxo_b.clone()), (op_a, utxo_a.clone())],
+            ADDR_VERSION_SQISIGN_L1,
+            [0xAB; 32],
+            70_000_000,
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(partial.spent_inputs.len(), 2);
+        assert_eq!(partial.spent_inputs[0].outpoint, op_a);
+        assert_eq!(partial.spent_inputs[0].utxo, utxo_a);
+        assert_eq!(partial.spent_inputs[1].outpoint, op_b);
+        assert_eq!(partial.spent_inputs[1].utxo, utxo_b);
+        assert_eq!(partial.inputs(), vec![op_a, op_b]);
+        assert_eq!(partial.spent_utxos(), vec![utxo_a.clone(), utxo_b.clone()]);
+        assert_eq!(
+            partial.sighash().unwrap(),
+            partial.unsigned_tx().sighash(&[utxo_a.clone(), utxo_b.clone()])
+        );
+
+        // Reordering `spent_inputs` in memory or on disk MUST be rejected by validate/sighash/sign/finalize/load.
+        let mut reordered = partial.clone();
+        reordered.spent_inputs.swap(0, 1);
+        assert!(reordered.validate().is_err());
+        assert!(reordered.sighash().is_err());
+        assert!(reordered.sign_with_wallet(&w1).is_err());
+        assert!(reordered.finalize().is_err());
+
+        let path = temp_wallet_path("reordered_partial");
+        reordered.save(&path).unwrap();
+        assert!(PartialTx::load(&path).is_err());
+
+        // Duplicate outpoint MUST be rejected on load/sighash/finalize.
+        let mut dup = partial.clone();
+        dup.spent_inputs[1].outpoint = dup.spent_inputs[0].outpoint;
+        assert!(dup.validate().is_err());
+        assert!(dup.sighash().is_err());
+        dup.save(&path).unwrap();
+        assert!(PartialTx::load(&path).is_err());
+
+        // Legacy/tampered JSON with separate unpaired `inputs` and `spent_utxos` arrays MUST be rejected.
+        let legacy_unpaired = serde_json::json!({
+            "inputs": [op_a, op_b],
+            "outputs": partial.outputs,
+            "spent_utxos": [utxo_b, utxo_a],
+            "multisig_descriptors": partial.multisig_descriptors,
+            "signatures": []
+        });
+        fs::write(&path, serde_json::to_string_pretty(&legacy_unpaired).unwrap()).unwrap();
+        assert!(PartialTx::load(&path).is_err());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn partial_tx_tolerates_stale_invalid_sigs_and_replaces_on_resign() {
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (w3, _) = Wallet::create_new();
+        let (alice, _) = Wallet::create_new();
+        let alice_hash = alice.keys[0].addr_hash().unwrap();
+
+        let desc = MultisigDescriptor::new(
+            2,
+            vec![
+                w1.keys[0].pubkey_bytes().unwrap(),
+                w2.keys[0].pubkey_bytes().unwrap(),
+                w3.keys[0].pubkey_bytes().unwrap(),
+            ],
+        )
+        .unwrap();
+        let ms_hash = desc.addr_hash().unwrap();
+
+        let op_v1 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op_v2 = OutPoint {
+            height: 2,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let u_v1 = make_utxo(alice_hash, 50_000_000, 1);
+        let u_v2 = Utxo {
+            txid: [0x22; 32],
+            output: Output::new_v2(ms_hash, 50_000_000),
+            is_coinbase: false,
+        };
+
+        let mut partial = PartialTx::new_custom(
+            &[(op_v1, u_v1), (op_v2, u_v2)],
+            vec![Output::new_v1([0xCC; 32], 99_900_000)],
+            vec![desc.clone()],
+        )
+        .unwrap();
+
+        // Inject poisoned/stale signatures BEFORE any valid signatures:
+        // 1. Corrupt hex / wrong length entry
+        // 2. Stale invalid sig for Alice (v1)
+        // 3. Stale invalid sig for Cosigner 3 (v2)
+        // 4. Stale invalid sig for Cosigner 1 (v2) — will later be replaced by sign_with_wallet(&w1)
+        partial.signatures.push(PartialSig {
+            addr_hash_hex: "not-hex".into(),
+            pubkey_hex: "zz".into(),
+            sig_hex: "00".into(),
+        });
+        partial.signatures.push(PartialSig {
+            addr_hash_hex: hex::encode(alice_hash),
+            pubkey_hex: alice.keys[0].pubkey_hex.clone(),
+            sig_hex: hex::encode([0xAAu8; SIG_LEN]),
+        });
+        partial.signatures.push(PartialSig {
+            addr_hash_hex: hex::encode(ms_hash),
+            pubkey_hex: w3.keys[0].pubkey_hex.clone(),
+            sig_hex: hex::encode([0xBBu8; SIG_LEN]),
+        });
+        partial.signatures.push(PartialSig {
+            addr_hash_hex: hex::encode(ms_hash),
+            pubkey_hex: w1.keys[0].pubkey_hex.clone(),
+            sig_hex: hex::encode([0xCCu8; SIG_LEN]),
+        });
+
+        // Progress reports 0 valid sigs despite stale entries being present.
+        let prog0 = partial.signature_progress().unwrap();
+        assert!(prog0.iter().all(|(_, have, _)| *have == 0));
+        assert!(partial.finalize().is_err());
+
+        // Re-signing with Alice replaces her stale invalid v1 signature!
+        assert_eq!(partial.sign_with_wallet(&alice).unwrap(), 1);
+        assert_eq!(
+            partial.sign_with_wallet(&alice).unwrap(),
+            0,
+            "second sign with valid sig must be idempotent"
+        );
+
+        // Re-signing with w1 replaces w1's stale invalid v2 signature!
+        assert_eq!(partial.sign_with_wallet(&w1).unwrap(), 1);
+        assert_eq!(partial.sign_with_wallet(&w1).unwrap(), 0);
+        // Still only 1/2 valid for multisig (w3's entry is still invalid).
+        assert!(partial.finalize().is_err());
+
+        // w2 adds the 2nd valid multisig signature. Even though w3's poisoned signature AND
+        // the malformed hex entry are still in `partial.signatures`, finalize MUST succeed!
+        assert_eq!(partial.sign_with_wallet(&w2).unwrap(), 1);
+        let final_tx = partial
+            .finalize()
+            .expect("finalize must ignore poisoned cosigner3 & malformed sigs when 2-of-3 valid exist");
+        assert_eq!(final_tx.auth.len(), 2);
+
+        // Verify all produced auth signatures against the sighash.
+        let sh = partial.sighash().unwrap();
+        for a in &final_tx.auth {
+            match a {
+                TxAuth::SingleSig { pubkey, sig } => {
+                    verify_signature(pubkey, &sh, sig).expect("valid v1 sig");
+                }
+                TxAuth::Multisig { pubkeys, sigs, .. } => {
+                    assert_eq!(sigs.len(), 2);
+                    for (idx, sig) in sigs {
+                        verify_signature(&pubkeys[*idx as usize], &sh, sig)
+                            .expect("valid v2 multisig sig");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wallet_load_rejects_corrupt_key_records() {
+        let (wallet, _) = Wallet::create_new();
+        let path = temp_wallet_path("corrupt_keys");
+
+        // 1. Wrong pubkey length (not 83 bytes).
+        let mut bad_pk_len = wallet.clone();
+        bad_pk_len.keys[0].pubkey_hex = "aa".repeat(32);
+        bad_pk_len.save(&path).unwrap();
+        assert!(Wallet::load(&path, None).is_err());
+
+        // 2. addr_hash_hex does not match pubkey_hex.
+        let mut bad_hash = wallet.clone();
+        bad_hash.keys[0].addr_hash_hex = "ff".repeat(32);
+        bad_hash.save(&path).unwrap();
+        assert!(Wallet::load(&path, None).is_err());
+
+        // 3. address string does not match format_address(1, &addr_hash).
+        let mut bad_addr = wallet.clone();
+        bad_addr.keys[0].address = format!("xsl1:{}", "00".repeat(32));
+        bad_addr.save(&path).unwrap();
+        assert!(Wallet::load(&path, None).is_err());
+
+        // 4. Corrupt secret_key_hex (non-hex).
+        let mut bad_sk = wallet.clone();
+        bad_sk.keys[0].secret_key_hex = "not-valid-hex!".into();
+        bad_sk.save(&path).unwrap();
+        assert!(Wallet::load(&path, None).is_err());
+
+        // Control: unmodified wallet loads cleanly.
+        wallet.save(&path).unwrap();
+        assert!(Wallet::load(&path, None).is_ok());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn try_next_address_returns_err_at_u32_max_without_panicking() {
+        let (mut wallet, _) = Wallet::create_new();
+        let addr0 = wallet.keys[0].addr_hash().unwrap();
+        wallet.next_index = u32::MAX;
+        let keys_before = wallet.keys.len();
+
+        let err = wallet
+            .try_next_address()
+            .expect_err("next_index == u32::MAX must return Err, not panic");
+        assert!(err.to_string().contains("overflow"));
+        assert_eq!(wallet.next_index, u32::MAX);
+        assert_eq!(wallet.keys.len(), keys_before);
+
+        // Spending with change >= DUST_FLOOR at next_index == u32::MAX also returns Err cleanly.
+        let op = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let utxo = make_utxo(addr0, GRAINS_PER_SCRUPLE, 1);
+        let spend_err = wallet
+            .build_and_sign_tx(&[(op, utxo)], [0xEE; 32], 40_000_000, 100_000)
+            .expect_err("change derivation at u32::MAX must return Err");
+        assert!(spend_err.to_string().contains("overflow"));
     }
 }
