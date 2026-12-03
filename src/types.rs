@@ -1,8 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{CodecError, CodecResult, Decoder, Encoder};
-use crate::crypto::{address_hash_from_pubkey, blake3_domain, merkle_root, Hash32, PK_LEN, SIG_LEN};
-use crate::params::{ADDR_VERSION_SQISIGN_L1, MAX_TX_IO};
+use crate::crypto::{
+    address_hash_from_pubkey, blake3_domain, merkle_root, multisig_address_hash, Hash32, PK_LEN,
+    SIG_LEN,
+};
+use crate::params::{
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1, MAX_MULTISIG_KEYS, MAX_TX_IO,
+};
 
 /// Compact UTXO pointer: `(block_height, tx_index, out_index)` instead of 36-byte `(txid, vout)`.
 /// Encodes to ~3-5 bytes on-chain.
@@ -41,12 +46,20 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn new_v1(addr_hash: Hash32, amount: u64) -> Self {
+    pub fn new(addr_version: u8, addr_hash: Hash32, amount: u64) -> Self {
         Self {
-            addr_version: ADDR_VERSION_SQISIGN_L1,
+            addr_version,
             addr_hash,
             amount,
         }
+    }
+
+    pub fn new_v1(addr_hash: Hash32, amount: u64) -> Self {
+        Self::new(ADDR_VERSION_SQISIGN_L1, addr_hash, amount)
+    }
+
+    pub fn new_v2(addr_hash: Hash32, amount: u64) -> Self {
+        Self::new(ADDR_VERSION_MULTISIG_SQISIGN_L1, addr_hash, amount)
     }
 
     pub fn encode(&self, enc: &mut Encoder) {
@@ -67,27 +80,240 @@ impl Output {
     }
 }
 
-/// Deduplicated authorization entry: one `(pubkey, compressed_sig)` per unique address spent.
+/// Minimum serialized size of any canonical `TxAuth` entry (`SingleSig`: 1 B tag + 83 B pk + 176 B sig = 260 B).
+pub const MIN_TX_AUTH_BYTES: usize = 1 + PK_LEN + SIG_LEN;
+
+/// Tagged, deduplicated authorization entry: one entry per unique `(addr_version, addr_hash)` spent.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TxAuth {
-    pub pubkey: [u8; PK_LEN],
-    pub sig: [u8; SIG_LEN],
+pub enum TxAuth {
+    /// Version 1 single-key SQIsign Level 1 authorization (wire tag `1`, fixed 260 B).
+    SingleSig {
+        pubkey: [u8; PK_LEN],
+        sig: [u8; SIG_LEN],
+    },
+    /// Version 2 native M-of-N SQIsign Level 1 multisig authorization (wire tag `2`).
+    Multisig {
+        threshold: u8,
+        pubkeys: Vec<[u8; PK_LEN]>,
+        sigs: Vec<(u8, [u8; SIG_LEN])>,
+    },
 }
 
 impl TxAuth {
+    pub fn single_sig(pubkey: [u8; PK_LEN], sig: [u8; SIG_LEN]) -> Self {
+        Self::SingleSig { pubkey, sig }
+    }
+
+    pub fn multisig(
+        threshold: u8,
+        pubkeys: Vec<[u8; PK_LEN]>,
+        sigs: Vec<(u8, [u8; SIG_LEN])>,
+    ) -> Self {
+        Self::Multisig {
+            threshold,
+            pubkeys,
+            sigs,
+        }
+    }
+
+    pub fn addr_version(&self) -> u8 {
+        match self {
+            Self::SingleSig { .. } => ADDR_VERSION_SQISIGN_L1,
+            Self::Multisig { .. } => ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        }
+    }
+
+    /// Derive the 32-byte address commitment hash for this authorization entry.
     pub fn addr_hash(&self) -> Hash32 {
-        address_hash_from_pubkey(&self.pubkey)
+        match self {
+            Self::SingleSig { pubkey, .. } => address_hash_from_pubkey(pubkey),
+            Self::Multisig {
+                threshold, pubkeys, ..
+            } => {
+                if let Ok(h) = multisig_address_hash(*threshold, pubkeys) {
+                    h
+                } else {
+                    // Non-panicking fallback for unvalidated in-memory structs; consensus always
+                    // validates via `validate_structure()` before trusting `addr_hash()`.
+                    let mut data = Vec::with_capacity(2 + pubkeys.len() * PK_LEN);
+                    data.push(*threshold);
+                    data.push(u8::try_from(pubkeys.len()).unwrap_or(u8::MAX));
+                    for pk in pubkeys {
+                        data.extend_from_slice(pk);
+                    }
+                    blake3_domain(b"scruple-addr-v2", &data)
+                }
+            }
+        }
+    }
+
+    /// Validate all structural & canonical-ordering invariants on this `TxAuth` entry.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        match self {
+            Self::SingleSig { .. } => Ok(()),
+            Self::Multisig {
+                threshold,
+                pubkeys,
+                sigs,
+            } => {
+                if pubkeys.is_empty() || pubkeys.len() > MAX_MULTISIG_KEYS {
+                    return Err(format!(
+                        "multisig key count {} out of range 1..={MAX_MULTISIG_KEYS}",
+                        pubkeys.len()
+                    ));
+                }
+                if *threshold == 0 || (*threshold as usize) > pubkeys.len() {
+                    return Err(format!(
+                        "multisig threshold {threshold} out of range 1..={}",
+                        pubkeys.len()
+                    ));
+                }
+                for w in pubkeys.windows(2) {
+                    if w[0] >= w[1] {
+                        return Err(
+                            "multisig pubkeys must be strictly sorted ascending without duplicates"
+                                .into(),
+                        );
+                    }
+                }
+                if sigs.len() != *threshold as usize {
+                    return Err(format!(
+                        "multisig signature count {} != threshold {threshold}",
+                        sigs.len()
+                    ));
+                }
+                let n = pubkeys.len() as u8;
+                for (i, (signer_idx, _)) in sigs.iter().enumerate() {
+                    if *signer_idx >= n {
+                        return Err(format!(
+                            "multisig signer index {signer_idx} >= key count {n}"
+                        ));
+                    }
+                    if i > 0 && sigs[i - 1].0 >= *signer_idx {
+                        return Err(
+                            "multisig signer indices must be strictly sorted ascending without duplicates"
+                                .into(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Exact serialized wire length of this `TxAuth` entry in bytes.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::SingleSig { .. } => MIN_TX_AUTH_BYTES,
+            Self::Multisig { pubkeys, sigs, .. } => {
+                1 + 1 + 1 + pubkeys.len() * PK_LEN + 1 + sigs.len() * (1 + SIG_LEN)
+            }
+        }
     }
 
     pub fn encode(&self, enc: &mut Encoder) {
-        enc.write_bytes(&self.pubkey);
-        enc.write_bytes(&self.sig);
+        match self {
+            Self::SingleSig { pubkey, sig } => {
+                enc.write_u8(ADDR_VERSION_SQISIGN_L1);
+                enc.write_bytes(pubkey);
+                enc.write_bytes(sig);
+            }
+            Self::Multisig {
+                threshold,
+                pubkeys,
+                sigs,
+            } => {
+                enc.write_u8(ADDR_VERSION_MULTISIG_SQISIGN_L1);
+                enc.write_u8(*threshold);
+                enc.write_u8(u8::try_from(pubkeys.len()).unwrap_or(u8::MAX));
+                for pk in pubkeys {
+                    enc.write_bytes(pk);
+                }
+                enc.write_u8(u8::try_from(sigs.len()).unwrap_or(u8::MAX));
+                for (signer_idx, sig) in sigs {
+                    enc.write_u8(*signer_idx);
+                    enc.write_bytes(sig);
+                }
+            }
+        }
     }
 
     pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
-        let pubkey = dec.read_array::<PK_LEN>()?;
-        let sig = dec.read_array::<SIG_LEN>()?;
-        Ok(Self { pubkey, sig })
+        let tag = dec.read_u8()?;
+        match tag {
+            ADDR_VERSION_SQISIGN_L1 => {
+                let pubkey = dec.read_array::<PK_LEN>()?;
+                let sig = dec.read_array::<SIG_LEN>()?;
+                Ok(Self::SingleSig { pubkey, sig })
+            }
+            ADDR_VERSION_MULTISIG_SQISIGN_L1 => {
+                let threshold = dec.read_u8()?;
+                let n = dec.read_u8()?;
+                if threshold == 0 {
+                    return Err(CodecError::OutOfBounds(
+                        "multisig threshold cannot be 0".into(),
+                    ));
+                }
+                if n == 0 || (n as usize) > MAX_MULTISIG_KEYS {
+                    return Err(CodecError::OutOfBounds(format!(
+                        "multisig key count {n} out of range 1..={MAX_MULTISIG_KEYS}"
+                    )));
+                }
+                if threshold > n {
+                    return Err(CodecError::OutOfBounds(format!(
+                        "multisig threshold {threshold} exceeds key count {n}"
+                    )));
+                }
+                // Check remaining bytes before allocating pubkey or signature vectors.
+                let min_needed = (n as usize) * PK_LEN + 1 + (threshold as usize) * (1 + SIG_LEN);
+                if dec.remaining() < min_needed {
+                    return Err(CodecError::UnexpectedEof);
+                }
+                let mut pubkeys = Vec::with_capacity(n as usize);
+                for i in 0..(n as usize) {
+                    let pk = dec.read_array::<PK_LEN>()?;
+                    if i > 0 && pubkeys[i - 1] >= pk {
+                        return Err(CodecError::OutOfBounds(
+                            "multisig pubkeys must be strictly sorted ascending".into(),
+                        ));
+                    }
+                    pubkeys.push(pk);
+                }
+                let m = dec.read_u8()?;
+                if m != threshold {
+                    return Err(CodecError::OutOfBounds(format!(
+                        "multisig signature count {m} != threshold {threshold}"
+                    )));
+                }
+                if dec.remaining() < (m as usize) * (1 + SIG_LEN) {
+                    return Err(CodecError::UnexpectedEof);
+                }
+                let mut sigs: Vec<(u8, [u8; SIG_LEN])> = Vec::with_capacity(m as usize);
+                for i in 0..(m as usize) {
+                    let signer_idx = dec.read_u8()?;
+                    if signer_idx >= n {
+                        return Err(CodecError::OutOfBounds(format!(
+                            "multisig signer index {signer_idx} >= key count {n}"
+                        )));
+                    }
+                    if i > 0 && sigs[i - 1].0 >= signer_idx {
+                        return Err(CodecError::OutOfBounds(
+                            "multisig signer indices must be strictly sorted ascending".into(),
+                        ));
+                    }
+                    let sig = dec.read_array::<SIG_LEN>()?;
+                    sigs.push((signer_idx, sig));
+                }
+                Ok(Self::Multisig {
+                    threshold,
+                    pubkeys,
+                    sigs,
+                })
+            }
+            _ => Err(CodecError::OutOfBounds(format!(
+                "unsupported TxAuth tag {tag}"
+            ))),
+        }
     }
 }
 
@@ -120,10 +346,19 @@ impl Transaction {
     }
 
     pub fn new_coinbase(height: u64, reward_addr: Hash32, amount: u64) -> Self {
+        Self::new_coinbase_to(height, ADDR_VERSION_SQISIGN_L1, reward_addr, amount)
+    }
+
+    pub fn new_coinbase_to(
+        height: u64,
+        reward_version: u8,
+        reward_addr: Hash32,
+        amount: u64,
+    ) -> Self {
         Self {
             coinbase_height: Some(height),
             inputs: Vec::new(),
-            outputs: vec![Output::new_v1(reward_addr, amount)],
+            outputs: vec![Output::new(reward_version, reward_addr, amount)],
             auth: Vec::new(),
         }
     }
@@ -198,7 +433,7 @@ impl Transaction {
             Vec::new()
         } else {
             let auth_len = dec.read_varint_usize(MAX_TX_IO)?;
-            let mut auth = Vec::with_capacity(auth_len.min(dec.remaining() / (PK_LEN + SIG_LEN)));
+            let mut auth = Vec::with_capacity(auth_len.min(dec.remaining() / MIN_TX_AUTH_BYTES));
             for _ in 0..auth_len {
                 auth.push(TxAuth::decode(dec)?);
             }
@@ -372,5 +607,124 @@ mod tests {
             Block::from_bytes(benc.as_slice()),
             Err(CodecError::UnexpectedEof)
         ));
+    }
+
+    #[test]
+    fn tx_auth_tagged_wire_roundtrip_and_strict_canonical_decode() {
+        // 1. SingleSig wire tag = 1, exact 260 bytes.
+        let ss = TxAuth::single_sig([0x11u8; PK_LEN], [0x22u8; SIG_LEN]);
+        let mut enc = Encoder::new();
+        ss.encode(&mut enc);
+        assert_eq!(enc.as_slice().len(), 260);
+        assert_eq!(enc.as_slice()[0], ADDR_VERSION_SQISIGN_L1);
+        assert_eq!(ss.encoded_len(), 260);
+        assert_eq!(ss.addr_version(), ADDR_VERSION_SQISIGN_L1);
+        let mut dec = Decoder::new(enc.as_slice());
+        assert_eq!(TxAuth::decode(&mut dec).unwrap(), ss);
+        dec.ensure_eof().unwrap();
+
+        // 2. Multisig (2-of-3) wire tag = 2, exact 4 + 3*83 + 2*177 = 607 bytes.
+        let pks = vec![[0x10u8; PK_LEN], [0x20u8; PK_LEN], [0x30u8; PK_LEN]];
+        let sigs = vec![(0u8, [0xAAu8; SIG_LEN]), (2u8, [0xBBu8; SIG_LEN])];
+        let ms = TxAuth::multisig(2, pks.clone(), sigs.clone());
+        let mut menc = Encoder::new();
+        ms.encode(&mut menc);
+        assert_eq!(menc.as_slice().len(), 4 + 3 * PK_LEN + 2 * (1 + SIG_LEN));
+        assert_eq!(menc.as_slice().len(), ms.encoded_len());
+        assert_eq!(menc.as_slice()[0], ADDR_VERSION_MULTISIG_SQISIGN_L1);
+        assert_eq!(ms.addr_version(), ADDR_VERSION_MULTISIG_SQISIGN_L1);
+        assert_eq!(ms.addr_hash(), multisig_address_hash(2, &pks).unwrap());
+        ms.validate_structure().unwrap();
+        let mut mdec = Decoder::new(menc.as_slice());
+        assert_eq!(TxAuth::decode(&mut mdec).unwrap(), ms);
+        mdec.ensure_eof().unwrap();
+
+        // 3. Unknown tag rejected.
+        let bad_tag = [3u8; 260];
+        assert!(matches!(
+            TxAuth::decode(&mut Decoder::new(&bad_tag)),
+            Err(CodecError::OutOfBounds(_))
+        ));
+        let zero_tag = [0u8; 260];
+        assert!(matches!(
+            TxAuth::decode(&mut Decoder::new(&zero_tag)),
+            Err(CodecError::OutOfBounds(_))
+        ));
+
+        // 4. threshold == 0, n == 0, n > MAX_MULTISIG_KEYS, threshold > n rejected.
+        for bad_hdr in [
+            [2u8, 0, 2],
+            [2u8, 1, 0],
+            [2u8, 1, (MAX_MULTISIG_KEYS as u8) + 1],
+            [2u8, 3, 2],
+        ] {
+            assert!(matches!(
+                TxAuth::decode(&mut Decoder::new(&bad_hdr)),
+                Err(CodecError::OutOfBounds(_))
+            ));
+        }
+
+        // 5. Truncated multisig rejected before allocation with UnexpectedEof.
+        let trunc = [2u8, 2, 3, 0x11, 0x22];
+        assert!(matches!(
+            TxAuth::decode(&mut Decoder::new(&trunc)),
+            Err(CodecError::UnexpectedEof)
+        ));
+
+        // 6. m != threshold rejected.
+        let mut bad_m = Encoder::new();
+        bad_m.write_u8(2);
+        bad_m.write_u8(2); // threshold
+        bad_m.write_u8(2); // n
+        bad_m.write_bytes(&[0x10u8; PK_LEN]);
+        bad_m.write_bytes(&[0x20u8; PK_LEN]);
+        bad_m.write_u8(1); // m = 1 != threshold = 2
+        bad_m.write_u8(0);
+        bad_m.write_bytes(&[0xAAu8; SIG_LEN]);
+        bad_m.write_u8(1);
+        bad_m.write_bytes(&[0xBBu8; SIG_LEN]);
+        assert!(matches!(
+            TxAuth::decode(&mut Decoder::new(bad_m.as_slice())),
+            Err(CodecError::OutOfBounds(_))
+        ));
+
+        // 7. Unsorted & duplicate pubkeys rejected.
+        for pair in [
+            ([0x20u8; PK_LEN], [0x10u8; PK_LEN]),
+            ([0x20u8; PK_LEN], [0x20u8; PK_LEN]),
+        ] {
+            let mut e = Encoder::new();
+            e.write_u8(2);
+            e.write_u8(1);
+            e.write_u8(2);
+            e.write_bytes(&pair.0);
+            e.write_bytes(&pair.1);
+            e.write_u8(1);
+            e.write_u8(0);
+            e.write_bytes(&[0xAAu8; SIG_LEN]);
+            assert!(matches!(
+                TxAuth::decode(&mut Decoder::new(e.as_slice())),
+                Err(CodecError::OutOfBounds(_))
+            ));
+        }
+
+        // 8. Unsorted, duplicate, or out-of-range signer_idx rejected.
+        for bad_indices in [[1u8, 0u8], [0u8, 0u8], [0u8, 2u8]] {
+            let mut e = Encoder::new();
+            e.write_u8(2);
+            e.write_u8(2);
+            e.write_u8(2);
+            e.write_bytes(&[0x10u8; PK_LEN]);
+            e.write_bytes(&[0x20u8; PK_LEN]);
+            e.write_u8(2);
+            e.write_u8(bad_indices[0]);
+            e.write_bytes(&[0xAAu8; SIG_LEN]);
+            e.write_u8(bad_indices[1]);
+            e.write_bytes(&[0xBBu8; SIG_LEN]);
+            assert!(matches!(
+                TxAuth::decode(&mut Decoder::new(e.as_slice())),
+                Err(CodecError::OutOfBounds(_))
+            ));
+        }
     }
 }

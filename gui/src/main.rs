@@ -732,7 +732,7 @@ impl ScrupleApp {
     }
 
     fn submit_send(&mut self) {
-        let (_ver, recipient_hash) = match parse_address(self.send_to.trim()) {
+        let (recipient_version, recipient_hash) = match parse_address(self.send_to.trim()) {
             Ok(v) => v,
             Err(e) => {
                 self.set_err(e);
@@ -797,8 +797,14 @@ impl ScrupleApp {
             match guard.as_mut() {
                 Some(w) => {
                     w.reconcile_with_owned_outpoints(&live_outpoints);
-                    w.build_and_sign_tx(&mature_utxos, recipient_hash, amount, fee)
-                        .map_err(|e| e.to_string())
+                    w.build_and_sign_tx_to(
+                        &mature_utxos,
+                        recipient_version,
+                        recipient_hash,
+                        amount,
+                        fee,
+                    )
+                    .map_err(|e| e.to_string())
                 }
                 None => Err("Unlock or create a wallet before sending.".into()),
             }
@@ -818,7 +824,13 @@ impl ScrupleApp {
                 {
                     let mut guard = self.wallet.lock().unwrap();
                     if let Some(w) = guard.as_mut() {
-                        w.record_pending_tx(&tx, recipient_hash, amount, paid_fee);
+                        w.record_pending_tx_to(
+                            &tx,
+                            recipient_version,
+                            recipient_hash,
+                            amount,
+                            paid_fee,
+                        );
                         let _ = self.save_wallet_locked(w);
                     }
                 }
@@ -1402,9 +1414,10 @@ impl eframe::App for ScrupleApp {
                         egui::Grid::new("send_form")
                             .spacing([12.0, 10.0])
                             .show(ui, |ui| {
-                                ui.label("Recipient (xsl1:...):");
+                                ui.label("Recipient (xsl1:... / xsl2:...):");
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.send_to)
+                                        .hint_text("xsl1:... / xsl2:...")
                                         .desired_width(540.0),
                                 );
                                 ui.end_row();

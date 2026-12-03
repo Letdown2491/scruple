@@ -46,7 +46,10 @@ fn full_randomx_and_sqisign_lifecycle() {
 
     // Non-malleability check: mutating signature bytes must NOT alter txid!
     let mut mutated = tx.clone();
-    mutated.auth[0].sig[0] ^= 0xff;
+    match &mut mutated.auth[0] {
+        scruple::types::TxAuth::SingleSig { sig, .. } => sig[0] ^= 0xff,
+        other => panic!("expected SingleSig auth, got {other:?}"),
+    }
     assert_eq!(tx.txid(), mutated.txid());
     assert_ne!(tx.wtxid(), mutated.wtxid());
     assert!(matches!(

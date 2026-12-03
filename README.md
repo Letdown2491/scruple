@@ -4,7 +4,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 
 - **Name:** Scruple · **Ticker:** `XSL` · **Symbol:** `℈` (U+2108)
 - **Base Unit:** `grains` (`1 ℈` = `1 XSL` = `100,000,000 grains`)
-- **Addresses:** `xsl1:<64-hex>` (1-byte versioned BLAKE3 commitment to an 83-byte SQIsign Round-3 Level 1 public key)
+- **Addresses:** `xsl1:<64-hex>` (v1 single-key SQIsign) and `xsl2:<64-hex>` (v2 native M-of-N SQIsign multisig, up to 15 keys, zero Script VM)
 - **Protocol Specification:** See [SPEC.md](./SPEC.md) for the frozen consensus rules, wire format, LWMA math, RandomX epoch rotation, and Nostr fair-launch proof.
 
 ---
@@ -12,7 +12,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 ## Architecture & Core Design
 
 - **PoW:** RandomX (CPU-first, automatic 2,048-block epoch seed rotation with 64-block lag; Light ~256 MB mode for validating nodes and multi-threaded Full-Memory ~2 GB mode for solo CPU miners)
-- **Post-Quantum Signatures:** Pure-Rust SQIsign Round-3 Level 1 (`83 B` pubkey + `176 B` compressed sig = `259 B`)
+- **Post-Quantum Signatures:** Pure-Rust SQIsign Round-3 Level 1 (`260 B` tagged single-sig: `1 B tag + 83 B pk + 176 B sig`; native `xsl2:` M-of-N multisig up to `15` cosigners, e.g. `607 B` for 2-of-3, with zero Script VM)
 - **Hashing:** Domain-separated BLAKE3 across addresses, non-malleable `txid`s, `wtxid`s, dual Merkle roots, reorg-safe sighashes, and headers
 - **Emission:** `1 ℈` (`1 XSL`) per block forever (no halvings, no premine, ~`105,120 XSL/year`)
 - **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
@@ -204,6 +204,46 @@ A single 24-word BIP-39 phrase deterministically recovers every receiving and ch
 # 7. Mine 1 confirmation block and check Bob's balance on Node 2
 ./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --blocks 1
 ./target/release/scruple balance --data-dir ./n2 --rpc 127.0.0.1:18335 --wallet bob.json
+```
+
+---
+
+## Native 2-of-3 Multisig (`xsl2:`) Offline Cosigning
+
+Scruple supports native `xsl2:` M-of-N SQIsign multisig (up to 15 cosigners, canonical non-malleable wire format, zero Script VM). You can send funds to an `xsl2:` address from any wallet or mine directly to an `xsl2:` vault (`scruple mine --to xsl2:...`), then spend via air-gapped JSON cosigning:
+
+```bash
+# 1. Three cosigners create HD wallets and share their 83-byte SQIsign public keys
+./target/release/scruple wallet new --wallet alice.json
+./target/release/scruple wallet new --wallet bob.json
+./target/release/scruple wallet new --wallet carol.json
+
+PK_A=$(./target/release/scruple wallet pubkey --wallet alice.json --index 0)
+PK_B=$(./target/release/scruple wallet pubkey --wallet bob.json --index 0)
+PK_C=$(./target/release/scruple wallet pubkey --wallet carol.json --index 0)
+
+# 2. Derive the deterministic canonical 2-of-3 vault address (xsl2:...)
+VAULT=$(./target/release/scruple multisig address \
+  --threshold 2 --pubkey "$PK_A" --pubkey "$PK_B" --pubkey "$PK_C")
+echo "2-of-3 Vault: $VAULT"
+
+# 3. Fund the vault via `scruple send --to "$VAULT"` OR mine directly into it:
+./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --to "$VAULT" --blocks 3
+
+# 4. Propose an unsigned spend from the vault (writes partial.json; change returns to $VAULT)
+./target/release/scruple multisig propose \
+  --data-dir ./n1 --rpc 127.0.0.1:18332 \
+  --threshold 2 --pubkey "$PK_A" --pubkey "$PK_B" --pubkey "$PK_C" \
+  --to <RECIPIENT_XSL1_OR_XSL2> --amount 0.4 --fee 0.001 \
+  --out partial.json
+
+# 5. Any 2 of the 3 cosigners sign offline (no node connection required)
+./target/release/scruple multisig sign --in partial.json --wallet alice.json --out partial.json
+./target/release/scruple multisig sign --in partial.json --wallet carol.json --out partial.json
+
+# 6. Verify threshold signatures, assemble the canonical tx, and broadcast
+./target/release/scruple multisig finalize \
+  --in partial.json --broadcast --data-dir ./n1 --rpc 127.0.0.1:18332
 ```
 
 ---

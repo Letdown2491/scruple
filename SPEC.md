@@ -22,7 +22,8 @@ Scruple is a minimalist, post-quantum, CPU-mineable UTXO cryptocurrency designed
 | Maximum Transactions per Block | `10,000` | Wire decode upper bound |
 | Consensus Dust Floor (`DUST_FLOOR`) | `100,000` grains (`0.001 XSL`) | Enforced on all normal and coinbase outputs |
 | Block Version (`BLOCK_VERSION`) | `1` | Strict equality required |
-| Address Version (`ADDR_VERSION_SQISIGN_L1`) | `1` | `xsl1:<64-lowercase-hex>` |
+| Address Versions (`ADDR_VERSION_SQISIGN_L1` / `ADDR_VERSION_MULTISIG_SQISIGN_L1`) | `1` / `2` | `xsl1:<64-hex>` (single-key) · `xsl2:<64-hex>` (M-of-N multisig) |
+| Max Multisig Keys (`MAX_MULTISIG_KEYS`) | `15` | Upper bound `N` per `v2` multisig output / `TxAuth::Multisig` |
 | Coinbase Maturity | Mainnet: `12` (~1 hr) · Testnet: `6` (~30m) · Devnet: `2` | Spendable when `spend_height >= outpoint.height + coinbase_maturity` |
 | LWMA Window (`LWMA_WINDOW`) | `60` blocks | Per-block difficulty adjustment |
 | RandomX Epoch Length (`RANDOMX_EPOCH_LENGTH`) | `2,048` blocks | Automatic PoW seed rotation (~7.1 days) |
@@ -50,7 +51,8 @@ H(domain, data) = BLAKE3(domain || data)
 
 | Domain Tag (ASCII bytes) | Input (`data`) | Purpose |
 | --- | --- | --- |
-| `scruple-addr-v1` | `pubkey` (83 B) | 32-byte v1 address hash |
+| `scruple-addr-v1` | `pubkey` (83 B) | 32-byte v1 single-key address hash |
+| `scruple-addr-v2` | `threshold (1 B) \|\| n (1 B) \|\| pubkey_0 (83 B) \|\| ... \|\| pubkey_{n-1} (83 B)` | 32-byte v2 M-of-N multisig address hash (`1 <= threshold <= n <= 15`, strictly ascending pubkeys) |
 | `scruple-txid-v1` | `encode_body(tx)` | Non-malleable transaction ID (excludes `auth`) |
 | `scruple-wtxid-v1` | `encode(tx)` | Full witness transaction ID (includes `auth`) |
 | `scruple-sighash-v1` | `txid \|\| Σ(utxo.txid \|\| encode(utxo.output))` | Reorg-safe signature digest |
@@ -69,11 +71,17 @@ Scruple uses pure-Rust NIST Round-3 SQIsign Security Level 1:
 
 - **Public Key (`PK_LEN`):** exactly `83` bytes (`PublicKey::<Level1>::to_bytes()`).
 - **Compressed Signature (`SIG_LEN`):** exactly `176` bytes (`Signature::compress().to_bytes()`).
-- **Combined Auth Footprint:** `259` bytes per unique signing address in a transaction.
-- **Address Derivation (`v1`):**
+- **Tagged Auth Footprint:** `260` bytes (`1 B tag + 83 B pk + 176 B sig`) per unique `v1` signing address; `4 + 83*N + 177*M` bytes per unique `v2` M-of-N multisig address (e.g. `607` bytes for 2-of-3).
+- **Address Derivation (`v1` Single-Key):**
   ```text
   addr_hash = BLAKE3("scruple-addr-v1" || pubkey_83)
   address   = "xsl1:" || lowercase_hex(addr_hash)
+  ```
+- **Address Derivation (`v2` Native M-of-N Multisig):**
+  Requires `1 <= threshold <= N <= 15` (`MAX_MULTISIG_KEYS`) and strictly ascending `pubkeys[0] < pubkeys[1] < ... < pubkeys[N-1]` (lexicographical byte order):
+  ```text
+  addr_hash = BLAKE3("scruple-addr-v2" || u8(threshold) || u8(N) || pubkeys[0] || ... || pubkeys[N-1])
+  address   = "xsl2:" || lowercase_hex(addr_hash)
   ```
 - **Non-SUF-CMA Immunity:** Because SQIsign signatures are not strongly unforgeable under chosen message attacks (an observer could potentially transform one valid signature into another valid signature for the same message), Scruple completely excludes the `auth` section from `txid`, while still committing to full signatures via `wtxid` inside the block header's `merkle_root`.
 
@@ -125,20 +133,39 @@ Ordering of `OutPoint` is lexicographical on `(height, tx_index, out_index)`.
 
 ```text
 Output :=
-    addr_version : u8          // must be 1 (ADDR_VERSION_SQISIGN_L1)
-    addr_hash    : [u8; 32]    // BLAKE3("scruple-addr-v1" || pubkey)
+    addr_version : u8          // must be 1 (xsl1 single-key) or 2 (xsl2 M-of-N multisig)
+    addr_hash    : [u8; 32]    // scruple-addr-v1 or scruple-addr-v2 commitment
     amount       : varint(u64) // grains; must be >= 100,000 (DUST_FLOOR)
 ```
 
 Ordering of `Output` is lexicographical on `(addr_version, addr_hash, amount)`.
 
-### 3.5 `TxAuth` (`259` Bytes Fixed)
+### 3.5 `TxAuth` (Tagged Canonical Encoding)
+
+Each `TxAuth` entry begins with a 1-byte version tag matching the spent output's `addr_version`:
 
 ```text
 TxAuth :=
-    pubkey : [u8; 83]   // SQIsign Round-3 Level 1 public key
-    sig    : [u8; 176]  // SQIsign Round-3 Level 1 compressed signature
+    tag : u8
+    if tag == 1:                                     // SingleSig (260 bytes fixed)
+        pubkey     : [u8; 83]                        // SQIsign Round-3 Level 1 public key
+        sig        : [u8; 176]                       // SQIsign Round-3 Level 1 compressed signature
+    else if tag == 2:                                // Multisig (4 + 83*n + 177*m bytes)
+        threshold  : u8                              // 1 <= threshold <= n
+        n          : u8                              // 1 <= n <= 15 (MAX_MULTISIG_KEYS)
+        pubkeys    : [u8; 83][n]                     // strictly ascending lexicographical order
+        m          : u8                              // must equal threshold (m == threshold)
+        sigs       : (signer_idx: u8, sig: [u8; 176])[m] // strictly ascending signer_idx < n
+    else:
+        INVALID
 ```
+
+Strict canonical decode rules (enforced during wire decoding AND consensus validation):
+1. Unknown `tag` values (anything other than `1` or `2`) are rejected.
+2. For `tag == 2`, `threshold == 0`, `n == 0`, `n > 15`, `threshold > n`, and `m != threshold` are rejected.
+3. Remaining input bytes MUST cover `n * 83 + 1 + threshold * 177` before allocating vectors.
+4. `pubkeys` MUST be strictly ascending (`pubkeys[i-1] < pubkeys[i]`, forbidding duplicates and permutations).
+5. `signer_idx` values MUST satisfy `signer_idx < n` and be strictly ascending (`signer_idx[i-1] < signer_idx[i]`, forbidding duplicate signer reuse and permutation malleability).
 
 ### 3.6 `Transaction`
 
@@ -227,10 +254,12 @@ Every non-coinbase transaction MUST satisfy all of the following consensus rules
 1. **Size & Bounds:** `encode(tx).len() <= 100,000`; `1 <= inputs.len() <= 1,024`; `1 <= outputs.len() <= 1,024`; `1 <= auth.len() <= inputs.len()`.
 2. **Strict Ascending Inputs:** For all `i`, `inputs[i] < inputs[i+1]`. This guarantees canonical ordering and forbids duplicate inputs in a single pass.
 3. **Non-Decreasing Outputs:** For all `i`, `outputs[i] <= outputs[i+1]`. Eliminates change-position wallet fingerprinting.
-4. **Output Validity:** Every output has `addr_version == 1`, `amount >= 100,000`, and `sum(outputs.amount)` does not overflow `u64`.
+4. **Output Validity:** Every output has `addr_version` in `{1, 2}`, `amount >= 100,000`, and `sum(outputs.amount)` does not overflow `u64`.
 5. **UTXO Resolution & Maturity:** Every `OutPoint` exists in the active UTXO set; if `utxo.is_coinbase`, then `spend_height >= outpoint.height + coinbase_maturity`; `sum(inputs.amount)` does not overflow `u64` and `sum(inputs.amount) >= sum(outputs.amount)`.
-6. **Deduplicated, Strictly Sorted Auth:** Compute the sorted unique set of `addr_hash` values across all spent UTXOs. For every `a` in `tx.auth`, compute `a_hash = BLAKE3("scruple-addr-v1" || a.pubkey)`. The list `[a_hash]` MUST be strictly ascending (`a_hash[i] < a_hash[i+1]`) and MUST equal the sorted unique spent address set 1-to-1. Spending multiple UTXOs belonging to the same address requires only **one** 259-byte `TxAuth` entry.
-7. **SQIsign Verification:** For every `a` in `tx.auth`, `verify_compressed(a.pubkey, sighash, a.sig)` MUST succeed.
+6. **Deduplicated, Strictly Sorted Auth (Mixed `v1`/`v2` Supported):** Compute the sorted unique set of `(addr_version, addr_hash)` pairs across all spent UTXOs. For every `a` in `tx.auth`, validate its canonical structure (for `v2` multisig: `1 <= threshold <= pubkeys.len() <= 15`, strictly ascending `pubkeys`, `sigs.len() == threshold`, strictly ascending `signer_idx < pubkeys.len()`) and derive `(a.addr_version(), a.addr_hash())`. The resulting list MUST be strictly ascending (`auth_addr[i] < auth_addr[i+1]`) and MUST equal the sorted unique spent `(addr_version, addr_hash)` set 1-to-1. Spending multiple UTXOs belonging to the same `xsl1:` or `xsl2:` address requires only **one** `TxAuth` entry, and a single transaction may cleanly mix `xsl1:` and `xsl2:` inputs.
+7. **SQIsign Verification:** For every `a` in `tx.auth`, verify over `sighash`:
+   - `SingleSig`: `verify_compressed(a.pubkey, sighash, a.sig)` MUST succeed.
+   - `Multisig`: for all `M = a.threshold` pairs `(signer_idx, sig)` in `a.sigs`, `verify_compressed(a.pubkeys[signer_idx], sighash, sig)` MUST succeed.
 8. **Fee:** `fee = sum(inputs.amount) - sum(outputs.amount)`.
 
 ### 4.5 Block Validation Rules
@@ -243,7 +272,7 @@ For a candidate block at `height = parent.height + 1`:
 5. **Difficulty:** `header.target_bits == next_target_bits(params, recent_headers(parent, 61))`.
 6. **Proof-of-Work:** `RandomX(seed(height, parent), header[0..85]) <= bits_to_target(header.target_bits)`.
 7. **Merkle Root:** `transactions` is non-empty and `header.merkle_root == Block::compute_merkle_root(&transactions)`.
-8. **Coinbase (`transactions[0]`):** `coinbase_height == Some(height)`, `inputs` and `auth` are empty, `1 <= outputs.len() <= 1,024`, every output has `addr_version == 1` and `amount >= 100,000`, and `sum(cb.outputs) <= BLOCK_REWARD + total_fees` (checked `u64`).
+8. **Coinbase (`transactions[0]`):** `coinbase_height == Some(height)`, `inputs` and `auth` are empty, `1 <= outputs.len() <= 1,024`, every output has `addr_version` in `{1, 2}` (allowing mining directly to an `xsl2:` multisig vault) and `amount >= 100,000`, and `sum(cb.outputs) <= BLOCK_REWARD + total_fees` (checked `u64`).
 9. **Non-Coinbase Transactions (`transactions[1..]`):** Validated sequentially against the pre-block UTXO set at `spend_height = height`. Spent inputs are removed immediately upon validating each transaction (preventing intra-block double spends), while newly created coinbase and transaction outputs are inserted into the UTXO set only **after** all transactions in the block succeed (prohibiting intra-block unconfirmed chaining).
 10. **Fork Choice:** Cumulative work `cum_work(B) = cum_work(parent) + work_from_bits(B.target_bits)` (saturating `U256`). The active chain is the valid chain with strictly greatest `cum_work`.
 

@@ -446,7 +446,10 @@ fn p2p_mutated_auth_fluff_does_not_relay_or_cancel_stem_embargo() {
     .unwrap();
 
     let mut mutated = tx;
-    mutated.auth[0].sig[0] ^= 0xff;
+    match &mut mutated.auth[0] {
+        scruple::types::TxAuth::SingleSig { sig, .. } => sig[0] ^= 0xff,
+        other => panic!("expected SingleSig auth, got {other:?}"),
+    }
     assert_eq!(mutated.txid(), txid);
     write_frame_with_magic(
         &mut attacker,

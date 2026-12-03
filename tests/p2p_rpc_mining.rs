@@ -284,7 +284,10 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
 
         // Now corrupt the compressed SQIsign signature bytes on the valid UTXO -> MUST ban!
         let mut bad_sig_tx = valid_tx;
-        bad_sig_tx.auth[0].sig[0] ^= 0xff;
+        match &mut bad_sig_tx.auth[0] {
+            scruple::types::TxAuth::SingleSig { sig, .. } => sig[0] ^= 0xff,
+            other => panic!("expected SingleSig auth, got {other:?}"),
+        }
         write_frame_with_magic(
             &mut stream,
             params.p2p_magic,

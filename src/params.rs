@@ -47,8 +47,19 @@ pub const MAX_FUTURE_BLOCK_TIME: u64 = 600;
 /// Supported block version (v1).
 pub const BLOCK_VERSION: u8 = 1;
 
-/// Address version 1: SQIsign Round-3 Level 1 (83 B pubkey, 176 B compressed sig).
+/// Address version 1: SQIsign Round-3 Level 1 single-key (`xsl1:<64-hex>`, 83 B pubkey, 176 B compressed sig).
 pub const ADDR_VERSION_SQISIGN_L1: u8 = 1;
+
+/// Address version 2: Native M-of-N SQIsign Round-3 Level 1 multisig (`xsl2:<64-hex>`).
+pub const ADDR_VERSION_MULTISIG_SQISIGN_L1: u8 = 2;
+
+/// Maximum number of cosigner public keys allowed in a v2 multisig address / auth entry.
+pub const MAX_MULTISIG_KEYS: usize = 15;
+
+/// Returns `true` iff `v` is a consensus-supported address version (`v1` single-sig or `v2` multisig).
+pub fn is_supported_addr_version(v: u8) -> bool {
+    v == ADDR_VERSION_SQISIGN_L1 || v == ADDR_VERSION_MULTISIG_SQISIGN_L1
+}
 
 /// Protocol magic bytes for Scruple Mainnet P2P framing (kept for backward compatibility).
 pub const P2P_MAGIC: [u8; 4] = *b"XSL1";

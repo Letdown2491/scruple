@@ -5,7 +5,7 @@ use sqisign_rs::{CompressedSignature, Level1, PublicKey, SigningKey};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::params::ADDR_VERSION_SQISIGN_L1;
+use crate::params::{is_supported_addr_version, MAX_MULTISIG_KEYS};
 
 /// SQIsign Round-3 Level 1 public key size in bytes.
 pub const PK_LEN: usize = 83;
@@ -28,6 +28,8 @@ pub enum CryptoError {
     VerificationFailed,
     #[error("signing failed")]
     SigningFailed,
+    #[error("invalid multisig parameters: {0}")]
+    InvalidMultisigParams(String),
 }
 
 /// Domain-separated BLAKE3 hash.
@@ -43,16 +45,53 @@ pub fn address_hash_from_pubkey(pk_bytes: &[u8; PK_LEN]) -> Hash32 {
     blake3_domain(b"scruple-addr-v1", pk_bytes)
 }
 
-/// Format a versioned Scruple address as human-readable hex: `xsl1:<64-hex-chars>`.
+/// Derive a 32-byte v2 Scruple M-of-N multisig address hash from a threshold and strictly ascending
+/// 83-byte SQIsign Level 1 public keys.
+///
+/// Validates `1 <= threshold <= pubkeys.len() <= MAX_MULTISIG_KEYS` and `pubkeys[i-1] < pubkeys[i]`.
+pub fn multisig_address_hash(
+    threshold: u8,
+    pubkeys: &[[u8; PK_LEN]],
+) -> Result<Hash32, CryptoError> {
+    if pubkeys.is_empty() || pubkeys.len() > MAX_MULTISIG_KEYS {
+        return Err(CryptoError::InvalidMultisigParams(format!(
+            "key count {} out of range 1..={MAX_MULTISIG_KEYS}",
+            pubkeys.len()
+        )));
+    }
+    if threshold == 0 || (threshold as usize) > pubkeys.len() {
+        return Err(CryptoError::InvalidMultisigParams(format!(
+            "threshold {threshold} out of range 1..={}",
+            pubkeys.len()
+        )));
+    }
+    for w in pubkeys.windows(2) {
+        if w[0] >= w[1] {
+            return Err(CryptoError::InvalidMultisigParams(
+                "multisig pubkeys must be strictly sorted ascending without duplicates".into(),
+            ));
+        }
+    }
+    let n = pubkeys.len() as u8;
+    let mut data = Vec::with_capacity(2 + pubkeys.len() * PK_LEN);
+    data.push(threshold);
+    data.push(n);
+    for pk in pubkeys {
+        data.extend_from_slice(pk);
+    }
+    Ok(blake3_domain(b"scruple-addr-v2", &data))
+}
+
+/// Format a versioned Scruple address as human-readable hex (`xsl1:<64-hex>` or `xsl2:<64-hex>`).
 pub fn format_address(version: u8, hash: &Hash32) -> String {
     format!("xsl{version}:{}", hex::encode(hash))
 }
 
-/// Parse a formatted Scruple address (`xsl1:<hex>`) into `(version, hash)`.
+/// Parse a formatted Scruple address (`xsl1:<64-hex>` or `xsl2:<64-hex>`) into `(version, hash)`.
 pub fn parse_address(s: &str) -> Result<(u8, Hash32), String> {
     let (prefix, hex_part) = s
         .split_once(':')
-        .ok_or_else(|| "address must look like xsl1:<64-hex>".to_string())?;
+        .ok_or_else(|| "address must look like xsl1:<64-hex> or xsl2:<64-hex>".to_string())?;
     let ver_str = prefix
         .strip_prefix("xsl")
         .ok_or_else(|| "address prefix must start with 'xsl'".to_string())?;
@@ -65,7 +104,7 @@ pub fn parse_address(s: &str) -> Result<(u8, Hash32), String> {
     let version: u8 = ver_str
         .parse()
         .map_err(|_| "invalid address version number".to_string())?;
-    if version != ADDR_VERSION_SQISIGN_L1 {
+    if !is_supported_addr_version(version) {
         return Err(format!("unsupported address version {version}"));
     }
     if hex_part.len() != HASH_LEN * 2 {
@@ -232,18 +271,64 @@ mod tests {
 
     #[test]
     fn parse_address_rejects_noncanonical_variants() {
+        use crate::params::{ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1};
+
         let valid_hash = [0x12u8; 32];
-        let valid = format_address(ADDR_VERSION_SQISIGN_L1, &valid_hash);
-        assert_eq!(parse_address(&valid).unwrap(), (1, valid_hash));
+        let valid_v1 = format_address(ADDR_VERSION_SQISIGN_L1, &valid_hash);
+        assert_eq!(parse_address(&valid_v1).unwrap(), (1, valid_hash));
+        let valid_v2 = format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &valid_hash);
+        assert_eq!(parse_address(&valid_v2).unwrap(), (2, valid_hash));
 
         let hex64 = hex::encode(valid_hash);
         assert!(parse_address(&format!("xsl+1:{hex64}")).is_err());
         assert!(parse_address(&format!("xsl01:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl02:{hex64}")).is_err());
         assert!(parse_address(&format!("xsl 1:{hex64}")).is_err());
-        assert!(parse_address(&format!("xsl2:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl0:{hex64}")).is_err());
+        assert!(parse_address(&format!("xsl3:{hex64}")).is_err());
         assert!(parse_address(&format!("xsl1:{}", &hex64[..62])).is_err());
+        assert!(parse_address(&format!("xsl2:{}", &hex64[..62])).is_err());
         assert!(parse_address(&format!("xsl1:{hex64}00")).is_err());
         assert!(parse_address("btc1:abcd").is_err());
+    }
+
+    #[test]
+    fn multisig_address_hash_validation_and_domain_separation() {
+        let pk1 = [0x11u8; PK_LEN];
+        let pk2 = [0x22u8; PK_LEN];
+        let pk3 = [0x33u8; PK_LEN];
+
+        let h_2of3 = multisig_address_hash(2, &[pk1, pk2, pk3]).expect("valid 2-of-3");
+        let h_2of3_again = multisig_address_hash(2, &[pk1, pk2, pk3]).expect("deterministic");
+        assert_eq!(h_2of3, h_2of3_again);
+
+        // Changing threshold changes the address commitment.
+        let h_1of3 = multisig_address_hash(1, &[pk1, pk2, pk3]).expect("valid 1-of-3");
+        assert_ne!(h_2of3, h_1of3);
+
+        // 1-of-1 multisig is domain-separated from v1 single-sig.
+        let h_1of1 = multisig_address_hash(1, &[pk1]).expect("valid 1-of-1");
+        assert_ne!(h_1of1, address_hash_from_pubkey(&pk1));
+
+        // Exact max keys (15) succeeds; 16 keys fails.
+        let mut max_pks = Vec::new();
+        for i in 1..=(MAX_MULTISIG_KEYS as u8) {
+            max_pks.push([i; PK_LEN]);
+        }
+        assert!(multisig_address_hash(1, &max_pks).is_ok());
+        assert!(multisig_address_hash(MAX_MULTISIG_KEYS as u8, &max_pks).is_ok());
+        max_pks.push([0xffu8; PK_LEN]);
+        assert!(matches!(
+            multisig_address_hash(1, &max_pks),
+            Err(CryptoError::InvalidMultisigParams(_))
+        ));
+
+        // Invalid threshold / empty / unsorted / duplicate pubkeys fail.
+        assert!(multisig_address_hash(0, &[pk1]).is_err());
+        assert!(multisig_address_hash(1, &[]).is_err());
+        assert!(multisig_address_hash(3, &[pk1, pk2]).is_err());
+        assert!(multisig_address_hash(2, &[pk2, pk1, pk3]).is_err());
+        assert!(multisig_address_hash(2, &[pk1, pk1, pk3]).is_err());
     }
 
     #[test]

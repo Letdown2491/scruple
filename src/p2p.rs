@@ -3776,7 +3776,10 @@ mod tests {
         .unwrap();
 
         let mut bad_fluff = tx;
-        bad_fluff.auth[0].sig[0] ^= 0xff;
+        match &mut bad_fluff.auth[0] {
+            crate::types::TxAuth::SingleSig { sig, .. } => sig[0] ^= 0xff,
+            other => panic!("expected SingleSig auth, got {other:?}"),
+        }
         assert_eq!(bad_fluff.txid(), txid);
         write_frame_with_magic(
             &mut peer_stream,

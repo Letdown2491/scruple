@@ -10,9 +10,9 @@ use thiserror::Error;
 
 use crate::crypto::{blake3_domain, verify_signature, Hash32};
 use crate::params::{
-    NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION, DUST_FLOOR, LWMA_WINDOW,
-    MAX_BLOCK_SIZE, MAX_FUTURE_BLOCK_TIME, MAX_MEMPOOL_BYTES, MAX_TX_IO, MAX_TX_SIZE,
-    MIN_RELAY_FEE_PER_BYTE,
+    is_supported_addr_version, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION,
+    DUST_FLOOR, LWMA_WINDOW, MAX_BLOCK_SIZE, MAX_FUTURE_BLOCK_TIME, MAX_MEMPOOL_BYTES,
+    MAX_MULTISIG_KEYS, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::pow::{
     genesis_randomx_seed, next_target_bits, randomx_seed_height, work_from_bits, RandomXEngine,
@@ -22,7 +22,7 @@ use crate::storage::{
     ActiveChainUpdate, BlockCommit, BlockUndo, ChainStore, StorageError, StoredHeaderEntry,
     FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
 };
-use crate::types::{Block, BlockHeader, OutPoint, Output, Transaction, Utxo};
+use crate::types::{Block, BlockHeader, OutPoint, Output, Transaction, TxAuth, Utxo};
 
 /// Maximum number of headers returned in a single `headers_range` / `get_headers` call.
 pub const MAX_HEADERS_RANGE: usize = 2000;
@@ -1175,13 +1175,46 @@ impl ChainState {
         Ok(fee)
     }
 
-    /// Verify every compressed SQIsign Round-3 signature over the reorg-safe sighash.
+    /// Verify every compressed SQIsign Round-3 signature (single-sig and M-of-N multisig) over
+    /// the reorg-safe sighash.
     fn verify_tx_sigs(tx: &Transaction, spent_utxos: &[Utxo]) -> Result<(), ChainError> {
         let sighash = tx.sighash(spent_utxos);
         for a in &tx.auth {
-            verify_signature(&a.pubkey, &sighash, &a.sig).map_err(|e| {
-                ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
-            })?;
+            match a {
+                TxAuth::SingleSig { pubkey, sig } => {
+                    verify_signature(pubkey, &sighash, sig).map_err(|e| {
+                        ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))
+                    })?;
+                }
+                TxAuth::Multisig {
+                    threshold,
+                    pubkeys,
+                    sigs,
+                } => {
+                    if *threshold == 0
+                        || pubkeys.is_empty()
+                        || pubkeys.len() > MAX_MULTISIG_KEYS
+                        || (*threshold as usize) > pubkeys.len()
+                        || sigs.len() != *threshold as usize
+                    {
+                        return Err(ChainError::InvalidTx(
+                            "invalid multisig auth structure".into(),
+                        ));
+                    }
+                    for (signer_idx, sig) in sigs {
+                        let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
+                            ChainError::InvalidTx(format!(
+                                "multisig signer index {signer_idx} out of bounds"
+                            ))
+                        })?;
+                        verify_signature(pk, &sighash, sig).map_err(|e| {
+                            ChainError::InvalidTx(format!(
+                                "SQIsign multisig verification failed for signer {signer_idx}: {e}"
+                            ))
+                        })?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1237,7 +1270,7 @@ impl ChainState {
         // Validate outputs (version + anti-dust floor + no overflow).
         let mut total_out: u64 = 0;
         for out in &tx.outputs {
-            if out.addr_version != ADDR_VERSION_SQISIGN_L1 {
+            if !is_supported_addr_version(out.addr_version) {
                 return Err(ChainError::InvalidTx(format!(
                     "unsupported output address version {}",
                     out.addr_version
@@ -1254,14 +1287,20 @@ impl ChainState {
                 .ok_or_else(|| ChainError::InvalidTx("output sum overflow".into()))?;
         }
 
-        // Resolve UTXOs, check maturity, sum inputs, collect required signer address hashes.
+        // Resolve UTXOs, check maturity, sum inputs, collect required signer (addr_version, addr_hash) pairs.
         let mut spent_utxos = Vec::with_capacity(tx.inputs.len());
-        let mut required_addrs = BTreeSet::new();
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
         let mut total_in: u64 = 0;
         for op in &tx.inputs {
             let utxo = lookup(op)?.ok_or_else(|| {
                 ChainError::InvalidTx(format!("missing or already-spent UTXO {op:?}"))
             })?;
+            if !is_supported_addr_version(utxo.output.addr_version) {
+                return Err(ChainError::InvalidTx(format!(
+                    "unsupported spent UTXO address version {}",
+                    utxo.output.addr_version
+                )));
+            }
             if utxo.is_coinbase && spend_height < op.height.saturating_add(params.coinbase_maturity)
             {
                 return Err(ChainError::InvalidTx(format!(
@@ -1272,7 +1311,7 @@ impl ChainState {
             total_in = total_in
                 .checked_add(utxo.output.amount)
                 .ok_or_else(|| ChainError::InvalidTx("input sum overflow".into()))?;
-            required_addrs.insert(utxo.output.addr_hash);
+            required_addrs.insert((utxo.output.addr_version, utxo.output.addr_hash));
             spent_utxos.push(utxo);
         }
 
@@ -1282,22 +1321,24 @@ impl ChainState {
             )));
         }
 
-        // Canonical strict ascending auth order & exact 1-to-1 match with required signer addresses.
-        let mut auth_addrs = Vec::with_capacity(tx.auth.len());
+        // Validate auth structural invariants, canonical strict ascending order by (addr_version, addr_hash),
+        // and exact 1-to-1 match with required signer addresses.
+        let mut auth_addrs: Vec<(u8, Hash32)> = Vec::with_capacity(tx.auth.len());
         for a in &tx.auth {
-            auth_addrs.push(a.addr_hash());
+            a.validate_structure().map_err(ChainError::InvalidTx)?;
+            auth_addrs.push((a.addr_version(), a.addr_hash()));
         }
         for w in auth_addrs.windows(2) {
             if w[0] >= w[1] {
                 return Err(ChainError::InvalidTx(
-                    "auth entries must be strictly sorted by address hash".into(),
+                    "auth entries must be strictly sorted by (addr_version, addr_hash)".into(),
                 ));
             }
         }
-        let expected_addrs: Vec<Hash32> = required_addrs.into_iter().collect();
+        let expected_addrs: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
         if auth_addrs != expected_addrs {
             return Err(ChainError::InvalidTx(
-                "auth public keys do not match spent UTXO addresses".into(),
+                "auth entries do not match spent UTXO addresses".into(),
             ));
         }
 
@@ -1692,7 +1733,7 @@ impl ChainState {
         }
         let mut cb_sum: u64 = 0;
         for out in &cb.outputs {
-            if out.addr_version != ADDR_VERSION_SQISIGN_L1 {
+            if !is_supported_addr_version(out.addr_version) {
                 return Err(ChainError::BadCoinbase(
                     "unsupported address version".into(),
                 ));
@@ -1806,9 +1847,21 @@ impl ChainState {
     // Block template construction & solo CPU mining
     // -----------------------------------------------------------------------
 
-    /// Build a candidate block template packed by highest fee-per-byte up to `MAX_BLOCK_SIZE`.
+    /// Build a candidate block template packed by highest fee-per-byte up to `MAX_BLOCK_SIZE`,
+    /// paying the coinbase reward to a v1 single-sig address hash.
     /// Returns `(candidate_block, randomx_seed_hash, next_height)`.
     pub fn build_block_template(&self, reward_addr: Hash32) -> (Block, Hash32, u64) {
+        self.build_block_template_to(ADDR_VERSION_SQISIGN_L1, reward_addr)
+    }
+
+    /// Build a candidate block template packed by highest fee-per-byte up to `MAX_BLOCK_SIZE`,
+    /// paying the coinbase reward to any supported address version (`v1` single-sig or `v2` multisig).
+    /// Returns `(candidate_block, randomx_seed_hash, next_height)`.
+    pub fn build_block_template_to(
+        &self,
+        reward_version: u8,
+        reward_addr: Hash32,
+    ) -> (Block, Hash32, u64) {
         let parent_hash = self.tip_hash();
         let next_height = self.height() + 1;
         let recent = self.recent_headers_ending_at(parent_hash, LWMA_WINDOW + 1);
@@ -1855,8 +1908,12 @@ impl ChainState {
             selected.push(entry.tx.clone());
         }
 
-        let coinbase =
-            Transaction::new_coinbase(next_height, reward_addr, BLOCK_REWARD + total_fees);
+        let coinbase = Transaction::new_coinbase_to(
+            next_height,
+            reward_version,
+            reward_addr,
+            BLOCK_REWARD + total_fees,
+        );
         let mut transactions = Vec::with_capacity(1 + selected.len());
         transactions.push(coinbase);
         transactions.extend(selected);
@@ -1887,7 +1944,18 @@ impl ChainState {
         reward_addr: Hash32,
         pow: &mut RandomXEngine,
     ) -> Result<(Block, u64, u64), ChainError> {
-        let (mut block, seed, _height) = self.build_block_template(reward_addr);
+        self.mine_one_block_to(ADDR_VERSION_SQISIGN_L1, reward_addr, pow)
+    }
+
+    /// Mine a single block paying the coinbase reward to `(reward_version, reward_addr)`
+    /// (supports both `v1` single-sig and `v2` multisig vaults).
+    pub fn mine_one_block_to(
+        &mut self,
+        reward_version: u8,
+        reward_addr: Hash32,
+        pow: &mut RandomXEngine,
+    ) -> Result<(Block, u64, u64), ChainError> {
+        let (mut block, seed, _height) = self.build_block_template_to(reward_version, reward_addr);
         let mut hashes: u64 = 0;
         loop {
             hashes += 1;
@@ -2319,7 +2387,10 @@ mod tests {
 
         // Same txid with corrupted signature bytes must be rejected (not falsely Ok).
         let mut corrupted = tx.clone();
-        corrupted.auth[0].sig[0] ^= 0xff;
+        match &mut corrupted.auth[0] {
+            TxAuth::SingleSig { sig, .. } => sig[0] ^= 0xff,
+            other => panic!("expected SingleSig auth, got {other:?}"),
+        }
         assert_eq!(corrupted.txid(), txid);
         assert!(matches!(
             chain.add_to_mempool(corrupted),
@@ -2559,5 +2630,185 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multisig_coinbase_spend_mixed_inputs_and_adversarial_rejections() {
+        use crate::crypto::{multisig_address_hash, PK_LEN};
+        use crate::params::ADDR_VERSION_MULTISIG_SQISIGN_L1;
+        use crate::wallet::{MultisigDescriptor, PartialTx};
+
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (w3, _) = Wallet::create_new();
+        let (alice, _) = Wallet::create_new();
+        let alice_hash = alice.keys[0].addr_hash().unwrap();
+
+        let desc = MultisigDescriptor::new(
+            2,
+            vec![
+                w1.keys[0].pubkey_bytes().unwrap(),
+                w2.keys[0].pubkey_bytes().unwrap(),
+                w3.keys[0].pubkey_bytes().unwrap(),
+            ],
+        )
+        .expect("2-of-3 descriptor");
+        let vault_hash = desc.addr_hash().unwrap();
+
+        // 1. Mine Block 1 directly to the xsl2: multisig coinbase vault!
+        let (b1, h1, _) = chain
+            .mine_one_block_to(ADDR_VERSION_MULTISIG_SQISIGN_L1, vault_hash, &mut pow)
+            .expect("mine to xsl2 vault");
+        assert_eq!(h1, 1);
+        assert_eq!(
+            b1.transactions[0].outputs[0].addr_version,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1
+        );
+        assert_eq!(b1.transactions[0].outputs[0].addr_hash, vault_hash);
+
+        // Mine Blocks 2 & 3 to Alice so Block 1's multisig coinbase and Block 2's v1 coinbase are mature.
+        chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        chain.mine_one_block(alice_hash, &mut pow).unwrap();
+
+        // 2. Spend the xsl2: vault coinbase via 2-of-3 PartialTx (cosigners w2 + w3) to Alice.
+        let vault_utxos = chain.utxos_for_addresses(&[vault_hash]);
+        assert_eq!(vault_utxos.len(), 1);
+        let mut partial = PartialTx::propose(
+            desc.clone(),
+            &vault_utxos,
+            ADDR_VERSION_SQISIGN_L1,
+            alice_hash,
+            40_000_000,
+            100_000,
+        )
+        .expect("propose vault spend");
+        assert_eq!(partial.sign_with_wallet(&w2).unwrap(), 1);
+        assert_eq!(partial.sign_with_wallet(&w3).unwrap(), 1);
+        let ms_tx = partial.finalize().expect("finalize 2-of-3");
+
+        // Adversarial checks against the exact UTXO snapshot at spend_height = 5:
+        let utxo_map = chain.utxos();
+        let spend_h = chain.height() + 1;
+
+        // 2a. Non-malleable txid preserved when mutating a multisig signature byte, and validation fails.
+        let mut bad_sig_tx = ms_tx.clone();
+        match &mut bad_sig_tx.auth[0] {
+            TxAuth::Multisig { sigs, .. } => sigs[0].1[0] ^= 0xff,
+            _ => unreachable!(),
+        }
+        assert_eq!(bad_sig_tx.txid(), ms_tx.txid());
+        assert_ne!(bad_sig_tx.wtxid(), ms_tx.wtxid());
+        assert!(ChainState::validate_tx(&params, &bad_sig_tx, &utxo_map, spend_h).is_err());
+
+        // 2b. Duplicate signer index (same valid sig repeated twice) rejected.
+        let mut dup_idx_tx = ms_tx.clone();
+        if let TxAuth::Multisig { sigs, .. } = &mut dup_idx_tx.auth[0] {
+            sigs[1] = sigs[0];
+        }
+        assert!(ChainState::validate_tx(&params, &dup_idx_tx, &utxo_map, spend_h).is_err());
+
+        // 2c. Unsorted signer indices rejected.
+        let mut unsorted_idx_tx = ms_tx.clone();
+        if let TxAuth::Multisig { sigs, .. } = &mut unsorted_idx_tx.auth[0] {
+            sigs.swap(0, 1);
+        }
+        assert!(ChainState::validate_tx(&params, &unsorted_idx_tx, &utxo_map, spend_h).is_err());
+
+        // 2d. 1-of-3 sig when threshold=2 rejected.
+        let mut under_thresh_tx = ms_tx.clone();
+        if let TxAuth::Multisig { sigs, .. } = &mut under_thresh_tx.auth[0] {
+            sigs.pop();
+        }
+        assert!(ChainState::validate_tx(&params, &under_thresh_tx, &utxo_map, spend_h).is_err());
+
+        // 2e. Unsorted pubkeys rejected.
+        let mut unsorted_pks_tx = ms_tx.clone();
+        if let TxAuth::Multisig { pubkeys, .. } = &mut unsorted_pks_tx.auth[0] {
+            pubkeys.swap(0, 1);
+        }
+        assert!(ChainState::validate_tx(&params, &unsorted_pks_tx, &utxo_map, spend_h).is_err());
+
+        // 2f. threshold=0, threshold>n, n=16 rejected.
+        let mut zero_t_tx = ms_tx.clone();
+        if let TxAuth::Multisig {
+            threshold, sigs, ..
+        } = &mut zero_t_tx.auth[0]
+        {
+            *threshold = 0;
+            sigs.clear();
+        }
+        assert!(ChainState::validate_tx(&params, &zero_t_tx, &utxo_map, spend_h).is_err());
+
+        let mut too_many_keys_tx = ms_tx.clone();
+        if let TxAuth::Multisig { pubkeys, .. } = &mut too_many_keys_tx.auth[0] {
+            *pubkeys = (1..=16u8).map(|i| [i; PK_LEN]).collect();
+        }
+        assert!(ChainState::validate_tx(&params, &too_many_keys_tx, &utxo_map, spend_h).is_err());
+
+        // 2g. Wrong pubkey set (valid 2-of-2 subset) fails addr_hash match.
+        let mut wrong_set_tx = ms_tx.clone();
+        if let TxAuth::Multisig { pubkeys, sigs, .. } = &mut wrong_set_tx.auth[0] {
+            let kept_a = pubkeys[sigs[0].0 as usize];
+            let kept_b = pubkeys[sigs[1].0 as usize];
+            *pubkeys = vec![kept_a, kept_b];
+            sigs[0].0 = 0;
+            sigs[1].0 = 1;
+            assert_ne!(multisig_address_hash(2, pubkeys).unwrap(), vault_hash);
+        }
+        assert!(ChainState::validate_tx(&params, &wrong_set_tx, &utxo_map, spend_h).is_err());
+
+        // 2h. Unsupported v3 output rejected.
+        let mut bad_ver_tx = ms_tx.clone();
+        bad_ver_tx.outputs.push(Output::new(3, [0x99; 32], DUST_FLOOR));
+        bad_ver_tx.outputs.sort();
+        assert!(ChainState::validate_tx(&params, &bad_ver_tx, &utxo_map, spend_h).is_err());
+
+        // Submit valid multisig tx to mempool and confirm in Block 5.
+        let (ms_txid, ms_fee) = chain.add_to_mempool(ms_tx.clone()).expect("mempool accept");
+        assert_eq!(ms_fee, 100_000);
+        let (b5, h5, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(h5, 5);
+        assert!(b5.transactions.iter().any(|t| t.txid() == ms_txid));
+
+        // 3. Mixed transaction spending BOTH an xsl1: input (Alice) AND the xsl2: change input!
+        let mut alice_utxos = chain.utxos_for_addresses(&[alice_hash]);
+        alice_utxos.sort_by_key(|(op, _)| *op);
+        let vault_change_utxos = chain.utxos_for_addresses(&[vault_hash]);
+        assert_eq!(vault_change_utxos.len(), 1);
+        assert_eq!(vault_change_utxos[0].1.output.amount, 59_900_000);
+
+        let mixed_inputs = vec![alice_utxos[0].clone(), vault_change_utxos[0].clone()];
+        let total_mixed = mixed_inputs[0].1.output.amount + mixed_inputs[1].1.output.amount;
+        let bob_hash = [0x77u8; 32];
+        let mut mixed_partial = PartialTx::new_custom(
+            &mixed_inputs,
+            vec![Output::new_v1(bob_hash, total_mixed - 200_000)],
+            vec![desc.clone()],
+        )
+        .expect("build mixed PartialTx");
+
+        assert_eq!(mixed_partial.sign_with_wallet(&alice).unwrap(), 1);
+        assert_eq!(mixed_partial.sign_with_wallet(&w1).unwrap(), 1);
+        assert_eq!(mixed_partial.sign_with_wallet(&w2).unwrap(), 1);
+        let mixed_tx = mixed_partial.finalize().expect("finalize mixed v1+v2 tx");
+        assert_eq!(mixed_tx.auth.len(), 2);
+        assert_eq!(mixed_tx.auth[0].addr_version(), ADDR_VERSION_SQISIGN_L1);
+        assert_eq!(
+            mixed_tx.auth[1].addr_version(),
+            ADDR_VERSION_MULTISIG_SQISIGN_L1
+        );
+
+        let (mixed_txid, mixed_fee) = chain.add_to_mempool(mixed_tx).expect("mempool mixed tx");
+        assert_eq!(mixed_fee, 200_000);
+        let (b6, h6, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        assert_eq!(h6, 6);
+        assert!(b6.transactions.iter().any(|t| t.txid() == mixed_txid));
+        assert_eq!(chain.utxos_for_addresses(&[bob_hash]).len(), 1);
+        assert!(chain.utxos_for_addresses(&[vault_hash]).is_empty());
     }
 }

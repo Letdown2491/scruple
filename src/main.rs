@@ -12,14 +12,18 @@ use clap::{Parser, Subcommand};
 use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState};
 use scruple::crypto::{parse_address, Hash32};
 use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
-use scruple::params::{Network, NetworkParams, GRAINS_PER_SCRUPLE, SYMBOL, TICKER};
+use scruple::params::{
+    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, GRAINS_PER_SCRUPLE, SYMBOL, TICKER,
+};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
     call_rpc, read_rpc_cookie, run_continuous_miner, start_rpc, ChainInfo, ContinuousMineConfig,
     SpendableUtxo, RPC_COOKIE_FILENAME,
 };
 use scruple::types::OutPoint;
-use scruple::wallet::{Wallet, WalletError, DEFAULT_GAP_LIMIT};
+use scruple::wallet::{
+    MultisigDescriptor, PartialTx, Wallet, WalletError, DEFAULT_GAP_LIMIT,
+};
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -84,6 +88,11 @@ enum Commands {
     Wallet {
         #[command(subcommand)]
         action: WalletAction,
+    },
+    /// Native M-of-N SQIsign multisig (`xsl2:`) address derivation & offline JSON cosigning
+    Multisig {
+        #[command(subcommand)]
+        action: MultisigAction,
     },
     /// Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
     Node {
@@ -164,7 +173,7 @@ enum Commands {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Explicit xsl1:... reward address (overrides --wallet)
+        /// Explicit xsl1:... or xsl2:... reward address (overrides --wallet)
         #[arg(long)]
         to: Option<String>,
         /// Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
@@ -211,7 +220,7 @@ enum Commands {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Recipient address (xsl1:<64-hex>)
+        /// Recipient address (xsl1:<64-hex> or xsl2:<64-hex>)
         #[arg(long)]
         to: String,
         /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5)
@@ -280,6 +289,91 @@ enum WalletAction {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
+    },
+    /// Print the 83-byte SQIsign public key hex (166 hex chars) for a wallet address index so cosigners can build a multisig vault
+    Pubkey {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// HD address index (or 0-based position for legacy wallets)
+        #[arg(long, default_value_t = 0)]
+        index: u32,
+        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MultisigAction {
+    /// Derive a canonical M-of-N SQIsign multisig address (`xsl2:<64-hex>`) from N cosigner public keys
+    Address {
+        /// Required signature threshold M (1 <= M <= N <= 15)
+        #[arg(long)]
+        threshold: u8,
+        /// 83-byte SQIsign public key hex (166 hex chars; repeat N times, sorted canonically)
+        #[arg(long = "pubkey", required = true)]
+        pubkeys: Vec<String>,
+    },
+    /// Query mature multisig UTXOs from a node and build an unsigned PartialTx JSON file for offline cosigning
+    Propose {
+        #[arg(long, default_value = "127.0.0.1:18332")]
+        rpc: String,
+        /// Node data directory (reads <data-dir>/.cookie automatically)
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+        #[arg(long, alias = "rpc-cookie")]
+        cookie: Option<String>,
+        /// Required signature threshold M (1 <= M <= N <= 15)
+        #[arg(long)]
+        threshold: u8,
+        /// 83-byte SQIsign public key hex (166 hex chars; repeat N times)
+        #[arg(long = "pubkey", required = true)]
+        pubkeys: Vec<String>,
+        /// Recipient address (`xsl1:<64-hex>` or `xsl2:<64-hex>`)
+        #[arg(long)]
+        to: String,
+        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5)
+        #[arg(long)]
+        amount: String,
+        /// Fee in Scruples (exact decimal XSL; default 0.001 XSL = 100,000 grains)
+        #[arg(long, default_value = "0.001")]
+        fee: String,
+        /// Output path for the unsigned PartialTx JSON file
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Offline-sign a PartialTx JSON file with any matching SQIsign cosigner key(s) in a local wallet
+    Sign {
+        /// Input PartialTx JSON path
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Cosigner wallet file
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Output path for the updated PartialTx JSON (defaults to updating `--in` in place)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Verify collected threshold signatures on a PartialTx JSON, assemble the canonical Transaction, and optionally broadcast
+    Finalize {
+        /// Input PartialTx JSON path
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Broadcast the finalized transaction to a running node via `submit_tx` RPC
+        #[arg(long, default_value_t = false)]
+        broadcast: bool,
+        #[arg(long, default_value = "127.0.0.1:18332")]
+        rpc: String,
+        /// Node data directory (reads <data-dir>/.cookie automatically when --broadcast is set)
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+        #[arg(long, alias = "rpc-cookie")]
+        cookie: Option<String>,
     },
 }
 
@@ -779,6 +873,154 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
+            WalletAction::Pubkey {
+                wallet,
+                index,
+                passphrase,
+            } => {
+                let (w, _, _) = load_existing_wallet(&wallet, passphrase)?;
+                let rec = w
+                    .keys
+                    .iter()
+                    .find(|k| k.index == Some(index))
+                    .or_else(|| w.keys.get(index as usize))
+                    .ok_or_else(|| {
+                        format!(
+                            "wallet {} has no key at index {index} (has {} key(s))",
+                            wallet.display(),
+                            w.keys.len()
+                        )
+                    })?;
+                println!("{}", rec.pubkey_hex);
+            }
+        },
+        Commands::Multisig { action } => match action {
+            MultisigAction::Address { threshold, pubkeys } => {
+                let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
+                    .map_err(|e| e.to_string())?;
+                let addr = desc.address().map_err(|e| e.to_string())?;
+                println!("{addr}");
+            }
+            MultisigAction::Propose {
+                rpc,
+                data_dir,
+                cookie,
+                threshold,
+                pubkeys,
+                to,
+                amount,
+                fee,
+                out,
+            } => {
+                let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+                let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
+                    .map_err(|e| e.to_string())?;
+                let ms_hash = desc.addr_hash().map_err(|e| e.to_string())?;
+                let ms_addr = desc.address().map_err(|e| e.to_string())?;
+                let (recipient_ver, recipient_hash) = parse_address(&to)?;
+                let amount_grains = parse_scruples(&amount)?;
+                if amount_grains == 0 {
+                    return Err("amount must be greater than zero".into());
+                }
+                let fee_grains = parse_scruples(&fee)?;
+
+                let val = call_rpc(
+                    &rpc,
+                    "utxos",
+                    serde_json::json!({ "addr_hashes": [hex::encode(ms_hash)] }),
+                    Some(&rpc_cookie),
+                )?;
+                let list: Vec<SpendableUtxo> =
+                    serde_json::from_value(val).map_err(|e| e.to_string())?;
+                let mature: Vec<_> = list
+                    .into_iter()
+                    .filter(|u| {
+                        u.mature
+                            && u.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                    })
+                    .map(|u| (u.outpoint, u.utxo))
+                    .collect();
+
+                let partial = PartialTx::propose(
+                    desc,
+                    &mature,
+                    recipient_ver,
+                    recipient_hash,
+                    amount_grains,
+                    fee_grains,
+                )
+                .map_err(|e| e.to_string())?;
+                partial.save(&out).map_err(|e| e.to_string())?;
+
+                println!(
+                    "Proposed {}-of-{} multisig PartialTx to {}:",
+                    threshold,
+                    pubkeys.len(),
+                    out.display()
+                );
+                println!("  vault:   {ms_addr}");
+                println!("  txid:    {}", hex::encode(partial.txid()));
+                println!("  inputs:  {}", partial.inputs.len());
+                println!("  outputs: {}", partial.outputs.len());
+            }
+            MultisigAction::Sign {
+                input,
+                wallet,
+                passphrase,
+                out,
+            } => {
+                let mut partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
+                let (w, _, _) = load_existing_wallet(&wallet, passphrase)?;
+                let added = partial.sign_with_wallet(&w).map_err(|e| e.to_string())?;
+                let out_path = out.unwrap_or(input);
+                partial.save(&out_path).map_err(|e| e.to_string())?;
+                let progress = partial.signature_progress().map_err(|e| e.to_string())?;
+                println!(
+                    "Signed PartialTx ({added} new signature(s) added) -> {}:",
+                    out_path.display()
+                );
+                println!("  txid: {}", hex::encode(partial.txid()));
+                for (addr, have, need) in progress {
+                    println!("  {addr}: {have}/{need} signatures");
+                }
+            }
+            MultisigAction::Finalize {
+                input,
+                broadcast,
+                rpc,
+                data_dir,
+                cookie,
+            } => {
+                let partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
+                let tx = partial.finalize().map_err(|e| e.to_string())?;
+                let raw = tx.to_bytes();
+                let tx_hex = hex::encode(&raw);
+                if broadcast {
+                    let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+                    let res = call_rpc(
+                        &rpc,
+                        "submit_tx",
+                        serde_json::json!({ "tx_hex": tx_hex }),
+                        Some(&rpc_cookie),
+                    )?;
+                    println!(
+                        "Broadcasted SQIsign multisig transaction ({} bytes):",
+                        raw.len()
+                    );
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "txid": hex::encode(tx.txid()),
+                            "wtxid": hex::encode(tx.wtxid()),
+                            "bytes": raw.len(),
+                            "tx_hex": tx_hex,
+                        }))
+                        .unwrap()
+                    );
+                }
+            }
         },
         Commands::Node {
             network,
@@ -1115,7 +1357,7 @@ fn run() -> Result<(), String> {
             fee,
         } => {
             let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
-            let (_ver, recipient_hash) = parse_address(&to)?;
+            let (recipient_ver, recipient_hash) = parse_address(&to)?;
             let amount_grains = parse_scruples(&amount)?;
             if amount_grains == 0 {
                 return Err("amount must be greater than zero".into());
@@ -1142,14 +1384,20 @@ fn run() -> Result<(), String> {
                 .collect();
 
             let tx = w
-                .build_and_sign_tx(&mature, recipient_hash, amount_grains, fee_grains)
+                .build_and_sign_tx_to(
+                    &mature,
+                    recipient_ver,
+                    recipient_hash,
+                    amount_grains,
+                    fee_grains,
+                )
                 .map_err(|e| e.to_string())?;
 
             // Persist pending spend & derived change key BEFORE broadcasting so a crash
             // right after broadcast cannot lose the double-spend lock; roll back on RPC error.
             let prev_pending = w.pending_spent.clone();
             let prev_history_len = w.tx_history.len();
-            w.record_pending_tx(&tx, recipient_hash, amount_grains, fee_grains);
+            w.record_pending_tx_to(&tx, recipient_ver, recipient_hash, amount_grains, fee_grains);
             w.save_with_passphrase(&wallet, pass_str(&save_pass)).map_err(|e| {
                 format!("failed to persist pending spend to wallet before broadcast: {e}")
             })?;
@@ -1324,6 +1572,133 @@ mod tests {
                 assert!(prune.is_none());
             }
             _ => panic!("expected Node"),
+        }
+    }
+
+    #[test]
+    fn multisig_and_wallet_pubkey_cli_parsing() {
+        let cli_pk =
+            Cli::try_parse_from(["scruple", "wallet", "pubkey", "--wallet", "w1.json"]).unwrap();
+        match cli_pk.command {
+            Commands::Wallet {
+                action: WalletAction::Pubkey { wallet, index, .. },
+            } => {
+                assert_eq!(wallet, PathBuf::from("w1.json"));
+                assert_eq!(index, 0);
+            }
+            _ => panic!("expected Wallet Pubkey"),
+        }
+
+        let pk_a = "11".repeat(83);
+        let pk_b = "22".repeat(83);
+        let cli_addr = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "address",
+            "--threshold",
+            "2",
+            "--pubkey",
+            &pk_a,
+            "--pubkey",
+            &pk_b,
+        ])
+        .unwrap();
+        match cli_addr.command {
+            Commands::Multisig {
+                action: MultisigAction::Address { threshold, pubkeys },
+            } => {
+                assert_eq!(threshold, 2);
+                assert_eq!(pubkeys.len(), 2);
+            }
+            _ => panic!("expected Multisig Address"),
+        }
+
+        let cli_prop = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "propose",
+            "--threshold",
+            "2",
+            "--pubkey",
+            &pk_a,
+            "--pubkey",
+            &pk_b,
+            "--to",
+            &format!("xsl2:{}", "aa".repeat(32)),
+            "--amount",
+            "0.5",
+            "--out",
+            "partial.json",
+        ])
+        .unwrap();
+        match cli_prop.command {
+            Commands::Multisig {
+                action:
+                    MultisigAction::Propose {
+                        threshold,
+                        pubkeys,
+                        amount,
+                        fee,
+                        out,
+                        ..
+                    },
+            } => {
+                assert_eq!(threshold, 2);
+                assert_eq!(pubkeys.len(), 2);
+                assert_eq!(amount, "0.5");
+                assert_eq!(fee, "0.001");
+                assert_eq!(out, PathBuf::from("partial.json"));
+            }
+            _ => panic!("expected Multisig Propose"),
+        }
+
+        let cli_sign = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "sign",
+            "--in",
+            "partial.json",
+            "--wallet",
+            "w1.json",
+        ])
+        .unwrap();
+        match cli_sign.command {
+            Commands::Multisig {
+                action:
+                    MultisigAction::Sign {
+                        input,
+                        wallet,
+                        out,
+                        ..
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("partial.json"));
+                assert_eq!(wallet, PathBuf::from("w1.json"));
+                assert!(out.is_none());
+            }
+            _ => panic!("expected Multisig Sign"),
+        }
+
+        let cli_fin = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "finalize",
+            "--in",
+            "partial.json",
+            "--broadcast",
+        ])
+        .unwrap();
+        match cli_fin.command {
+            Commands::Multisig {
+                action:
+                    MultisigAction::Finalize {
+                        input, broadcast, ..
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("partial.json"));
+                assert!(broadcast);
+            }
+            _ => panic!("expected Multisig Finalize"),
         }
     }
 }

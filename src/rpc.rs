@@ -1320,11 +1320,15 @@ fn dispatch_rpc(
                 Some(s) => s,
                 None => return err_resp("missing address"),
             };
-            let (_ver, reward_hash) = match parse_address(addr_str) {
+            let (ver, reward_hash) = match parse_address(addr_str) {
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
-            let (block, seed, height) = ctx.chain.lock().unwrap().build_block_template(reward_hash);
+            let (block, seed, height) = ctx
+                .chain
+                .lock()
+                .unwrap()
+                .build_block_template_to(ver, reward_hash);
             let raw = block.to_bytes();
             ok_resp(serde_json::json!({
                 "height": height,
@@ -1425,7 +1429,7 @@ fn dispatch_rpc(
                 Some(s) => s,
                 None => return err_resp("missing address"),
             };
-            let (_ver, reward_hash) = match parse_address(addr_str) {
+            let (ver, reward_hash) = match parse_address(addr_str) {
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
@@ -1466,8 +1470,11 @@ fn dispatch_rpc(
                     return err_resp("node is shutting down");
                 }
                 // Build template under short lock, search nonce across worker threads without holding chain lock.
-                let (mut block, seed, _next_h) =
-                    ctx.chain.lock().unwrap().build_block_template(reward_hash);
+                let (mut block, seed, _next_h) = ctx
+                    .chain
+                    .lock()
+                    .unwrap()
+                    .build_block_template_to(ver, reward_hash);
                 let cancel = Arc::new(AtomicBool::new(false));
                 let watcher_done = Arc::new(AtomicBool::new(false));
                 let w_ctx = Arc::clone(ctx);
