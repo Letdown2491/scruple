@@ -17,7 +17,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 - **Emission:** `1 ℈` (`1 XSL`) per block forever (no halvings, no premine, ~`105,120 XSL/year`)
 - **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
 - **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, optional block pruning (`--prune <N>`), and optional persistent transaction index (`--txindex`, mutually exclusive with `--prune`)
-- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`), gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), and pending outgoing spend locking
+- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`, separate even receive `0, 2, 4, ...` and odd change `1, 3, 5, ...` indices with auto-skip of already-used addresses), exclusive OS lockfile (`<wallet>.lock`, mode `0600`) preventing concurrent CLI/GUI writes, gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), pending outgoing spend locking, and two-step GUI Send confirmation with chain-synced transaction history
 - **Network & RPC:** Persistent framed TCP P2P with per-network magic (`XSL1` mainnet / `XSLT` testnet / `XSLD` devnet), headers-first sync, DNS seed bootstrapping (`scruple.money`), atomic `peers.json` persistence, `--external-addr` NAT/VPS advertisement, `/16` IPv4 & `/32` IPv6 outbound subnet diversity (with explicit `--peer` LAN full-mesh support), misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
 
 ---
@@ -158,9 +158,9 @@ When running multiple machines on the same home LAN (same `/16`, e.g. `192.168.1
 
 ---
 
-## Wallet Recovery & Rescan
+## Wallet Recovery, Locking & Safe Sending
 
-A single 24-word BIP-39 phrase deterministically recovers every receiving and change SQIsign address:
+A single 24-word BIP-39 phrase deterministically recovers every receiving (`0, 2, 4, ...`) and internal change (`1, 3, 5, ...`) SQIsign address. While `scruple-gui` or mutating/signing CLI commands (`wallet new`, `wallet recover`, `wallet rescan`, `send`, `mine --wallet`, `multisig sign`) hold a wallet open, an exclusive OS-level sidecar lockfile (`<wallet>.lock`, mode `0600`, automatically released on exit or crash) prevents concurrent processes from clobbering the wallet or reusing HD indices. In `scruple-gui`, sending requires entering an explicit amount and completing a two-step **Review & Send → Confirm & Broadcast** confirmation, and the Transaction History table stays synced directly with the blockchain (`Mined`, `Received`, `Sent`, `Self`, and `Pending` mempool transactions).
 
 ```bash
 # Recover wallet from 24-word phrase (prompts on stdin for mnemonic & passphrase without shell history)

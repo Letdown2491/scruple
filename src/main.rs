@@ -22,7 +22,7 @@ use scruple::rpc::{
 };
 use scruple::types::OutPoint;
 use scruple::wallet::{
-    MultisigDescriptor, PartialTx, Wallet, WalletError, DEFAULT_GAP_LIMIT,
+    MultisigDescriptor, PartialTx, Wallet, WalletError, WalletFileLock, DEFAULT_GAP_LIMIT,
 };
 use zeroize::Zeroizing;
 
@@ -863,6 +863,7 @@ fn run() -> Result<(), String> {
                 encrypt,
                 passphrase,
             } => {
+                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
                 if !wallet.exists() {
                     let passphrase = new_wallet_passphrase(passphrase, encrypt)?;
                     let (w, mnemonic) = Wallet::create_new();
@@ -916,6 +917,13 @@ fn run() -> Result<(), String> {
                         wallet.display()
                     ));
                 }
+                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
+                if wallet.exists() {
+                    return Err(format!(
+                        "wallet file {} already exists; refusing to overwrite it (choose another --wallet path)",
+                        wallet.display()
+                    ));
+                }
                 let mnemonic = match mnemonic {
                     Some(m) => Zeroizing::new(m),
                     None => read_secret_line("Enter 24-word recovery phrase: ")?,
@@ -950,6 +958,7 @@ fn run() -> Result<(), String> {
                 passphrase,
                 gap_limit,
             } => {
+                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
                 let summary = w
@@ -1000,11 +1009,12 @@ fn run() -> Result<(), String> {
                     println!("  (no addresses)");
                 } else {
                     for (i, k) in w.keys.iter().enumerate() {
-                        let idx_str = k
-                            .index
-                            .map(|idx| format!("{idx}"))
-                            .unwrap_or_else(|| format!("legacy-{i}"));
-                        println!("  [{idx_str}] {}", k.address);
+                        let idx_str = match k.index {
+                            Some(idx) if k.is_change() => format!("[{idx}] (change)"),
+                            Some(idx) => format!("[{idx}] (receive)"),
+                            None => format!("[legacy-{i}]"),
+                        };
+                        println!("  {idx_str} {}", k.address);
                     }
                 }
                 if !w.tx_history.is_empty() {
@@ -1173,6 +1183,7 @@ fn run() -> Result<(), String> {
                 passphrase,
                 out,
             } => {
+                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
                 let mut partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
                 let (w, _, _) = load_existing_wallet(&wallet, passphrase)?;
                 let added = partial.sign_with_wallet(&w).map_err(|e| e.to_string())?;
@@ -1418,11 +1429,11 @@ fn run() -> Result<(), String> {
             threads,
             full_mem,
         } => {
-            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let address = if let Some(addr) = to {
                 addr
             } else {
                 let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
+                let _wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
                 if !path.exists() {
                     let passphrase = new_wallet_passphrase(passphrase, false)?;
                     let (w, mnemonic) = Wallet::create_new();
@@ -1453,6 +1464,7 @@ fn run() -> Result<(), String> {
                     }
                 }
             };
+            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let thread_count = threads.max(1);
             if continuous {
                 signals::install_stop_handlers();
@@ -1541,8 +1553,24 @@ fn run() -> Result<(), String> {
             let prev_pending = w.pending_spent.len();
             w.reconcile_with_owned_outpoints(&live_outpoints);
             if w.pending_spent.len() != prev_pending {
-                if let Err(e) = w.save_with_passphrase(&wallet, pass_str(&save_pass)) {
-                    eprintln!("[warn] failed to persist reconciled wallet {}: {e}", wallet.display());
+                match WalletFileLock::acquire(&wallet) {
+                    Ok(_wallet_lock) => {
+                        if let Err(e) = w.save_with_passphrase(&wallet, pass_str(&save_pass)) {
+                            eprintln!(
+                                "[warn] failed to persist reconciled wallet {}: {e}",
+                                wallet.display()
+                            );
+                        }
+                    }
+                    Err(WalletError::WalletLocked(_)) => {
+                        // Another active process (e.g. scruple-gui) holds the lock and handles reconciliation.
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[warn] failed to lock wallet {} for reconciliation: {e}",
+                            wallet.display()
+                        );
+                    }
                 }
             }
 
@@ -1587,13 +1615,14 @@ fn run() -> Result<(), String> {
             amount,
             fee,
         } => {
-            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+            let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
             let (recipient_ver, recipient_hash) = parse_address(&to)?;
             let amount_grains = parse_scruples(&amount)?;
             if amount_grains == 0 {
                 return Err("amount must be greater than zero".into());
             }
             let fee_grains = parse_scruples(&fee)?;
+            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
 
             let hashes: Vec<String> = w.keys.iter().map(|k| k.addr_hash_hex.clone()).collect();
@@ -1614,15 +1643,44 @@ fn run() -> Result<(), String> {
                 .map(|u| (u.outpoint, u.utxo))
                 .collect();
 
+            let mut rpc_check_err: Option<String> = None;
             let tx = w
-                .build_and_sign_tx_to(
+                .build_and_sign_tx_checked(
                     &mature,
                     recipient_ver,
                     recipient_hash,
                     amount_grains,
                     fee_grains,
+                    |candidate: &Hash32| {
+                        if rpc_check_err.is_some() {
+                            return false;
+                        }
+                        match call_rpc(
+                            &rpc,
+                            "utxos",
+                            serde_json::json!({ "addr_hashes": [hex::encode(candidate)] }),
+                            Some(&rpc_cookie),
+                        ) {
+                            Ok(val) => match serde_json::from_value::<Vec<SpendableUtxo>>(val) {
+                                Ok(utxos) => !utxos.is_empty(),
+                                Err(e) => {
+                                    rpc_check_err = Some(format!(
+                                        "failed to parse utxos RPC response for change check: {e}"
+                                    ));
+                                    false
+                                }
+                            },
+                            Err(e) => {
+                                rpc_check_err = Some(e);
+                                false
+                            }
+                        }
+                    },
                 )
                 .map_err(|e| e.to_string())?;
+            if let Some(e) = rpc_check_err {
+                return Err(e);
+            }
 
             // Persist pending spend & derived change key BEFORE broadcasting so a crash
             // right after broadcast cannot lose the double-spend lock; roll back on RPC error.

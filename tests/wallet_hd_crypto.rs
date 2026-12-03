@@ -40,28 +40,33 @@ fn deterministic_sqisign_hd_recovery_rescan_and_spend_recovered_change() {
     let sig = sign_message(&sk1, b"deterministic test").unwrap();
     verify_signature(&pk2, b"deterministic test", &sig).unwrap();
 
-    // 2. Derive sparse addresses: leave indices 1..=3 unused, receive at index 0 and index 4,
-    //    then spend index 0 -> creates deterministic change at index 5 (past an initial gap of 4)!
+    // 2. Derive sparse receive addresses (even indices): leave 2, 4, 6 unused, receive at 0 and 8,
+    //    then spend index 0 -> creates deterministic change at odd index 1!
     let addr0 = orig.keys[0].addr_hash().unwrap();
-    let _u1 = orig.next_address(); // index 1 (unused)
-    let _u2 = orig.next_address(); // index 2 (unused)
-    let _u3 = orig.next_address(); // index 3 (unused)
-    let addr4 = orig.next_address().addr_hash().unwrap(); // index 4
+    let _u2 = orig.next_address(); // even index 2 (unused)
+    let _u4 = orig.next_address(); // even index 4 (unused)
+    let _u6 = orig.next_address(); // even index 6 (unused)
+    let rec8 = orig.next_address(); // even index 8
+    assert_eq!(rec8.index, Some(8));
+    assert!(!rec8.is_change());
+    let addr8 = rec8.addr_hash().unwrap();
 
-    // Mine blocks 1..=4: block 1 -> addr0, block 2 -> addr4, blocks 3..=4 -> burn/other.
+    // Mine blocks 1..=4: block 1 -> addr0, block 2 -> addr8, blocks 3..=4 -> burn/other.
     chain.mine_one_block(addr0, &mut pow).unwrap();
-    chain.mine_one_block(addr4, &mut pow).unwrap();
+    chain.mine_one_block(addr8, &mut pow).unwrap();
     chain.mine_one_block([0xee; 32], &mut pow).unwrap();
     chain.mine_one_block([0xee; 32], &mut pow).unwrap();
 
-    // Spend addr0's mature coinbase -> 0.3 XSL to external recipient + 0.699 XSL change to HD index 5!
+    // Spend addr0's mature coinbase -> 0.3 XSL to external recipient + 0.699 XSL change to odd HD index 1!
     let external_recipient = [0xdd; 32];
     let orig_utxos = chain.utxos_for_addresses(&[addr0]);
     assert_eq!(orig_utxos.len(), 1);
     let spend_tx = orig
         .build_and_sign_tx(&orig_utxos, external_recipient, 30_000_000, 100_000)
         .unwrap();
-    assert_eq!(orig.next_index, 6); // index 5 was auto-derived for change!
+    assert_eq!(orig.next_receive_index, 10);
+    assert_eq!(orig.next_change_index, 3); // odd index 1 was auto-derived for change!
+    assert_eq!(orig.next_index, 10);
     chain.add_to_mempool(spend_tx).unwrap();
     chain.mine_one_block([0xee; 32], &mut pow).unwrap();
 
@@ -70,12 +75,15 @@ fn deterministic_sqisign_hd_recovery_rescan_and_spend_recovered_change() {
     let mut recovered = Wallet::from_mnemonic(&phrase, 2).expect("recover 24-word mnemonic");
     assert_eq!(recovered.keys.len(), 2);
 
-    // Rescan with gap_limit = 5 discovers index 4 (past 3 unused indices 1..=3) AND index 5 (change)!
+    // Rescan with gap_limit = 5 discovers even index 8 (past 3 unused receive indices 2,4,6)
+    // AND odd change index 1, plus 5 trailing unused on BOTH even (10..=18) and odd (3..=11) chains!
     let summary = recovered.rescan_utxos(&utxo_map, 5).expect("rescan");
-    assert_eq!(summary.matched_utxos, 2); // addr4 coinbase (1.0 XSL) + index 5 change (0.699 XSL)
+    assert_eq!(summary.matched_utxos, 2); // addr8 coinbase (1.0 XSL) + odd index 1 change (0.699 XSL)
     assert_eq!(summary.total_balance, GRAINS_PER_SCRUPLE + 69_900_000);
-    assert_eq!(summary.highest_used_index, Some(5));
-    assert_eq!(recovered.keys.len(), 11); // indices 0..=10 (5 + 5 trailing unused)
+    assert_eq!(summary.highest_used_index, Some(8));
+    assert_eq!(recovered.keys.len(), 16); // 10 even (0..=18) + 6 odd (1..=11)
+    assert_eq!(recovered.next_receive_index, 10);
+    assert_eq!(recovered.next_change_index, 3);
 
     // Verify RPC-style batch `rescan_with_query` produces identical results.
     let mut recovered_rpc = Wallet::from_mnemonic(&phrase, 2).unwrap();
@@ -88,13 +96,20 @@ fn deterministic_sqisign_hd_recovery_rescan_and_spend_recovered_change() {
         .unwrap();
     assert_eq!(rpc_summary, summary);
 
-    // 4. Recovered wallet can immediately spend the recovered change UTXO at index 5!
-    let change_addr = recovered.keys[5].addr_hash().unwrap();
+    // 4. Recovered wallet can immediately spend the recovered change UTXO at odd index 1!
+    let change_rec = recovered
+        .keys
+        .iter()
+        .find(|k| k.index == Some(1))
+        .expect("recovered odd change key at index 1");
+    assert!(change_rec.is_change());
+    let change_addr = change_rec.addr_hash().unwrap();
     let change_utxos = chain.utxos_for_addresses(&[change_addr]);
     assert_eq!(change_utxos.len(), 1);
     let follow_up = recovered
         .build_and_sign_tx(&change_utxos, external_recipient, 20_000_000, 100_000)
         .expect("recovered wallet signs spend of change UTXO");
+    assert_eq!(recovered.next_change_index, 5); // next change derived at odd index 3
     chain
         .add_to_mempool(follow_up)
         .expect("node accepts SQIsign tx signed by recovered wallet");

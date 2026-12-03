@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -10,7 +10,7 @@ use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
 use scruple::chain::{ChainConfig, ChainState};
-use scruple::crypto::{parse_address, Hash32};
+use scruple::crypto::{format_address, parse_address, Hash32};
 use scruple::p2p::{
     start_p2p, BanInfo, NodeContext, NodeContextConfig, PeerDirection, PeerInfo, PEERS_FILENAME,
 };
@@ -20,10 +20,16 @@ use scruple::params::{
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine, RandomXMiner, RandomXMode};
 use scruple::rpc::start_rpc;
-use scruple::types::OutPoint;
-use scruple::wallet::{Wallet, WalletBalance, DEFAULT_GAP_LIMIT};
+use scruple::types::{Block, OutPoint, Output, Transaction};
+use scruple::wallet::{
+    TxDirection, TxHistoryEntry, Wallet, WalletBalance, WalletFileLock, DEFAULT_GAP_LIMIT,
+};
 
 const MIN_PRUNE_KEEP: u64 = 288;
+const DEFAULT_SEND_AMOUNT: &str = "";
+const DEFAULT_SEND_FEE: &str = "0.001";
+const HISTORY_SCAN_BATCH_BLOCKS: u64 = 64;
+const MAX_UI_HISTORY_ROWS: usize = 500;
 
 #[derive(Parser)]
 #[command(
@@ -108,6 +114,57 @@ struct StaticChainInfo {
     prune_keep: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryKind {
+    Mined,
+    Received,
+    Sent,
+    SelfTransfer,
+}
+
+impl HistoryKind {
+    fn label(self) -> &'static str {
+        match self {
+            HistoryKind::Mined => "Mined",
+            HistoryKind::Received => "Received",
+            HistoryKind::Sent => "Sent",
+            HistoryKind::SelfTransfer => "Self",
+        }
+    }
+
+    fn color(self) -> egui::Color32 {
+        match self {
+            HistoryKind::Mined => egui::Color32::from_rgb(240, 200, 100),
+            HistoryKind::Received => egui::Color32::from_rgb(120, 225, 145),
+            HistoryKind::Sent => egui::Color32::from_rgb(245, 130, 125),
+            HistoryKind::SelfTransfer => egui::Color32::from_rgb(130, 195, 245),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChainTxHistoryRow {
+    txid_hex: String,
+    kind: HistoryKind,
+    amount: u64,
+    fee: u64,
+    confirmed: bool,
+    height: Option<u64>,
+    timestamp: u64,
+    confirmations: u64,
+    counterparty: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSendConfirm {
+    recipient_addr: String,
+    recipient_version: u8,
+    recipient_hash: Hash32,
+    amount: u64,
+    fee: u64,
+    total: u64,
+}
+
 #[derive(Clone, Default)]
 struct UiSnapshot {
     height: u64,
@@ -121,6 +178,8 @@ struct UiSnapshot {
     chain_busy: bool,
     wallet_balance: Option<WalletBalance>,
     owned_outpoints: Option<(u64, HashSet<OutPoint>)>,
+    chain_history: Vec<ChainTxHistoryRow>,
+    history_scanning: bool,
     recent_blocks: Vec<(u64, String, usize, usize, u64)>,
     mempool_rows: Vec<String>,
     effective_listen_addr: String,
@@ -134,6 +193,7 @@ struct ScrupleApp {
     ctx: Arc<NodeContext>,
     wallet: Arc<Mutex<Option<Wallet>>>,
     wallet_path: PathBuf,
+    _wallet_lock: WalletFileLock,
     wallet_encrypted_on_disk: bool,
     active_passphrase: Option<Zeroizing<String>>,
     network: Network,
@@ -157,6 +217,8 @@ struct ScrupleApp {
     send_to: String,
     send_amount: String,
     send_fee: String,
+    pending_send: Option<PendingSendConfirm>,
+    show_change_addresses: bool,
     new_peer: String,
     status_msg: Option<(bool, String)>, // (is_error, message)
 
@@ -175,6 +237,7 @@ impl ScrupleApp {
         ctx: Arc<NodeContext>,
         wallet: Option<Wallet>,
         wallet_path: PathBuf,
+        wallet_lock: WalletFileLock,
         wallet_encrypted_on_disk: bool,
         network: Network,
         rpc_addr: String,
@@ -213,6 +276,7 @@ impl ScrupleApp {
             ctx,
             wallet,
             wallet_path,
+            _wallet_lock: wallet_lock,
             wallet_encrypted_on_disk,
             active_passphrase: None,
             network,
@@ -238,8 +302,10 @@ impl ScrupleApp {
             miner_full_mem: false,
             tab: Tab::Overview,
             send_to: String::new(),
-            send_amount: "0.1".to_string(),
-            send_fee: "0.001".to_string(),
+            send_amount: DEFAULT_SEND_AMOUNT.to_string(),
+            send_fee: DEFAULT_SEND_FEE.to_string(),
+            pending_send: None,
+            show_change_addresses: false,
             new_peer: String::new(),
             status_msg: None,
             unlock_passphrase: Zeroizing::new(String::new()),
@@ -359,6 +425,7 @@ impl ScrupleApp {
             return;
         }
         self.stop_background_miner();
+        self.pending_send = None;
         *self.wallet.lock().unwrap() = None;
         if let Some(mut p) = self.active_passphrase.take() {
             p.zeroize();
@@ -735,32 +802,27 @@ impl ScrupleApp {
         ));
     }
 
-    fn submit_send(&mut self) {
-        let (recipient_version, recipient_hash) = match parse_address(self.send_to.trim()) {
-            Ok(v) => v,
-            Err(e) => {
-                self.set_err(e);
-                return;
-            }
-        };
-        let amount = match parse_scruples(&self.send_amount) {
-            Ok(v) if v > 0 => v,
-            Ok(_) => {
-                self.set_err("Send amount must be greater than zero");
-                return;
+    fn review_send(&mut self) {
+        if !self.is_wallet_unlocked() {
+            self.pending_send = None;
+            self.set_err("Unlock or create a wallet before sending.");
+            return;
+        }
+        match validate_send_inputs(&self.send_to, &self.send_amount, &self.send_fee) {
+            Ok(pending) => {
+                self.pending_send = Some(pending);
+                self.status_msg = None;
             }
             Err(e) => {
+                self.pending_send = None;
                 self.set_err(e);
-                return;
             }
-        };
-        let fee = match parse_scruples(&self.send_fee) {
-            Ok(v) => v,
-            Err(e) => {
-                self.set_err(e);
-                return;
-            }
-        };
+        }
+    }
+
+    fn submit_send_confirmed(&mut self, pending: PendingSendConfirm) {
+        // Clear pending confirmation immediately to prevent accidental double-clicks.
+        self.pending_send = None;
 
         let addr_hashes_res: Result<Vec<Hash32>, String> = {
             let guard = self.wallet.lock().unwrap();
@@ -782,7 +844,7 @@ impl ScrupleApp {
             return;
         }
 
-        let (owned_utxos, mature_utxos) = {
+        let (owned_utxos, mature_utxos, mempool_output_hashes) = {
             let chain = self.ctx.chain.lock().unwrap();
             let next_h = chain.height() + 1;
             let maturity = chain.params.coinbase_maturity;
@@ -792,7 +854,12 @@ impl ScrupleApp {
                 .filter(|(op, u)| !u.is_coinbase || next_h >= op.height.saturating_add(maturity))
                 .cloned()
                 .collect::<Vec<_>>();
-            (owned, mature)
+            let mp_hashes: HashSet<Hash32> = chain
+                .mempool_txs()
+                .into_iter()
+                .flat_map(|tx| tx.outputs.into_iter().map(|o| o.addr_hash))
+                .collect();
+            (owned, mature, mp_hashes)
         };
         let live_outpoints: HashSet<OutPoint> = owned_utxos.iter().map(|(op, _)| *op).collect();
 
@@ -801,12 +868,24 @@ impl ScrupleApp {
             match guard.as_mut() {
                 Some(w) => {
                     w.reconcile_with_owned_outpoints(&live_outpoints);
-                    w.build_and_sign_tx_to(
+                    w.build_and_sign_tx_checked(
                         &mature_utxos,
-                        recipient_version,
-                        recipient_hash,
-                        amount,
-                        fee,
+                        pending.recipient_version,
+                        pending.recipient_hash,
+                        pending.amount,
+                        pending.fee,
+                        |hash: &Hash32| {
+                            if mempool_output_hashes.contains(hash) {
+                                return true;
+                            }
+                            !self
+                                .ctx
+                                .chain
+                                .lock()
+                                .unwrap()
+                                .utxos_for_addresses(&[*hash])
+                                .is_empty()
+                        },
                     )
                     .map_err(|e| e.to_string())
                 }
@@ -830,9 +909,9 @@ impl ScrupleApp {
                     if let Some(w) = guard.as_mut() {
                         w.record_pending_tx_to(
                             &tx,
-                            recipient_version,
-                            recipient_hash,
-                            amount,
+                            pending.recipient_version,
+                            pending.recipient_hash,
+                            pending.amount,
                             paid_fee,
                         );
                         let _ = self.save_wallet_locked(w);
@@ -846,6 +925,7 @@ impl ScrupleApp {
                     format_scruples(paid_fee)
                 ));
                 self.send_to.clear();
+                self.send_amount.clear();
             }
             Err(e) => self.set_err(e.to_string()),
         }
@@ -1406,6 +1486,43 @@ impl eframe::App for ScrupleApp {
                                     ui.end_row();
                                 });
                         });
+
+                        if wallet_unlocked {
+                            let local_hist = self
+                                .wallet
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|w| w.tx_history.clone())
+                                .unwrap_or_default();
+                            let merged = merge_history_rows(&snap.chain_history, &local_hist);
+                            if !merged.is_empty() || snap.history_scanning {
+                                ui.add_space(10.0);
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("RECENT WALLET TRANSACTIONS")
+                                                .small()
+                                                .color(egui::Color32::GRAY),
+                                        );
+                                        if snap.history_scanning {
+                                            ui.label(
+                                                egui::RichText::new("(syncing chain history...)")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(235, 195, 95)),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    render_history_grid(
+                                        ui,
+                                        "overview_tx_history_tbl",
+                                        &merged[..merged.len().min(10)],
+                                    );
+                                });
+                            }
+                        }
                     });
                 }
 
@@ -1415,97 +1532,149 @@ impl eframe::App for ScrupleApp {
                     if !wallet_unlocked {
                         ui.label("Unlock or create a wallet in Overview first to send funds.");
                     } else {
+                        let mut edited = false;
                         egui::Grid::new("send_form")
                             .spacing([12.0, 10.0])
                             .show(ui, |ui| {
                                 ui.label("Recipient (xsl1:... / xsl2:...):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.send_to)
-                                        .hint_text("xsl1:... / xsl2:...")
-                                        .desired_width(540.0),
-                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.send_to)
+                                            .hint_text("xsl1:... / xsl2:...")
+                                            .desired_width(540.0),
+                                    )
+                                    .changed()
+                                {
+                                    edited = true;
+                                }
                                 ui.end_row();
 
                                 ui.label(format!("Amount ({TICKER}):"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.send_amount)
-                                        .desired_width(160.0),
-                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.send_amount)
+                                            .hint_text("e.g. 1.0")
+                                            .desired_width(160.0),
+                                    )
+                                    .changed()
+                                {
+                                    edited = true;
+                                }
                                 ui.end_row();
 
                                 ui.label(format!("Fee ({TICKER}):"));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.send_fee)
-                                        .desired_width(160.0),
-                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.send_fee)
+                                            .hint_text("0.001")
+                                            .desired_width(160.0),
+                                    )
+                                    .changed()
+                                {
+                                    edited = true;
+                                }
                                 ui.end_row();
                             });
+                        if edited {
+                            self.pending_send = None;
+                        }
                         ui.add_space(10.0);
-                        if ui.button("Sign (SQIsign) & Broadcast").clicked() {
-                            self.submit_send();
+                        if let Some(pending) = self.pending_send.clone() {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("CONFIRM TRANSACTION BEFORE BROADCASTING")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(240, 200, 110)),
+                                );
+                                ui.add_space(6.0);
+                                egui::Grid::new("send_confirm_grid")
+                                    .spacing([14.0, 4.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Recipient:");
+                                        ui.monospace(&pending.recipient_addr);
+                                        ui.end_row();
+
+                                        ui.label("Amount:");
+                                        ui.label(format!(
+                                            "{SYMBOL}{} {TICKER} ({} grains)",
+                                            format_scruples(pending.amount),
+                                            pending.amount
+                                        ));
+                                        ui.end_row();
+
+                                        ui.label("Fee:");
+                                        ui.label(format!(
+                                            "{SYMBOL}{} {TICKER} ({} grains)",
+                                            format_scruples(pending.fee),
+                                            pending.fee
+                                        ));
+                                        ui.end_row();
+
+                                        ui.strong("Total:");
+                                        ui.strong(format!(
+                                            "{SYMBOL}{} {TICKER} ({} grains)",
+                                            format_scruples(pending.total),
+                                            pending.total
+                                        ));
+                                        ui.end_row();
+                                    });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .button(
+                                            egui::RichText::new("Confirm & Broadcast")
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(130, 230, 150)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.submit_send_confirmed(pending);
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.pending_send = None;
+                                        self.set_ok("Send cancelled.");
+                                    }
+                                });
+                            });
+                        } else if ui.button("Review & Send").clicked() {
+                            self.review_send();
                         }
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(format!(
-                                "Change >= {SYMBOL}{} {TICKER} ({DUST_FLOOR} grains) routes to the next HD address, inputs lock until confirmed, and relay begins in Dandelion++ stem phase.",
+                                "Change >= {SYMBOL}{} {TICKER} ({DUST_FLOOR} grains) routes to the next unused odd HD change address, inputs lock until confirmed, and relay begins in Dandelion++ stem phase.",
                                 format_scruples(DUST_FLOOR)
                             ))
                             .small()
                             .color(egui::Color32::GRAY),
                         );
 
-                        // Local outgoing / tx history table
-                        let history = self
+                        // Chain-synced + pending local transaction history table
+                        let local_history = self
                             .wallet
                             .lock()
                             .unwrap()
                             .as_ref()
                             .map(|w| w.tx_history.clone())
                             .unwrap_or_default();
-                        if !history.is_empty() {
+                        let history = merge_history_rows(&snap.chain_history, &local_history);
+                        if !history.is_empty() || snap.history_scanning {
                             ui.add_space(14.0);
                             ui.separator();
-                            ui.strong("Local Transaction History");
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("Transaction History ({})", history.len()));
+                                if snap.history_scanning {
+                                    ui.label(
+                                        egui::RichText::new("Syncing chain history...")
+                                            .small()
+                                            .color(egui::Color32::from_rgb(235, 195, 95)),
+                                    );
+                                }
+                            });
                             ui.add_space(4.0);
                             egui::ScrollArea::vertical().show(ui, |ui| {
-                                egui::Grid::new("tx_history_tbl")
-                                    .striped(true)
-                                    .spacing([14.0, 4.0])
-                                    .show(ui, |ui| {
-                                        ui.strong("Status");
-                                        ui.strong("TxID");
-                                        ui.strong("Amount");
-                                        ui.strong("Fee");
-                                        ui.strong("Recipient");
-                                        ui.end_row();
-                                        for entry in history.iter().rev() {
-                                            let (lbl, col) = if entry.confirmed {
-                                                (
-                                                    "CONFIRMED",
-                                                    egui::Color32::from_rgb(120, 220, 140),
-                                                )
-                                            } else {
-                                                ("PENDING", egui::Color32::from_rgb(235, 195, 95))
-                                            };
-                                            ui.label(egui::RichText::new(lbl).small().color(col));
-                                            ui.monospace(
-                                                &entry.txid_hex[..entry.txid_hex.len().min(18)],
-                                            );
-                                            ui.label(format!(
-                                                "{SYMBOL}{} {TICKER}",
-                                                format_scruples(entry.amount)
-                                            ));
-                                            ui.label(format!(
-                                                "{SYMBOL}{}",
-                                                format_scruples(entry.fee)
-                                            ));
-                                            ui.monospace(
-                                                &entry.recipient_address
-                                                    [..entry.recipient_address.len().min(28)],
-                                            );
-                                            ui.end_row();
-                                        }
-                                    });
+                                render_history_grid(ui, "tx_history_tbl", &history);
                             });
                         }
                     }
@@ -1516,11 +1685,30 @@ impl eframe::App for ScrupleApp {
                         ui.heading("Wallet Addresses (SQIsign Level 1 HD)");
                         if wallet_unlocked {
                             if ui.button("+ Next HD Address").clicked() {
+                                let mempool_output_hashes: HashSet<Hash32> = {
+                                    let chain = self.ctx.chain.lock().unwrap();
+                                    chain
+                                        .mempool_txs()
+                                        .into_iter()
+                                        .flat_map(|tx| tx.outputs.into_iter().map(|o| o.addr_hash))
+                                        .collect()
+                                };
                                 let res = {
                                     let mut guard = self.wallet.lock().unwrap();
                                     match guard.as_mut() {
                                         Some(w) => w
-                                            .try_next_address()
+                                            .try_next_unused_receive_address(|hash: &Hash32| {
+                                                if mempool_output_hashes.contains(hash) {
+                                                    return true;
+                                                }
+                                                !self
+                                                    .ctx
+                                                    .chain
+                                                    .lock()
+                                                    .unwrap()
+                                                    .utxos_for_addresses(&[*hash])
+                                                    .is_empty()
+                                            })
                                             .map_err(|e| e.to_string())
                                             .and_then(|rec| {
                                                 let addr = rec.address.clone();
@@ -1557,31 +1745,47 @@ impl eframe::App for ScrupleApp {
                             ui.label("Wallet is locked or not created yet. Unlock or create one on the Overview tab.");
                         }
                         Some((is_hd, keys)) => {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Mode: {}  ·  Encryption: {}  ·  {} derived keys",
-                                    if is_hd {
-                                        "Deterministic BIP-39 HD"
-                                    } else {
-                                        "Legacy random keyfile"
-                                    },
-                                    if self.wallet_encrypted_on_disk {
-                                        "Argon2id + ChaCha20-Poly1305"
-                                    } else {
-                                        "Unencrypted"
-                                    },
-                                    keys.len()
-                                ))
-                                .small()
-                                .color(egui::Color32::GRAY),
-                            );
+                            let receive_count = keys.iter().filter(|k| !k.is_change()).count();
+                            let change_count = keys.len().saturating_sub(receive_count);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Mode: {}  ·  Encryption: {}  ·  {} receive / {} change keys",
+                                        if is_hd {
+                                            "Deterministic BIP-39 HD"
+                                        } else {
+                                            "Legacy random keyfile"
+                                        },
+                                        if self.wallet_encrypted_on_disk {
+                                            "Argon2id + ChaCha20-Poly1305"
+                                        } else {
+                                            "Unencrypted"
+                                        },
+                                        receive_count,
+                                        change_count,
+                                    ))
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                                );
+                                if change_count > 0 {
+                                    ui.separator();
+                                    ui.checkbox(
+                                        &mut self.show_change_addresses,
+                                        "Show change addresses",
+                                    );
+                                }
+                            });
                             ui.add_space(6.0);
                             egui::ScrollArea::vertical().show(ui, |ui| {
                                 for (i, k) in keys.iter().enumerate() {
-                                    let idx = k
-                                        .index
-                                        .map(|idx| format!("[{idx}]"))
-                                        .unwrap_or_else(|| format!("[legacy-{i}]"));
+                                    if !self.show_change_addresses && k.is_change() {
+                                        continue;
+                                    }
+                                    let idx = match k.index {
+                                        Some(idx) if k.is_change() => format!("[{idx}] (change)"),
+                                        Some(idx) => format!("[{idx}] (receive)"),
+                                        None => format!("[legacy-{i}]"),
+                                    };
                                     ui.horizontal(|ui| {
                                         ui.label(idx);
                                         ui.monospace(&k.address);
@@ -1770,6 +1974,336 @@ impl eframe::App for ScrupleApp {
     }
 }
 
+fn validate_send_inputs(
+    send_to: &str,
+    send_amount: &str,
+    send_fee: &str,
+) -> Result<PendingSendConfirm, String> {
+    let trimmed_to = send_to.trim();
+    let (recipient_version, recipient_hash) = parse_address(trimmed_to)?;
+    let amount = parse_scruples(send_amount)?;
+    if amount == 0 {
+        return Err("Send amount must be greater than zero.".into());
+    }
+    if amount < DUST_FLOOR {
+        return Err(format!(
+            "Send amount ({SYMBOL}{} {TICKER}) is below dust floor ({SYMBOL}{} {TICKER} / {DUST_FLOOR} grains).",
+            format_scruples(amount),
+            format_scruples(DUST_FLOOR)
+        ));
+    }
+    let fee = parse_scruples(send_fee)?;
+    let total = amount
+        .checked_add(fee)
+        .ok_or_else(|| "Amount + fee overflow.".to_string())?;
+    Ok(PendingSendConfirm {
+        recipient_addr: trimmed_to.to_string(),
+        recipient_version,
+        recipient_hash,
+        amount,
+        fee,
+        total,
+    })
+}
+
+fn render_history_grid(ui: &mut egui::Ui, grid_id: &str, rows: &[ChainTxHistoryRow]) {
+    egui::Grid::new(grid_id)
+        .striped(true)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            ui.strong("Status");
+            ui.strong("Type");
+            ui.strong("Height");
+            ui.strong("TxID");
+            ui.strong("Amount");
+            ui.strong("Fee");
+            ui.strong("Address");
+            ui.end_row();
+            for row in rows {
+                let (status_lbl, status_col) = if row.confirmed {
+                    let lbl = if row.confirmations > 0 {
+                        format!("CONFIRMED ({})", row.confirmations)
+                    } else {
+                        "CONFIRMED".to_string()
+                    };
+                    (lbl, egui::Color32::from_rgb(120, 220, 140))
+                } else {
+                    ("PENDING".to_string(), egui::Color32::from_rgb(235, 195, 95))
+                };
+                ui.label(egui::RichText::new(status_lbl).small().color(status_col));
+                ui.label(
+                    egui::RichText::new(row.kind.label())
+                        .small()
+                        .strong()
+                        .color(row.kind.color()),
+                );
+                let height_lbl = match row.height {
+                    Some(h) => format!("#{h}"),
+                    None if row.confirmed => "pruned".to_string(),
+                    None => "mempool".to_string(),
+                };
+                ui.label(egui::RichText::new(height_lbl).small());
+                ui.monospace(&row.txid_hex[..row.txid_hex.len().min(18)]);
+                let amount_str = match row.kind {
+                    HistoryKind::Mined | HistoryKind::Received => {
+                        format!("+{SYMBOL}{} {TICKER}", format_scruples(row.amount))
+                    }
+                    HistoryKind::Sent => {
+                        format!("-{SYMBOL}{} {TICKER}", format_scruples(row.amount))
+                    }
+                    HistoryKind::SelfTransfer => {
+                        format!("{SYMBOL}{} {TICKER}", format_scruples(row.amount))
+                    }
+                };
+                ui.label(egui::RichText::new(amount_str).color(row.kind.color()));
+                if row.kind == HistoryKind::Mined && row.fee == 0 {
+                    ui.label("—");
+                } else {
+                    ui.label(format!("{SYMBOL}{}", format_scruples(row.fee)));
+                }
+                ui.monospace(&row.counterparty[..row.counterparty.len().min(28)]);
+                ui.end_row();
+            }
+        });
+}
+
+fn classify_tx_for_wallet<F>(
+    tx: &Transaction,
+    mut prevout_for: F,
+    height: Option<u64>,
+    timestamp: u64,
+    tip_height: u64,
+    explicit_fee: Option<u64>,
+    owned_hashes: &HashSet<Hash32>,
+) -> Option<ChainTxHistoryRow>
+where
+    F: FnMut(usize, &OutPoint) -> Option<Output>,
+{
+    if owned_hashes.is_empty() {
+        return None;
+    }
+
+    let confirmed = height.is_some();
+    let confirmations = height
+        .map(|h| tip_height.saturating_sub(h).saturating_add(1))
+        .unwrap_or(0);
+
+    if tx.is_coinbase() {
+        let mut mined_amount: u64 = 0;
+        let mut first_addr: Option<String> = None;
+        for out in &tx.outputs {
+            if owned_hashes.contains(&out.addr_hash) {
+                mined_amount = mined_amount.saturating_add(out.amount);
+                if first_addr.is_none() {
+                    first_addr = Some(format_address(out.addr_version, &out.addr_hash));
+                }
+            }
+        }
+        if mined_amount == 0 {
+            return None;
+        }
+        return Some(ChainTxHistoryRow {
+            txid_hex: hex::encode(tx.txid()),
+            kind: HistoryKind::Mined,
+            amount: mined_amount,
+            fee: 0,
+            confirmed,
+            height,
+            timestamp,
+            confirmations,
+            counterparty: first_addr.unwrap_or_default(),
+        });
+    }
+
+    let mut total_in: u64 = 0;
+    let mut any_my_in = false;
+    let mut all_inputs_resolved = true;
+    for (i, op) in tx.inputs.iter().enumerate() {
+        if let Some(prev) = prevout_for(i, op) {
+            total_in = total_in.saturating_add(prev.amount);
+            if owned_hashes.contains(&prev.addr_hash) {
+                any_my_in = true;
+            }
+        } else {
+            all_inputs_resolved = false;
+        }
+    }
+
+    let mut total_out: u64 = 0;
+    let mut my_out: u64 = 0;
+    let mut external_out: u64 = 0;
+    let mut first_external_addr: Option<String> = None;
+    let mut first_my_addr: Option<String> = None;
+    for out in &tx.outputs {
+        total_out = total_out.saturating_add(out.amount);
+        if owned_hashes.contains(&out.addr_hash) {
+            my_out = my_out.saturating_add(out.amount);
+            if first_my_addr.is_none() {
+                first_my_addr = Some(format_address(out.addr_version, &out.addr_hash));
+            }
+        } else {
+            external_out = external_out.saturating_add(out.amount);
+            if first_external_addr.is_none() {
+                first_external_addr = Some(format_address(out.addr_version, &out.addr_hash));
+            }
+        }
+    }
+
+    if !any_my_in && my_out == 0 {
+        return None;
+    }
+
+    let fee = explicit_fee.unwrap_or_else(|| {
+        if all_inputs_resolved {
+            total_in.saturating_sub(total_out)
+        } else {
+            0
+        }
+    });
+
+    let (kind, amount, counterparty) = if !any_my_in {
+        (
+            HistoryKind::Received,
+            my_out,
+            first_my_addr.unwrap_or_default(),
+        )
+    } else if external_out > 0 {
+        (
+            HistoryKind::Sent,
+            external_out,
+            first_external_addr.unwrap_or_default(),
+        )
+    } else {
+        (
+            HistoryKind::SelfTransfer,
+            my_out,
+            first_my_addr.unwrap_or_default(),
+        )
+    };
+
+    Some(ChainTxHistoryRow {
+        txid_hex: hex::encode(tx.txid()),
+        kind,
+        amount,
+        fee,
+        confirmed,
+        height,
+        timestamp,
+        confirmations,
+        counterparty,
+    })
+}
+
+fn scan_block_for_wallet(
+    block: &Block,
+    height: u64,
+    tip_height: u64,
+    prevouts: &HashMap<OutPoint, Output>,
+    owned_hashes: &HashSet<Hash32>,
+) -> Vec<ChainTxHistoryRow> {
+    let mut rows = Vec::new();
+    for tx in &block.transactions {
+        if let Some(row) = classify_tx_for_wallet(
+            tx,
+            |_idx, op| prevouts.get(op).cloned(),
+            Some(height),
+            block.header.timestamp,
+            tip_height,
+            None,
+            owned_hashes,
+        ) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn merge_history_rows(
+    chain_rows: &[ChainTxHistoryRow],
+    local_history: &[TxHistoryEntry],
+) -> Vec<ChainTxHistoryRow> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(chain_rows.len() + local_history.len());
+    let mut pending_rows: Vec<ChainTxHistoryRow> = Vec::new();
+    let mut confirmed_rows: Vec<ChainTxHistoryRow> = Vec::new();
+
+    for row in chain_rows {
+        if seen.insert(row.txid_hex.clone()) {
+            if row.confirmed {
+                confirmed_rows.push(row.clone());
+            } else {
+                pending_rows.push(row.clone());
+            }
+        }
+    }
+
+    for entry in local_history.iter().rev() {
+        if !seen.insert(entry.txid_hex.clone()) {
+            continue;
+        }
+        let kind = match entry.direction {
+            TxDirection::Sent => HistoryKind::Sent,
+            TxDirection::Received => HistoryKind::Received,
+            TxDirection::Mined => HistoryKind::Mined,
+        };
+        let row = ChainTxHistoryRow {
+            txid_hex: entry.txid_hex.clone(),
+            kind,
+            amount: entry.amount,
+            fee: entry.fee,
+            confirmed: entry.confirmed,
+            height: None,
+            timestamp: entry.timestamp,
+            confirmations: 0,
+            counterparty: entry.recipient_address.clone(),
+        };
+        if row.confirmed {
+            confirmed_rows.push(row);
+        } else {
+            pending_rows.push(row);
+        }
+    }
+
+    pending_rows.extend(confirmed_rows);
+    pending_rows
+}
+
+#[derive(Default)]
+struct HistoryScanState {
+    addrs_key: Vec<Hash32>,
+    scanned_height: Option<u64>,
+    scanned_hash: Option<Hash32>,
+    last_tip_applied: Option<Hash32>,
+    last_mempool_key: Option<(usize, usize, Hash32)>,
+    confirmed_rows: Vec<ChainTxHistoryRow>,
+    mempool_rows: Vec<ChainTxHistoryRow>,
+}
+
+impl HistoryScanState {
+    fn clear(&mut self) {
+        self.addrs_key.clear();
+        self.scanned_height = None;
+        self.scanned_hash = None;
+        self.last_tip_applied = None;
+        self.last_mempool_key = None;
+        self.confirmed_rows.clear();
+        self.mempool_rows.clear();
+    }
+
+    fn reset_chain_scan(&mut self) {
+        self.scanned_height = None;
+        self.scanned_hash = None;
+        self.last_tip_applied = None;
+        self.confirmed_rows.clear();
+    }
+
+    fn combined_snapshot(&self) -> Vec<ChainTxHistoryRow> {
+        let mut out = Vec::with_capacity(self.mempool_rows.len() + self.confirmed_rows.len());
+        out.extend(self.mempool_rows.iter().cloned());
+        out.extend(self.confirmed_rows.iter().rev().cloned());
+        out
+    }
+}
+
 fn spawn_snapshot_worker(
     ctx: Arc<NodeContext>,
     wallet: Arc<Mutex<Option<Wallet>>>,
@@ -1781,6 +2315,7 @@ fn spawn_snapshot_worker(
         let mut last_tip: Option<Hash32> = None;
         let mut last_mempool_key: Option<(usize, usize, Hash32)> = None;
         let mut last_wallet_tip: Option<Hash32> = None;
+        let mut history_state = HistoryScanState::default();
 
         while !stop.load(Ordering::Relaxed) {
             let effective_listen_addr = ctx.effective_listen_addr();
@@ -1800,6 +2335,7 @@ fn spawn_snapshot_worker(
 
             let has_wallet = wallet_query.is_some();
             let mut updated_chain = false;
+            let mut history_more_batches = false;
             let mut next_snap = snapshot.lock().unwrap().clone();
             next_snap.effective_listen_addr = effective_listen_addr;
             next_snap.peer_infos = peer_infos;
@@ -1863,7 +2399,8 @@ fn spawn_snapshot_worker(
                     let dirty = wallet_dirty.swap(false, Ordering::AcqRel);
                     match wallet_query {
                         Some((addrs, pending_spent)) => {
-                            if dirty || last_wallet_tip != Some(tip) {
+                            let tip_changed = last_wallet_tip != Some(tip);
+                            if dirty || tip_changed {
                                 let owned = if addrs.is_empty() {
                                     Vec::new()
                                 } else {
@@ -1893,11 +2430,148 @@ fn spawn_snapshot_worker(
                                 next_snap.owned_outpoints = Some((height, live_outpoints));
                                 last_wallet_tip = Some(tip);
                             }
+
+                            // Incremental batched chain-synced transaction history:
+                            // runs ONLY when height/tip, wallet keys/dirty, mempool, or an active
+                            // multi-batch catch-up scan needs work; yields the chain lock every
+                            // HISTORY_SCAN_BATCH_BLOCKS blocks so the UI thread never blocks.
+                            let mut sorted_addrs = addrs;
+                            sorted_addrs.sort_unstable();
+                            sorted_addrs.dedup();
+                            let addrs_changed = history_state.addrs_key != sorted_addrs;
+                            let mut history_updated = false;
+                            if addrs_changed {
+                                history_state.addrs_key = sorted_addrs;
+                                history_state.reset_chain_scan();
+                                history_state.last_mempool_key = None;
+                                history_updated = true;
+                            }
+
+                            let scan_incomplete = history_state.scanned_height != Some(height)
+                                || history_state.last_tip_applied != Some(tip);
+                            let mempool_needs_refresh = dirty
+                                || addrs_changed
+                                || history_state.last_mempool_key != Some(mempool_key);
+
+                            if dirty || tip_changed || scan_incomplete || mempool_needs_refresh {
+                                let owned_set: HashSet<Hash32> =
+                                    history_state.addrs_key.iter().copied().collect();
+
+                                if mempool_needs_refresh {
+                                    let mut mp_rows = Vec::new();
+                                    if !owned_set.is_empty() {
+                                        for entry in c.mempool_entries() {
+                                            if let Some(row) = classify_tx_for_wallet(
+                                                &entry.tx,
+                                                |idx, _op| {
+                                                    entry
+                                                        .spent_utxos
+                                                        .get(idx)
+                                                        .map(|u| u.output.clone())
+                                                },
+                                                None,
+                                                0,
+                                                height,
+                                                Some(entry.fee),
+                                                &owned_set,
+                                            ) {
+                                                mp_rows.push(row);
+                                            }
+                                        }
+                                    }
+                                    history_state.mempool_rows = mp_rows;
+                                    history_state.last_mempool_key = Some(mempool_key);
+                                    history_updated = true;
+                                }
+
+                                if owned_set.is_empty() || height == 0 {
+                                    if !history_state.confirmed_rows.is_empty() {
+                                        history_state.confirmed_rows.clear();
+                                        history_updated = true;
+                                    }
+                                    history_state.scanned_height = Some(height);
+                                    history_state.scanned_hash = Some(tip);
+                                    history_state.last_tip_applied = Some(tip);
+                                } else {
+                                    // Detect chain reorgs by checking the hash at our last scanned height.
+                                    if let Some(prev_h) = history_state.scanned_height {
+                                        if prev_h > height
+                                            || c.hash_at_height(prev_h) != history_state.scanned_hash
+                                        {
+                                            history_state.reset_chain_scan();
+                                            history_updated = true;
+                                        }
+                                    }
+
+                                    let start_h = match history_state.scanned_height {
+                                        Some(prev_h) => prev_h.saturating_add(1),
+                                        None => c.pruned_below_height().max(1),
+                                    };
+
+                                    if start_h <= height {
+                                        let end_h = start_h
+                                            .saturating_add(HISTORY_SCAN_BATCH_BLOCKS - 1)
+                                            .min(height);
+                                        for h in start_h..=end_h {
+                                            if let Some(block) = c.get_block_by_height(h) {
+                                                let prevouts = if block.transactions.len() > 1 {
+                                                    c.resolve_block_prevouts(&block)
+                                                } else {
+                                                    HashMap::new()
+                                                };
+                                                let found = scan_block_for_wallet(
+                                                    &block,
+                                                    h,
+                                                    height,
+                                                    &prevouts,
+                                                    &owned_set,
+                                                );
+                                                if !found.is_empty() {
+                                                    history_state.confirmed_rows.extend(found);
+                                                }
+                                            }
+                                        }
+                                        if history_state.confirmed_rows.len() > MAX_UI_HISTORY_ROWS {
+                                            let excess = history_state.confirmed_rows.len()
+                                                - MAX_UI_HISTORY_ROWS;
+                                            history_state.confirmed_rows.drain(0..excess);
+                                        }
+                                        history_state.scanned_height = Some(end_h);
+                                        history_state.scanned_hash = c.hash_at_height(end_h);
+                                        history_updated = true;
+                                        if end_h < height {
+                                            history_more_batches = true;
+                                        } else {
+                                            history_state.last_tip_applied = Some(tip);
+                                        }
+                                    } else {
+                                        history_state.last_tip_applied = Some(tip);
+                                    }
+
+                                    if tip_changed || history_updated {
+                                        for row in &mut history_state.confirmed_rows {
+                                            if let Some(h) = row.height {
+                                                row.confirmations =
+                                                    height.saturating_sub(h).saturating_add(1);
+                                            }
+                                        }
+                                        history_updated = true;
+                                    }
+                                }
+
+                                if history_updated {
+                                    next_snap.chain_history = history_state.combined_snapshot();
+                                }
+                            }
+                            next_snap.history_scanning = history_more_batches;
                         }
                         None => {
                             next_snap.wallet_balance = None;
                             next_snap.owned_outpoints = None;
+                            next_snap.chain_history.clear();
+                            next_snap.history_scanning = false;
                             last_wallet_tip = None;
+                            history_state.clear();
                         }
                     }
                 }
@@ -1913,16 +2587,24 @@ fn spawn_snapshot_worker(
             if !updated_chain && !has_wallet {
                 next_snap.wallet_balance = None;
                 next_snap.owned_outpoints = None;
+                next_snap.chain_history.clear();
+                next_snap.history_scanning = false;
+                history_state.clear();
             }
 
             *snapshot.lock().unwrap() = next_snap;
 
-            // Sleep in short slices so window close or wallet mutation reacts promptly.
-            for _ in 0..5 {
-                if stop.load(Ordering::Relaxed) || wallet_dirty.load(Ordering::Acquire) {
-                    break;
+            if history_more_batches {
+                // Yield briefly between history batches so UI, P2P, RPC, and miner stay responsive.
+                thread::sleep(Duration::from_millis(5));
+            } else {
+                // Sleep in short slices so window close or wallet mutation reacts promptly.
+                for _ in 0..5 {
+                    if stop.load(Ordering::Relaxed) || wallet_dirty.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
                 }
-                thread::sleep(Duration::from_millis(100));
             }
         }
     })
@@ -2095,6 +2777,10 @@ fn run_gui() -> Result<(), String> {
     let p2p_addr = resolve_p2p_addr(args.p2p, &params);
     let rpc_addr = resolve_rpc_addr(args.rpc, &params);
 
+    // Acquire exclusive OS-level wallet lock before opening the database or touching the wallet,
+    // holding it for the entire lifetime of ScrupleApp.
+    let wallet_lock = WalletFileLock::acquire(&args.wallet).map_err(|e| e.to_string())?;
+
     if let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() {
         if !addr.ip().is_loopback() {
             eprintln!(
@@ -2187,6 +2873,7 @@ fn run_gui() -> Result<(), String> {
                 ctx,
                 initial_wallet,
                 args.wallet,
+                wallet_lock,
                 encrypted_on_disk,
                 args.network,
                 rpc_addr,
@@ -2263,5 +2950,209 @@ mod tests {
         ])
         .unwrap();
         assert!(build_params(&args_bad_ts).is_err());
+    }
+
+    #[test]
+    fn gui_send_default_empty_and_two_step_confirmation_flow() {
+        assert_eq!(
+            DEFAULT_SEND_AMOUNT, "",
+            "GUI send_amount must default to empty string to prevent accidental sends"
+        );
+
+        let (wallet, _) = Wallet::create_new();
+        let valid_v1 = wallet.keys[0].address.clone();
+        let valid_v2 = format!("xsl2:{}", "ab".repeat(32));
+
+        // Empty default amount is rejected before confirmation opens.
+        assert!(validate_send_inputs(&valid_v1, DEFAULT_SEND_AMOUNT, DEFAULT_SEND_FEE).is_err());
+        // Zero and sub-dust amounts are rejected.
+        assert!(validate_send_inputs(&valid_v1, "0", DEFAULT_SEND_FEE).is_err());
+        assert!(validate_send_inputs(&valid_v1, "0.00000001", DEFAULT_SEND_FEE).is_err());
+        // Invalid address is rejected.
+        assert!(validate_send_inputs("not-an-address", "1.0", DEFAULT_SEND_FEE).is_err());
+
+        // Valid inputs yield an exact PendingSendConfirm with matching recipient, amount, fee, total.
+        let confirmed_v1 = validate_send_inputs(&valid_v1, "1.25", "0.001").unwrap();
+        assert_eq!(confirmed_v1.recipient_addr, valid_v1);
+        assert_eq!(confirmed_v1.amount, 125_000_000);
+        assert_eq!(confirmed_v1.fee, 100_000);
+        assert_eq!(confirmed_v1.total, 125_100_000);
+
+        let confirmed_v2 = validate_send_inputs(&valid_v2, "0.5", "0.002").unwrap();
+        assert_eq!(confirmed_v2.recipient_addr, valid_v2);
+        assert_eq!(confirmed_v2.recipient_version, 2);
+        assert_eq!(confirmed_v2.amount, 50_000_000);
+        assert_eq!(confirmed_v2.fee, 200_000);
+        assert_eq!(confirmed_v2.total, 50_200_000);
+
+        // Exercise ScrupleApp review -> edit clears pending -> review -> cancel clears pending.
+        let params = NetworkParams::for_network(Network::Devnet);
+        let chain = ChainState::new_in_memory(params);
+        let ctx = NodeContext::new_with_config(
+            chain,
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: Vec::new(),
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+            },
+        );
+        let tmp_wallet = std::env::temp_dir().join(format!(
+            "scruple_gui_test_send_{}.json",
+            std::process::id()
+        ));
+        let lock = WalletFileLock::acquire(&tmp_wallet).expect("acquire test lock");
+        let lock_path = lock.lock_path().to_path_buf();
+
+        let mut app = ScrupleApp::new(
+            ctx,
+            Some(wallet),
+            tmp_wallet.clone(),
+            lock,
+            false,
+            Network::Devnet,
+            "127.0.0.1:18332".into(),
+        );
+        assert_eq!(app.send_amount, "");
+        assert!(app.pending_send.is_none());
+        assert!(!app.show_change_addresses);
+
+        // Clicking Review & Send with empty amount fails and leaves pending_send = None.
+        app.send_to = valid_v1.clone();
+        app.review_send();
+        assert!(app.pending_send.is_none());
+        assert!(app.status_msg.as_ref().is_some_and(|(is_err, _)| *is_err));
+
+        // Entering a valid amount opens pending_send confirmation state.
+        app.send_amount = "0.5".into();
+        app.review_send();
+        let pending = app
+            .pending_send
+            .clone()
+            .expect("valid inputs must open pending confirmation");
+        assert_eq!(pending.amount, 50_000_000);
+        assert_eq!(pending.fee, 100_000);
+        assert_eq!(pending.total, 50_100_000);
+
+        // Cleanly shut down background snapshot worker and remove temp lockfile.
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
+        }
+        drop(app);
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&tmp_wallet);
+    }
+
+    #[test]
+    fn gui_chain_history_classifies_mined_received_sent_self_and_merges_pending() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut alice, phrase) = Wallet::create_new();
+        let (bob, _) = Wallet::create_new();
+        let alice_0 = alice.keys[0].addr_hash().unwrap();
+        let alice_2 = alice.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let bob_0 = bob.keys[0].addr_hash().unwrap();
+
+        // 1. Alice mines block 1 & 2 (matures height 1 on devnet maturity=2).
+        let (b1, h1, _) = chain.mine_one_block(alice_0, &mut pow).unwrap();
+        let (b2, h2, _) = chain.mine_one_block(alice_0, &mut pow).unwrap();
+        let (_b3, _h3, _) = chain.mine_one_block(bob_0, &mut pow).unwrap();
+
+        // 2. Alice sends 0.4 XSL to Bob (confirmed in block 4).
+        let alice_utxos_1 = chain.utxos_for_addresses(&[alice_0]);
+        let mature_1: Vec<_> = alice_utxos_1
+            .into_iter()
+            .filter(|(op, _)| op.height == 1)
+            .collect();
+        let tx_send = alice
+            .build_and_sign_tx(&mature_1, bob_0, 40_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx_send.clone()).unwrap();
+        let (b4, h4, _) = chain.mine_one_block(bob_0, &mut pow).unwrap();
+
+        // 3. Alice sends 0.3 XSL to her own receive address alice_2 (SelfTransfer, confirmed in block 5).
+        let mature_2: Vec<_> = chain
+            .utxos_for_addresses(&[alice_0])
+            .into_iter()
+            .filter(|(op, _)| op.height == 2)
+            .collect();
+        let tx_self = alice
+            .build_and_sign_tx(&mature_2, alice_2, 30_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(tx_self.clone()).unwrap();
+        let (b5, h5, _) = chain.mine_one_block(bob_0, &mut pow).unwrap();
+
+        // Simulate a second device restored from the exact same 24-word mnemonic (zero local tx_history!).
+        let mut device2 = Wallet::from_mnemonic(&phrase, 2).unwrap();
+        device2.rescan_utxos(&chain.utxos(), 2).unwrap();
+        let alice_owned: HashSet<Hash32> = device2.address_hashes().unwrap().into_iter().collect();
+        let bob_owned: HashSet<Hash32> = bob.address_hashes().unwrap().into_iter().collect();
+        let tip_h = chain.height();
+
+        let r1 = scan_block_for_wallet(&b1, h1, tip_h, &chain.resolve_block_prevouts(&b1), &alice_owned);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].kind, HistoryKind::Mined);
+        assert_eq!(r1[0].amount, BLOCK_REWARD);
+        assert_eq!(r1[0].confirmations, tip_h - h1 + 1);
+
+        let r2 = scan_block_for_wallet(&b2, h2, tip_h, &chain.resolve_block_prevouts(&b2), &alice_owned);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].kind, HistoryKind::Mined);
+
+        // Device 2 sees Alice's Sent tx automatically from chain!
+        let r4_alice = scan_block_for_wallet(&b4, h4, tip_h, &chain.resolve_block_prevouts(&b4), &alice_owned);
+        assert_eq!(r4_alice.len(), 1);
+        assert_eq!(r4_alice[0].kind, HistoryKind::Sent);
+        assert_eq!(r4_alice[0].amount, 40_000_000);
+        assert_eq!(r4_alice[0].fee, 100_000);
+        assert_eq!(r4_alice[0].txid_hex, hex::encode(tx_send.txid()));
+
+        // Bob sees block 4's coinbase (Mined) AND Alice's 0.4 XSL payment (Received)!
+        let r4_bob = scan_block_for_wallet(&b4, h4, tip_h, &chain.resolve_block_prevouts(&b4), &bob_owned);
+        assert_eq!(r4_bob.len(), 2);
+        assert_eq!(r4_bob[0].kind, HistoryKind::Mined);
+        assert_eq!(r4_bob[1].kind, HistoryKind::Received);
+        assert_eq!(r4_bob[1].amount, 40_000_000);
+
+        // Device 2 sees Alice's self-transfer as HistoryKind::SelfTransfer!
+        let r5_alice = scan_block_for_wallet(&b5, h5, tip_h, &chain.resolve_block_prevouts(&b5), &alice_owned);
+        assert_eq!(r5_alice.len(), 1);
+        assert_eq!(r5_alice[0].kind, HistoryKind::SelfTransfer);
+        assert_eq!(r5_alice[0].amount, BLOCK_REWARD - 100_000);
+        assert_eq!(r5_alice[0].fee, 100_000);
+
+        // merge_history_rows deduplicates confirmed txid against local_history and preserves unconfirmed pending local sends.
+        let local = vec![
+            TxHistoryEntry {
+                txid_hex: hex::encode(tx_send.txid()),
+                direction: TxDirection::Sent,
+                recipient_address: bob.keys[0].address.clone(),
+                amount: 40_000_000,
+                fee: 100_000,
+                timestamp: 100,
+                confirmed: true,
+                spent_outpoints: Vec::new(),
+            },
+            TxHistoryEntry {
+                txid_hex: "ff".repeat(32),
+                direction: TxDirection::Sent,
+                recipient_address: bob.keys[0].address.clone(),
+                amount: 10_000_000,
+                fee: 100_000,
+                timestamp: 200,
+                confirmed: false,
+                spent_outpoints: Vec::new(),
+            },
+        ];
+        let merged = merge_history_rows(&r4_alice, &local);
+        assert_eq!(merged.len(), 2);
+        assert!(!merged[0].confirmed, "pending tx must appear first");
+        assert_eq!(merged[0].txid_hex, "ff".repeat(32));
+        assert!(merged[1].confirmed);
+        assert_eq!(merged[1].txid_hex, hex::encode(tx_send.txid()));
     }
 }
