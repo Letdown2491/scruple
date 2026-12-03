@@ -20,8 +20,9 @@ pub const MAX_BLOCK_SIZE: usize = 1_000_000;
 /// Maximum serialized transaction size (keep comfortably under max block size).
 pub const MAX_TX_SIZE: usize = 100_000;
 
-/// Consensus dust floor: 0.001 XSL (100,000 grains) minimum output to prevent UTXO bloat.
-pub const DUST_FLOOR: u64 = 100_000;
+/// Consensus dust floor: 0.00005 XSL (5,000 grains) minimum output (~14x the ~341-grain minimum
+/// spend fee at `MIN_RELAY_FEE_PER_BYTE = 1`) to prevent UTXO bloat.
+pub const DUST_FLOOR: u64 = 5_000;
 
 /// Maximum inputs/outputs per transaction (keeps validation bounded).
 pub const MAX_TX_IO: usize = 1_024;
@@ -305,6 +306,10 @@ mod tests {
         // NetworkParams remains Copy.
         let copy_check: NetworkParams = test;
         assert_eq!(copy_check, test);
+
+        // Verify dust floor and minimum relay fee constants.
+        assert_eq!(DUST_FLOOR, 5_000);
+        assert_eq!(MIN_RELAY_FEE_PER_BYTE, 1);
 
         // Verify expected RandomX hashes (work_from_bits) match documented comments.
         assert_eq!(

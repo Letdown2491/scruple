@@ -22,7 +22,7 @@ use crate::crypto::{
 };
 use crate::params::{
     is_supported_addr_version, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
-    DUST_FLOOR, MAX_TX_IO, MAX_TX_SIZE,
+    DUST_FLOOR, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo, MIN_TX_AUTH_BYTES};
 
@@ -33,6 +33,212 @@ pub const DEFAULT_GAP_LIMIT: u32 = 20;
 /// Maximum number of already-used HD addresses skipped in a single `try_next_unused_*` call
 /// to prevent an adversarial or buggy predicate from looping unboundedly.
 pub const MAX_UNUSED_SKIP: u32 = 1000;
+
+/// Minimum fair 6-sided dice rolls required for pure Bring-Your-Own-Entropy (BYOE) 256-bit seeds
+/// (`99 * log2(6) ≈ 255.91 bits`).
+pub const MIN_DICE_ROLLS_PURE: usize = 99;
+/// Minimum fair coin flips required for pure Bring-Your-Own-Entropy (BYOE) 256-bit seeds
+/// (`256 * 1.0 = 256.0 bits`).
+pub const MIN_COIN_FLIPS_PURE: usize = 256;
+
+/// Validate a string of 6-sided dice rolls (`'1'..='6'`, ignoring whitespace) and return
+/// `(valid_roll_count, estimated_entropy_bits)`.
+pub fn estimate_dice_entropy_bits(rolls: &str) -> Result<(usize, f64), WalletError> {
+    let mut count = 0usize;
+    for ch in rolls.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '1'..='6') {
+            count += 1;
+        } else {
+            return Err(WalletError::Msg(format!(
+                "invalid dice roll character {ch:?}: expected digits '1'..'6' (whitespace ignored)"
+            )));
+        }
+    }
+    Ok((count, (count as f64) * 6.0_f64.log2()))
+}
+
+/// Validate a string of coin flips (`'0' | '1' | 'H' | 'T' | 'h' | 't'`, ignoring whitespace)
+/// and return `(valid_flip_count, estimated_entropy_bits)`.
+pub fn estimate_coin_entropy_bits(flips: &str) -> Result<(usize, f64), WalletError> {
+    let mut count = 0usize;
+    for ch in flips.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '0' | '1' | 'H' | 'T' | 'h' | 't') {
+            count += 1;
+        } else {
+            return Err(WalletError::Msg(format!(
+                "invalid coin flip character {ch:?}: expected '0', '1', 'H', 'T', 'h', or 't' (whitespace ignored)"
+            )));
+        }
+    }
+    Ok((count, count as f64))
+}
+
+/// Derive 32 bytes (256 bits) of BIP-39 seed entropy from 6-sided dice rolls (`'1'..='6'`,
+/// whitespace ignored).
+///
+/// - When `mix_os_rng` is `false` (pure BYOE): requires at least [`MIN_DICE_ROLLS_PURE`] (`99`)
+///   rolls and computes deterministic `BLAKE3("scruple-byoe-dice-v1" || normalized_digits)`.
+/// - When `mix_os_rng` is `true` (defense-in-depth default): requires at least 1 valid roll and
+///   mixes 32 bytes from `OsRng` into the domain-separated BLAKE3 digest.
+pub fn entropy_from_dice_rolls(rolls: &str, mix_os_rng: bool) -> Result<[u8; 32], WalletError> {
+    let mut normalized = Zeroizing::new(Vec::with_capacity(rolls.len()));
+    for ch in rolls.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '1'..='6') {
+            normalized.push(ch as u8);
+        } else {
+            return Err(WalletError::Msg(format!(
+                "invalid dice roll character {ch:?}: expected digits '1'..'6' (whitespace ignored)"
+            )));
+        }
+    }
+    if normalized.is_empty() {
+        return Err(WalletError::Msg(
+            "dice entropy input cannot be empty".into(),
+        ));
+    }
+    if !mix_os_rng && normalized.len() < MIN_DICE_ROLLS_PURE {
+        let bits = (normalized.len() as f64) * 6.0_f64.log2();
+        return Err(WalletError::Msg(format!(
+            "pure dice entropy requires at least {MIN_DICE_ROLLS_PURE} rolls (~256 bits), got {} ({bits:.1} bits)",
+            normalized.len()
+        )));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-byoe-dice-v1");
+    hasher.update(&normalized);
+    if mix_os_rng {
+        let mut os_rand = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *os_rand);
+        hasher.update(&[0u8]);
+        hasher.update(&*os_rand);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Derive 32 bytes (256 bits) of BIP-39 seed entropy from coin flips
+/// (`'0' | 'T' | 't'` -> `'0'`, `'1' | 'H' | 'h'` -> `'1'`, whitespace ignored).
+///
+/// - When `mix_os_rng` is `false` (pure BYOE): requires at least [`MIN_COIN_FLIPS_PURE`] (`256`)
+///   flips and computes deterministic `BLAKE3("scruple-byoe-coins-v1" || normalized_bits)`.
+/// - When `mix_os_rng` is `true` (defense-in-depth default): requires at least 1 valid flip and
+///   mixes 32 bytes from `OsRng` into the domain-separated BLAKE3 digest.
+pub fn entropy_from_coin_flips(flips: &str, mix_os_rng: bool) -> Result<[u8; 32], WalletError> {
+    let mut normalized = Zeroizing::new(Vec::with_capacity(flips.len()));
+    for ch in flips.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        match ch {
+            '0' | 'T' | 't' => normalized.push(b'0'),
+            '1' | 'H' | 'h' => normalized.push(b'1'),
+            _ => {
+                return Err(WalletError::Msg(format!(
+                    "invalid coin flip character {ch:?}: expected '0', '1', 'H', 'T', 'h', or 't' (whitespace ignored)"
+                )));
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return Err(WalletError::Msg(
+            "coin flip entropy input cannot be empty".into(),
+        ));
+    }
+    if !mix_os_rng && normalized.len() < MIN_COIN_FLIPS_PURE {
+        return Err(WalletError::Msg(format!(
+            "pure coin flip entropy requires at least {MIN_COIN_FLIPS_PURE} flips (256 bits), got {}",
+            normalized.len()
+        )));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-byoe-coins-v1");
+    hasher.update(&normalized);
+    if mix_os_rng {
+        let mut os_rand = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *os_rand);
+        hasher.update(&[0u8]);
+        hasher.update(&*os_rand);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Derive 32 bytes (256 bits) of BIP-39 seed entropy from an exact 64-character hex string
+/// (optional `0x`/`0X` prefix allowed).
+///
+/// - When `mix_os_rng` is `false`: returns the exact decoded 32 bytes directly (matches BIP-39
+///   entropy test vectors bit-for-bit).
+/// - When `mix_os_rng` is `true`: mixes the decoded 32 bytes with 32 bytes from `OsRng` via
+///   `BLAKE3("scruple-byoe-hex-v1" || decoded_32 || os_rng_32)`.
+pub fn entropy_from_hex(hex_str: &str, mix_os_rng: bool) -> Result<[u8; 32], WalletError> {
+    let trimmed = hex_str.trim();
+    let cleaned = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if cleaned.len() != 64 {
+        return Err(WalletError::Msg(format!(
+            "hex entropy must be exactly 64 hex characters (32 bytes), got {} characters",
+            cleaned.len()
+        )));
+    }
+    let raw = Zeroizing::new(
+        hex::decode(cleaned).map_err(|e| WalletError::Msg(format!("invalid hex entropy: {e}")))?,
+    );
+    let mut decoded = Zeroizing::new([0u8; 32]);
+    decoded.copy_from_slice(&raw);
+    if !mix_os_rng {
+        return Ok(*decoded);
+    }
+    let mut os_rand = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *os_rand);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-byoe-hex-v1");
+    hasher.update(&*decoded);
+    hasher.update(&*os_rand);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// Derive 32 bytes (256 bits) of BIP-39 seed entropy from arbitrary UTF-8 text.
+///
+/// - Always requires non-empty text.
+/// - When `mix_os_rng` is `false`: requires at least 32 bytes and computes deterministic
+///   `BLAKE3("scruple-byoe-text-v1" || text)`.
+/// - When `mix_os_rng` is `true`: mixes `text` with 32 bytes from `OsRng` via domain-separated
+///   BLAKE3 (`scruple-byoe-text-v1-mixed`).
+pub fn entropy_from_text(text: &str, mix_os_rng: bool) -> Result<[u8; 32], WalletError> {
+    if text.is_empty() {
+        return Err(WalletError::Msg(
+            "text entropy input cannot be empty".into(),
+        ));
+    }
+    if !mix_os_rng && text.len() < 32 {
+        return Err(WalletError::Msg(format!(
+            "pure text entropy requires at least 32 bytes, got {} bytes (or enable OS RNG mixing)",
+            text.len()
+        )));
+    }
+    let mut hasher = blake3::Hasher::new();
+    if mix_os_rng {
+        let mut os_rand = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *os_rand);
+        hasher.update(b"scruple-byoe-text-v1-mixed");
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+        hasher.update(&*os_rand);
+    } else {
+        hasher.update(b"scruple-byoe-text-v1");
+        hasher.update(text.as_bytes());
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
 
 /// Argon2id KDF parameters (OWASP recommended minimum: 19 MiB RAM, 2 iterations, 1 lane).
 const ARGON2_M_COST: u32 = 19_456;
@@ -216,6 +422,71 @@ pub struct WalletBalance {
     pub utxo_count: usize,
 }
 
+/// Exact transaction size, fee, change, and I/O summary returned by coin-control preview & build APIs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TxBuildPreview {
+    pub exact_bytes: usize,
+    pub fee: u64,
+    pub effective_fee_rate: f64,
+    pub send_amount: u64,
+    pub change_amount: u64,
+    pub change_absorbed_as_fee: u64,
+    pub input_count: usize,
+    pub output_count: usize,
+}
+
+fn exact_v1_tx_bytes_with_outputs(
+    sorted_inputs: &[OutPoint],
+    outputs: &[Output],
+    unique_signer_count: usize,
+) -> usize {
+    let mut enc = Encoder::with_capacity(256);
+    enc.write_u8(0); // normal tx flag
+    enc.write_varint(sorted_inputs.len() as u64);
+    for inp in sorted_inputs {
+        inp.encode(&mut enc);
+    }
+    enc.write_varint(outputs.len() as u64);
+    for out in outputs {
+        out.encode(&mut enc);
+    }
+    enc.write_varint(unique_signer_count as u64);
+    enc.as_slice().len() + unique_signer_count * MIN_TX_AUTH_BYTES
+}
+
+/// Estimate the exact canonical serialized byte size of a v1 single-sig spend transaction
+/// consuming `selected` UTXOs, accounting for deduplicated unique signing addresses.
+///
+/// Uses `total_in.max(DUST_FLOOR)` for output varint widths so typical spends are exact
+/// and never underestimated.
+pub fn estimate_v1_tx_bytes(
+    selected: &[(OutPoint, Utxo)],
+    recipient_version: u8,
+    has_change: bool,
+) -> usize {
+    let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+    let mut inputs: Vec<OutPoint> = Vec::new();
+    let mut unique_signers: BTreeSet<Hash32> = BTreeSet::new();
+    let mut total_in: u64 = 0;
+
+    for (op, u) in selected {
+        if !seen_ops.insert(*op) {
+            continue;
+        }
+        inputs.push(*op);
+        unique_signers.insert(u.output.addr_hash);
+        total_in = total_in.saturating_add(u.output.amount);
+    }
+    inputs.sort();
+
+    let est_amt = total_in.max(DUST_FLOOR);
+    let mut outputs = vec![Output::new(recipient_version, [0u8; 32], est_amt)];
+    if has_change {
+        outputs.push(Output::new_v1([0u8; 32], est_amt));
+    }
+    exact_v1_tx_bytes_with_outputs(&inputs, &outputs, unique_signers.len())
+}
+
 /// Unified on-disk wallet file envelope supporting both plaintext and Argon2id + ChaCha20-Poly1305
 /// passphrase-encrypted wallets.
 #[derive(Debug, Serialize, Deserialize)]
@@ -273,6 +544,16 @@ pub struct Wallet {
     #[serde(default)]
     #[zeroize(skip)]
     pub tx_history: Vec<TxHistoryEntry>,
+    /// User-frozen OutPoints excluded from automatic coin selection and rejected by explicit
+    /// coin control until unfrozen.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub frozen_outpoints: HashSet<OutPoint>,
+    /// User-assigned labels keyed by address string (`xsl1:...`) or outpoint string
+    /// (`"<height>:<tx_index>:<out_index>"`).
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub labels: HashMap<String, String>,
 }
 
 impl Wallet {
@@ -285,7 +566,19 @@ impl Wallet {
     pub fn create_new() -> (Self, String) {
         let mut entropy = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *entropy);
-        let mnemonic = Mnemonic::from_entropy(&*entropy).expect("32-byte entropy yields 24 words");
+        Self::create_from_entropy_32(*entropy).expect("32-byte OS entropy yields 24-word HD wallet")
+    }
+
+    /// Create a new deterministic HD wallet from an exact 32-byte (256-bit) BIP-39 entropy array
+    /// (for example produced by [`entropy_from_dice_rolls`], [`entropy_from_coin_flips`],
+    /// [`entropy_from_hex`], or [`entropy_from_text`]).
+    ///
+    /// Builds the exact 24-word BIP-39 mnemonic, zeroizes temporary entropy and seed buffers,
+    /// and pre-derives receive address index `0`.
+    pub fn create_from_entropy_32(mut entropy: [u8; 32]) -> Result<(Self, String), WalletError> {
+        let mnemonic_res = Mnemonic::from_entropy(&entropy);
+        entropy.zeroize();
+        let mnemonic = mnemonic_res.map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
         let phrase = mnemonic.to_string();
         let seed = Zeroizing::new(mnemonic.to_seed(""));
 
@@ -297,12 +590,12 @@ impl Wallet {
             keys: Vec::new(),
             pending_spent: HashSet::new(),
             tx_history: Vec::new(),
+            frozen_outpoints: HashSet::new(),
+            labels: HashMap::new(),
         };
         // Pre-derive index 0 so the first receive/mining address is ready immediately.
-        wallet
-            .try_next_receive_address()
-            .expect("fresh HD wallet must derive index 0");
-        (wallet, phrase)
+        wallet.try_next_receive_address()?;
+        Ok((wallet, phrase))
     }
 
     /// Recover a deterministic HD wallet from a BIP-39 mnemonic phrase and pre-derive
@@ -323,6 +616,8 @@ impl Wallet {
             keys: Vec::with_capacity((gap_limit as usize).min(1024)),
             pending_spent: HashSet::new(),
             tx_history: Vec::new(),
+            frozen_outpoints: HashSet::new(),
+            labels: HashMap::new(),
         };
         for _ in 0..gap_limit {
             wallet.try_next_receive_address()?;
@@ -1303,6 +1598,44 @@ impl Wallet {
         self.pending_spent.clear();
     }
 
+    /// Freeze an `OutPoint` so automatic coin selection skips it and explicit coin control
+    /// refuses to spend it until unfrozen. Returns `true` if newly frozen.
+    pub fn freeze_outpoint(&mut self, op: OutPoint) -> bool {
+        self.frozen_outpoints.insert(op)
+    }
+
+    /// Unfreeze a previously frozen `OutPoint`. Returns `true` if it was frozen.
+    pub fn unfreeze_outpoint(&mut self, op: &OutPoint) -> bool {
+        self.frozen_outpoints.remove(op)
+    }
+
+    /// Returns `true` if `op` is currently frozen.
+    pub fn is_frozen(&self, op: &OutPoint) -> bool {
+        self.frozen_outpoints.contains(op)
+    }
+
+    /// Assign or update a label for an address (`"xsl1:..."`) or outpoint
+    /// (`"<height>:<tx_index>:<out_index>"`). Setting an empty/whitespace-only label removes it.
+    pub fn set_label(&mut self, key: impl Into<String>, label: impl Into<String>) {
+        let key = key.into();
+        let trimmed = label.into().trim().to_string();
+        if trimmed.is_empty() {
+            self.labels.remove(&key);
+        } else {
+            self.labels.insert(key, trimmed);
+        }
+    }
+
+    /// Look up the user label associated with `key`, if any.
+    pub fn get_label(&self, key: &str) -> Option<&str> {
+        self.labels.get(key).map(String::as_str)
+    }
+
+    /// Remove and return the user label associated with `key`, if any.
+    pub fn remove_label(&mut self, key: &str) -> Option<String> {
+        self.labels.remove(key)
+    }
+
     /// Compute mature spendable (excluding `pending_spent`), immature coinbase, and pending
     /// outgoing balances against `utxos`.
     pub fn available_balance(
@@ -1410,8 +1743,9 @@ impl Wallet {
         }
 
         // Deduplicate spendable UTXOs by OutPoint, filter to owned valid v1 outputs,
-        // and exclude any already locked in `pending_spent`.
+        // and exclude any already locked in `pending_spent` or `frozen_outpoints`.
         let mut pending_locked_total: u64 = 0;
+        let mut frozen_locked_total: u64 = 0;
         let mut seen_ops: HashSet<OutPoint> = HashSet::new();
         let mut owned: Vec<(OutPoint, Utxo)> = Vec::new();
         for (op, u) in spendable {
@@ -1424,6 +1758,8 @@ impl Wallet {
             if key_map.contains_key(&u.output.addr_hash) {
                 if self.pending_spent.contains(op) {
                     pending_locked_total = pending_locked_total.saturating_add(u.output.amount);
+                } else if self.frozen_outpoints.contains(op) {
+                    frozen_locked_total = frozen_locked_total.saturating_add(u.output.amount);
                 } else {
                     owned.push((*op, u.clone()));
                 }
@@ -1449,9 +1785,19 @@ impl Wallet {
             }
         }
         if total_in < target_total {
-            if pending_locked_total > 0 {
+            if pending_locked_total > 0 || frozen_locked_total > 0 {
+                let mut notes = Vec::new();
+                if pending_locked_total > 0 {
+                    notes.push(format!(
+                        "{pending_locked_total} grains locked in pending outgoing txs"
+                    ));
+                }
+                if frozen_locked_total > 0 {
+                    notes.push(format!("{frozen_locked_total} grains frozen"));
+                }
                 return Err(WalletError::Msg(format!(
-                    "insufficient spendable funds: have {total_in}, need {target_total} ({pending_locked_total} grains locked in pending outgoing txs)"
+                    "insufficient spendable funds: have {total_in}, need {target_total} ({})",
+                    notes.join(", ")
                 )));
             }
             return Err(WalletError::Msg(format!(
@@ -1531,6 +1877,497 @@ impl Wallet {
         tx.auth = auth;
 
         Ok(tx)
+    }
+
+    fn prepare_coin_control_plan(
+        &self,
+        selected_utxos: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        amount: Option<u64>,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+    ) -> Result<(Vec<OutPoint>, Vec<Utxo>, BTreeMap<Hash32, KeyRecord>, TxBuildPreview), WalletError>
+    {
+        if !is_supported_addr_version(recipient_version) {
+            return Err(WalletError::Msg(format!(
+                "unsupported recipient address version {recipient_version}"
+            )));
+        }
+
+        let mut key_map: HashMap<Hash32, KeyRecord> = HashMap::new();
+        for k in &self.keys {
+            key_map.insert(k.addr_hash()?, k.clone());
+        }
+
+        let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+        let mut selected: Vec<(OutPoint, Utxo)> = Vec::new();
+        for (op, u) in selected_utxos {
+            if !seen_ops.insert(*op) {
+                continue;
+            }
+            if self.frozen_outpoints.contains(op) {
+                return Err(WalletError::Msg(format!(
+                    "selected UTXO {}:{}:{} is frozen; unfreeze it before spending",
+                    op.height, op.tx_index, op.out_index
+                )));
+            }
+            if self.pending_spent.contains(op) {
+                return Err(WalletError::Msg(format!(
+                    "selected UTXO {}:{}:{} is already locked in a pending outgoing transaction",
+                    op.height, op.tx_index, op.out_index
+                )));
+            }
+            if u.output.addr_version != ADDR_VERSION_SQISIGN_L1 {
+                return Err(WalletError::Msg(format!(
+                    "selected UTXO {}:{}:{} is not a v1 single-sig output (version {})",
+                    op.height, op.tx_index, op.out_index, u.output.addr_version
+                )));
+            }
+            if u.output.amount == 0 {
+                return Err(WalletError::Msg(format!(
+                    "selected UTXO {}:{}:{} has zero value",
+                    op.height, op.tx_index, op.out_index
+                )));
+            }
+            if !key_map.contains_key(&u.output.addr_hash) {
+                return Err(WalletError::Msg(format!(
+                    "wallet does not own key for selected UTXO {}:{}:{}",
+                    op.height, op.tx_index, op.out_index
+                )));
+            }
+            selected.push((*op, u.clone()));
+        }
+
+        if selected.is_empty() {
+            return Err(WalletError::Msg("no UTXOs selected for transaction".into()));
+        }
+        if selected.len() > MAX_TX_IO {
+            return Err(WalletError::Msg(format!(
+                "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                selected.len()
+            )));
+        }
+
+        selected.sort_by_key(|(op, _)| *op);
+        let inputs: Vec<OutPoint> = selected.iter().map(|(op, _)| *op).collect();
+        let spent_utxos: Vec<Utxo> = selected.iter().map(|(_, u)| u.clone()).collect();
+
+        let mut total_in: u64 = 0;
+        let mut unique_signers: BTreeMap<Hash32, KeyRecord> = BTreeMap::new();
+        for u in &spent_utxos {
+            total_in = total_in
+                .checked_add(u.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            let rec = key_map
+                .get(&u.output.addr_hash)
+                .ok_or_else(|| WalletError::Msg("missing key for selected UTXO".into()))?;
+            unique_signers.insert(u.output.addr_hash, rec.clone());
+        }
+
+        let signer_count = unique_signers.len();
+        let eff_rate = fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+        let override_fee = fee_override.unwrap_or(0);
+
+        let preview = match amount {
+            None => {
+                // Send Max / sweep: single output, zero change, fixed-point exact byte size.
+                let mut send_est = total_in;
+                let mut best: Option<(usize, u64, u64)> = None;
+                for _ in 0..4 {
+                    let bytes = exact_v1_tx_bytes_with_outputs(
+                        &inputs,
+                        &[Output::new(recipient_version, recipient_hash, send_est)],
+                        signer_count,
+                    );
+                    if bytes > MAX_TX_SIZE {
+                        return Err(WalletError::Msg(format!(
+                            "transaction size {bytes} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                        )));
+                    }
+                    let min_fee = (bytes as u64)
+                        .checked_mul(eff_rate)
+                        .ok_or_else(|| WalletError::Msg("fee calculation overflow".into()))?;
+                    let fee = min_fee.max(override_fee);
+                    if total_in <= fee {
+                        return Err(WalletError::Msg(format!(
+                            "insufficient selected funds for send-max fee: have {total_in}, fee {fee}"
+                        )));
+                    }
+                    let candidate_send = total_in - fee;
+                    let actual_bytes = exact_v1_tx_bytes_with_outputs(
+                        &inputs,
+                        &[Output::new(recipient_version, recipient_hash, candidate_send)],
+                        signer_count,
+                    );
+                    if actual_bytes <= bytes {
+                        best = Some((actual_bytes, fee, candidate_send));
+                        if actual_bytes == bytes {
+                            break;
+                        }
+                        send_est = candidate_send;
+                    } else {
+                        break;
+                    }
+                }
+                let (exact_bytes, fee, send_amount) = best.ok_or_else(|| {
+                    WalletError::Msg("failed to converge on exact send-max transaction size".into())
+                })?;
+                if send_amount < DUST_FLOOR {
+                    return Err(WalletError::Msg(format!(
+                        "send-max amount {send_amount} after fee {fee} is below dust floor {DUST_FLOOR}"
+                    )));
+                }
+                TxBuildPreview {
+                    exact_bytes,
+                    fee,
+                    effective_fee_rate: fee as f64 / exact_bytes as f64,
+                    send_amount,
+                    change_amount: 0,
+                    change_absorbed_as_fee: 0,
+                    input_count: inputs.len(),
+                    output_count: 1,
+                }
+            }
+            Some(amt) => {
+                if amt < DUST_FLOOR {
+                    return Err(WalletError::Msg(format!(
+                        "send amount {amt} is below dust floor {DUST_FLOOR}"
+                    )));
+                }
+
+                // First attempt 2-output layout (recipient + change >= DUST_FLOOR).
+                let out_recip = Output::new(recipient_version, recipient_hash, amt);
+                let mut best_two: Option<(usize, u64, u64)> = None;
+                if total_in > amt {
+                    let mut change_est = total_in - amt;
+                    for _ in 0..4 {
+                        let bytes_2 = exact_v1_tx_bytes_with_outputs(
+                            &inputs,
+                            &[out_recip.clone(), Output::new_v1([0u8; 32], change_est)],
+                            signer_count,
+                        );
+                        if bytes_2 > MAX_TX_SIZE {
+                            return Err(WalletError::Msg(format!(
+                                "transaction size {bytes_2} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                            )));
+                        }
+                        let min_fee_2 = (bytes_2 as u64)
+                            .checked_mul(eff_rate)
+                            .ok_or_else(|| WalletError::Msg("fee calculation overflow".into()))?;
+                        let fee_2 = min_fee_2.max(override_fee);
+                        let target_2 = amt
+                            .checked_add(fee_2)
+                            .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                        if total_in < target_2 {
+                            break;
+                        }
+                        let rem = total_in - target_2;
+                        if rem < DUST_FLOOR {
+                            break;
+                        }
+                        let actual_bytes_2 = exact_v1_tx_bytes_with_outputs(
+                            &inputs,
+                            &[out_recip.clone(), Output::new_v1([0u8; 32], rem)],
+                            signer_count,
+                        );
+                        if actual_bytes_2 <= bytes_2 {
+                            best_two = Some((actual_bytes_2, fee_2, rem));
+                            if actual_bytes_2 == bytes_2 {
+                                break;
+                            }
+                            change_est = rem;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((exact_bytes, fee, change_amount)) = best_two {
+                    TxBuildPreview {
+                        exact_bytes,
+                        fee,
+                        effective_fee_rate: fee as f64 / exact_bytes as f64,
+                        send_amount: amt,
+                        change_amount,
+                        change_absorbed_as_fee: 0,
+                        input_count: inputs.len(),
+                        output_count: 2,
+                    }
+                } else {
+                    // 1-output layout: sub-dust remainder (< DUST_FLOOR) is absorbed into the fee.
+                    let bytes_1 = exact_v1_tx_bytes_with_outputs(
+                        &inputs,
+                        &[out_recip],
+                        signer_count,
+                    );
+                    if bytes_1 > MAX_TX_SIZE {
+                        return Err(WalletError::Msg(format!(
+                            "transaction size {bytes_1} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                        )));
+                    }
+                    let min_fee_1 = (bytes_1 as u64)
+                        .checked_mul(eff_rate)
+                        .ok_or_else(|| WalletError::Msg("fee calculation overflow".into()))?;
+                    let req_fee_1 = min_fee_1.max(override_fee);
+                    let target_1 = amt
+                        .checked_add(req_fee_1)
+                        .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                    if total_in < target_1 {
+                        return Err(WalletError::Msg(format!(
+                            "insufficient selected funds: have {total_in}, need {target_1} (amount {amt} + fee {req_fee_1})"
+                        )));
+                    }
+                    let total_fee = total_in - amt;
+                    let absorbed = total_fee - req_fee_1;
+                    TxBuildPreview {
+                        exact_bytes: bytes_1,
+                        fee: total_fee,
+                        effective_fee_rate: total_fee as f64 / bytes_1 as f64,
+                        send_amount: amt,
+                        change_amount: 0,
+                        change_absorbed_as_fee: absorbed,
+                        input_count: inputs.len(),
+                        output_count: 1,
+                    }
+                }
+            }
+        };
+
+        Ok((inputs, spent_utxos, unique_signers, preview))
+    }
+
+    /// Preview an explicit coin-control transaction (size, fee, effective fee rate, send amount,
+    /// change, and absorbed dust) without mutating wallet HD indices or running SQIsign signing.
+    pub fn preview_coin_control_tx(
+        &self,
+        selected_utxos: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        amount: Option<u64>,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+    ) -> Result<TxBuildPreview, WalletError> {
+        let (_, _, _, preview) = self.prepare_coin_control_plan(
+            selected_utxos,
+            recipient_version,
+            recipient_hash,
+            amount,
+            fee_rate_grains_per_byte,
+            fee_override,
+        )?;
+        Ok(preview)
+    }
+
+    /// Automatically select non-pending, non-frozen owned v1 UTXOs (largest-first, or all
+    /// spendable UTXOs for Send Max when `amount == None`) targeting `fee_rate_grains_per_byte`
+    /// (floored at [`MIN_RELAY_FEE_PER_BYTE`]) and optional `fee_override`.
+    pub fn select_coins_for_fee_rate(
+        &self,
+        spendable: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        amount: Option<u64>,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+    ) -> Result<(Vec<(OutPoint, Utxo)>, TxBuildPreview), WalletError> {
+        if !is_supported_addr_version(recipient_version) {
+            return Err(WalletError::Msg(format!(
+                "unsupported recipient address version {recipient_version}"
+            )));
+        }
+        if let Some(amt) = amount {
+            if amt < DUST_FLOOR {
+                return Err(WalletError::Msg(format!(
+                    "send amount {amt} is below dust floor {DUST_FLOOR}"
+                )));
+            }
+        }
+
+        let owned_hashes: HashSet<Hash32> = self.address_hashes()?.into_iter().collect();
+        let mut pending_locked_total: u64 = 0;
+        let mut frozen_locked_total: u64 = 0;
+        let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+        let mut owned: Vec<(OutPoint, Utxo)> = Vec::new();
+        for (op, u) in spendable {
+            if !seen_ops.insert(*op) {
+                continue;
+            }
+            if u.output.addr_version != ADDR_VERSION_SQISIGN_L1 || u.output.amount == 0 {
+                continue;
+            }
+            if owned_hashes.contains(&u.output.addr_hash) {
+                if self.pending_spent.contains(op) {
+                    pending_locked_total = pending_locked_total.saturating_add(u.output.amount);
+                } else if self.frozen_outpoints.contains(op) {
+                    frozen_locked_total = frozen_locked_total.saturating_add(u.output.amount);
+                } else {
+                    owned.push((*op, u.clone()));
+                }
+            }
+        }
+
+        if owned.is_empty() {
+            if pending_locked_total > 0 || frozen_locked_total > 0 {
+                let mut notes = Vec::new();
+                if pending_locked_total > 0 {
+                    notes.push(format!(
+                        "{pending_locked_total} grains locked in pending outgoing txs"
+                    ));
+                }
+                if frozen_locked_total > 0 {
+                    notes.push(format!("{frozen_locked_total} grains frozen"));
+                }
+                return Err(WalletError::Msg(format!(
+                    "no spendable UTXOs available ({})",
+                    notes.join(", ")
+                )));
+            }
+            return Err(WalletError::Msg("no spendable mature UTXOs available".into()));
+        }
+
+        owned.sort_by(|(op_a, ua), (op_b, ub)| {
+            ub.output
+                .amount
+                .cmp(&ua.output.amount)
+                .then_with(|| op_a.cmp(op_b))
+        });
+
+        if amount.is_none() {
+            let preview = self.preview_coin_control_tx(
+                &owned,
+                recipient_version,
+                recipient_hash,
+                None,
+                fee_rate_grains_per_byte,
+                fee_override,
+            )?;
+            return Ok((owned, preview));
+        }
+
+        let amt = amount.unwrap();
+        let mut picked: Vec<(OutPoint, Utxo)> = Vec::new();
+        let mut total_in: u64 = 0;
+        let mut last_err: Option<WalletError> = None;
+
+        for item in owned {
+            total_in = total_in
+                .checked_add(item.1.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            picked.push(item);
+            if picked.len() > MAX_TX_IO {
+                return Err(WalletError::Msg(format!(
+                    "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                    picked.len()
+                )));
+            }
+            if total_in >= amt {
+                match self.preview_coin_control_tx(
+                    &picked,
+                    recipient_version,
+                    recipient_hash,
+                    Some(amt),
+                    fee_rate_grains_per_byte,
+                    fee_override,
+                ) {
+                    Ok(preview) => return Ok((picked, preview)),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("insufficient") {
+                            last_err = Some(e);
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        if pending_locked_total > 0 || frozen_locked_total > 0 {
+            let mut notes = Vec::new();
+            if pending_locked_total > 0 {
+                notes.push(format!(
+                    "{pending_locked_total} grains locked in pending outgoing txs"
+                ));
+            }
+            if frozen_locked_total > 0 {
+                notes.push(format!("{frozen_locked_total} grains frozen"));
+            }
+            return Err(WalletError::Msg(format!(
+                "insufficient spendable funds: have {total_in} ({})",
+                notes.join(", ")
+            )));
+        }
+        Err(last_err.unwrap_or_else(|| {
+            WalletError::Msg(format!(
+                "insufficient mature funds: have {total_in}, need at least {amt} plus fee"
+            ))
+        }))
+    }
+
+    /// Build and sign a canonically sorted transaction spending ONLY `selected_utxos` with exact
+    /// byte-rate fee calculation, optional explicit `fee_override`, and Send Max (`amount == None`)
+    /// support.
+    ///
+    /// - Rejects empty, unowned, `pending_spent`, or `frozen_outpoints` inputs cleanly.
+    /// - Enforces `fee >= exact_bytes * max(fee_rate_grains_per_byte, MIN_RELAY_FEE_PER_BYTE)`.
+    /// - When `amount == None`: sweeps all selected inputs into 1 output (`send_amount = total_in - fee`,
+    ///   requiring `>= DUST_FLOOR`), zero change.
+    /// - When `amount == Some(amt)`: routes change `>= DUST_FLOOR` to
+    ///   `try_next_unused_change_address(is_used_addr)`; otherwise builds a 1-output transaction
+    ///   absorbing the sub-dust remainder into the fee.
+    pub fn build_and_sign_tx_coin_control<F>(
+        &mut self,
+        selected_utxos: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        amount: Option<u64>,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+        is_used_addr: F,
+    ) -> Result<(Transaction, TxBuildPreview), WalletError>
+    where
+        F: FnMut(&Hash32) -> bool,
+    {
+        let (inputs, spent_utxos, unique_signers, preview) = self.prepare_coin_control_plan(
+            selected_utxos,
+            recipient_version,
+            recipient_hash,
+            amount,
+            fee_rate_grains_per_byte,
+            fee_override,
+        )?;
+
+        let mut outputs = vec![Output::new(
+            recipient_version,
+            recipient_hash,
+            preview.send_amount,
+        )];
+        if preview.change_amount >= DUST_FLOOR {
+            let change_rec = self.try_next_unused_change_address(is_used_addr)?;
+            outputs.push(Output::new_v1(change_rec.addr_hash()?, preview.change_amount));
+        }
+        outputs.sort();
+
+        let mut tx = Transaction {
+            coinbase_height: None,
+            inputs,
+            outputs,
+            auth: Vec::new(),
+        };
+        let sighash = tx.sighash(&spent_utxos);
+
+        let mut auth = Vec::with_capacity(unique_signers.len());
+        for (_addr_hash, rec) in unique_signers {
+            let pubkey = rec.pubkey_bytes()?;
+            let sk = Zeroizing::new(rec.secret_key_bytes()?);
+            let sig = sign_message(&sk, &sighash)?;
+            auth.push(TxAuth::single_sig(pubkey, sig));
+        }
+        tx.auth = auth;
+
+        debug_assert_eq!(tx.to_bytes().len(), preview.exact_bytes);
+        Ok((tx, preview))
     }
 }
 
@@ -2771,7 +3608,7 @@ mod tests {
             .filter(|(op, _)| *op != big_op)
             .collect();
         let err_io = wallet
-            .build_and_sign_tx(&small_only, recipient, 105_000_000, 100_000)
+            .build_and_sign_tx(&small_only, recipient, 1_050 * DUST_FLOOR, 1_000)
             .unwrap_err();
         assert!(err_io.to_string().contains("MAX_TX_IO"));
         assert_eq!(wallet.next_index, idx_before_limit_err);
@@ -2801,7 +3638,7 @@ mod tests {
             ));
         }
         let err_sz = many_addr_wallet
-            .build_and_sign_tx(&many_utxos, recipient, 39_000_000, 100_000)
+            .build_and_sign_tx(&many_utxos, recipient, 390 * DUST_FLOOR, 1_000)
             .unwrap_err();
         assert!(err_sz.to_string().contains("MAX_TX_SIZE"));
         assert_eq!(many_addr_wallet.keys.len(), 400);
@@ -3366,5 +4203,309 @@ mod tests {
         assert!(next_chg.is_change());
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn byoe_dice_coins_hex_text_and_create_from_entropy_32() {
+        // 1. Dice estimator & entropy generation.
+        let (cnt, bits) = estimate_dice_entropy_bits("123456 \n\t 654321").unwrap();
+        assert_eq!(cnt, 12);
+        assert!((bits - 12.0 * 6.0_f64.log2()).abs() < 1e-9);
+        assert!(estimate_dice_entropy_bits("123457").is_err());
+        assert!(estimate_dice_entropy_bits("1230").is_err());
+
+        let short_dice = "123456".repeat(16); // 96 rolls < 99
+        assert!(entropy_from_dice_rolls(&short_dice, false).is_err());
+        let mixed_dice_a = entropy_from_dice_rolls(&short_dice, true).unwrap();
+        let mixed_dice_b = entropy_from_dice_rolls(&short_dice, true).unwrap();
+        assert_ne!(mixed_dice_a, mixed_dice_b);
+
+        let pure_dice_1 = "123456".repeat(16) + "123"; // 99 rolls
+        let pure_dice_2 = "123 456\n".repeat(16) + "1 2 3"; // same digits with whitespace
+        let d1 = entropy_from_dice_rolls(&pure_dice_1, false).unwrap();
+        let d2 = entropy_from_dice_rolls(&pure_dice_2, false).unwrap();
+        assert_eq!(d1, d2, "whitespace must not alter pure dice entropy");
+        assert!(entropy_from_dice_rolls("   ", true).is_err());
+
+        // 2. Coin flip estimator & entropy generation (H/h/1 == 1, T/t/0 == 0).
+        let (fcnt, fbits) = estimate_coin_entropy_bits("H T h t 0 1 \n").unwrap();
+        assert_eq!(fcnt, 6);
+        assert!((fbits - 6.0).abs() < 1e-9);
+        assert!(estimate_coin_entropy_bits("HTX").is_err());
+
+        let short_coins = "HT".repeat(100); // 200 flips < 256
+        assert!(entropy_from_coin_flips(&short_coins, false).is_err());
+        assert!(entropy_from_coin_flips(&short_coins, true).is_ok());
+
+        let pure_coins_ht = "Ht".repeat(128); // 256 flips
+        let pure_coins_01 = "10 ".repeat(128);
+        assert_eq!(
+            entropy_from_coin_flips(&pure_coins_ht, false).unwrap(),
+            entropy_from_coin_flips(&pure_coins_01, false).unwrap()
+        );
+
+        // 3. Hex entropy matches official BIP-39 24-word test vector when !mix_os_rng.
+        let zero_hex = "00".repeat(32);
+        let zero_ent = entropy_from_hex(&zero_hex, false).unwrap();
+        assert_eq!(zero_ent, [0u8; 32]);
+        let (w_zero, phrase_zero) = Wallet::create_from_entropy_32(zero_ent).unwrap();
+        assert_eq!(
+            phrase_zero,
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+        );
+        assert_eq!(w_zero.keys.len(), 1);
+        assert_eq!(w_zero.keys[0].index, Some(0));
+        // Recovering from that phrase yields the exact same index-0 address.
+        let recovered = Wallet::from_mnemonic(&phrase_zero, 1).unwrap();
+        assert_eq!(recovered.keys[0].address, w_zero.keys[0].address);
+
+        let mixed_hex = entropy_from_hex(&zero_hex, true).unwrap();
+        assert_ne!(mixed_hex, [0u8; 32]);
+        assert!(entropy_from_hex("deadbeef", false).is_err());
+        assert!(entropy_from_hex(&"zz".repeat(32), false).is_err());
+
+        // 4. Text entropy.
+        assert!(entropy_from_text("", true).is_err());
+        assert!(entropy_from_text("too-short", false).is_err());
+        assert!(entropy_from_text("short-but-mixed", true).is_ok());
+        let long_text = "correct horse battery staple quantum scruple entropy 2026!";
+        let t1 = entropy_from_text(long_text, false).unwrap();
+        let t2 = entropy_from_text(long_text, false).unwrap();
+        assert_eq!(t1, t2);
+        assert_ne!(t1, entropy_from_text(long_text, true).unwrap());
+    }
+
+    #[test]
+    fn freeze_labels_persistence_and_coin_control_fee_rate_send_max() {
+        let (mut wallet, _phrase) = Wallet::create_new();
+        let k0 = wallet.keys[0].clone();
+        let k2 = wallet.try_next_receive_address().unwrap();
+        let addr0 = k0.addr_hash().unwrap();
+        let addr2 = k2.addr_hash().unwrap();
+        let recipient = [0xABu8; 32];
+
+        let op1 = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op2 = OutPoint {
+            height: 2,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let op3 = OutPoint {
+            height: 3,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let u1 = make_utxo(addr0, 100_000_000, 1);
+        let u2 = make_utxo(addr0, 50_000_000, 2);
+        let u3 = make_utxo(addr2, 20_000_000, 3);
+
+        // 1. Freeze / unfreeze / labels + save/load roundtrip.
+        assert!(wallet.freeze_outpoint(op1));
+        assert!(wallet.is_frozen(&op1));
+        assert!(!wallet.is_frozen(&op2));
+        wallet.set_label(k0.address.clone(), "  Mining vault  ");
+        wallet.set_label("1:0:0", "Cold coin");
+        assert_eq!(wallet.get_label(&k0.address), Some("Mining vault"));
+        assert_eq!(wallet.get_label("1:0:0"), Some("Cold coin"));
+
+        let path = temp_wallet_path("freeze_labels");
+        wallet.save(&path).unwrap();
+        let mut loaded = Wallet::load(&path, None).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(loaded.is_frozen(&op1));
+        assert_eq!(loaded.get_label(&k0.address), Some("Mining vault"));
+        assert_eq!(loaded.remove_label("1:0:0").as_deref(), Some("Cold coin"));
+        assert_eq!(loaded.get_label("1:0:0"), None);
+
+        // 2. Automatic coin selection skips frozen op1 (1.0 XSL) and spends op2 (0.5 XSL).
+        let spendable = vec![(op1, u1.clone()), (op2, u2.clone()), (op3, u3.clone())];
+        let auto_tx = loaded
+            .build_and_sign_tx(&spendable, recipient, 40_000_000, 1_000)
+            .expect("auto selection must skip frozen op1 and use op2");
+        assert_eq!(auto_tx.inputs, vec![op2]);
+
+        // Requesting more than unfrozen funds (0.7 XSL) fails with a frozen-funds note.
+        let err_frozen = loaded
+            .build_and_sign_tx(&spendable, recipient, 80_000_000, 1_000)
+            .unwrap_err();
+        assert!(err_frozen.to_string().contains("frozen"));
+
+        // Explicit coin control rejects frozen outpoint with clear message until unfrozen.
+        let err_cc_frozen = loaded
+            .preview_coin_control_tx(&[(op1, u1.clone())], ADDR_VERSION_SQISIGN_L1, recipient, Some(10_000_000), 1, None)
+            .unwrap_err();
+        assert!(err_cc_frozen.to_string().contains("frozen"));
+
+        assert!(loaded.unfreeze_outpoint(&op1));
+        assert!(!loaded.is_frozen(&op1));
+
+        // 3. estimate_v1_tx_bytes accounts for deduplicated unique signing addresses!
+        let est_1in_2out = estimate_v1_tx_bytes(&[(op1, u1.clone())], ADDR_VERSION_SQISIGN_L1, true);
+        assert_eq!(est_1in_2out, 341);
+        let est_2in_same_addr =
+            estimate_v1_tx_bytes(&[(op1, u1.clone()), (op2, u2.clone())], ADDR_VERSION_SQISIGN_L1, true);
+        let est_2in_diff_addr =
+            estimate_v1_tx_bytes(&[(op1, u1.clone()), (op3, u3.clone())], ADDR_VERSION_SQISIGN_L1, true);
+        assert_eq!(est_2in_same_addr, est_1in_2out + 3); // +3 B OutPoint, same 1 TxAuth
+        assert_eq!(est_2in_diff_addr, est_2in_same_addr + MIN_TX_AUTH_BYTES); // +260 B second TxAuth
+
+        // 4. Exact byte-rate 2-output coin control build (change >= 5,000 grains).
+        let prev_2out = loaded
+            .preview_coin_control_tx(
+                &[(op1, u1.clone())],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                Some(40_000_000),
+                2,
+                None,
+            )
+            .unwrap();
+        let (tx_2out, built_prev_2out) = loaded
+            .build_and_sign_tx_coin_control(
+                &[(op1, u1.clone())],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                Some(40_000_000),
+                2,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(prev_2out, built_prev_2out);
+        assert_eq!(tx_2out.to_bytes().len(), built_prev_2out.exact_bytes);
+        assert_eq!(built_prev_2out.output_count, 2);
+        assert_eq!(built_prev_2out.fee, (built_prev_2out.exact_bytes as u64) * 2);
+        assert_eq!(built_prev_2out.change_absorbed_as_fee, 0);
+        assert_eq!(
+            built_prev_2out.send_amount + built_prev_2out.change_amount + built_prev_2out.fee,
+            100_000_000
+        );
+
+        // 5. Sub-dust change (< 5,000 grains) produces 1-output tx absorbing remainder into fee.
+        let small_u = make_utxo(addr0, 100_000, 9);
+        let small_op = OutPoint {
+            height: 9,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let (tx_absorb, prev_absorb) = loaded
+            .build_and_sign_tx_coin_control(
+                &[(small_op, small_u.clone())],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                Some(95_000),
+                1,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(tx_absorb.to_bytes().len(), prev_absorb.exact_bytes);
+        assert_eq!(prev_absorb.output_count, 1);
+        assert_eq!(prev_absorb.change_amount, 0);
+        assert_eq!(prev_absorb.fee, 5_000);
+        assert_eq!(
+            prev_absorb.change_absorbed_as_fee,
+            5_000 - prev_absorb.exact_bytes as u64
+        );
+
+        // 6. Send Max (amount == None) sweeps selected inputs into 1 output with zero change,
+        // including exact varint boundary (16,686 grains near 16,384).
+        let (tx_sweep, prev_sweep) = loaded
+            .build_and_sign_tx_coin_control(
+                &[(op1, u1.clone()), (op3, u3.clone())],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                None,
+                3,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(tx_sweep.to_bytes().len(), prev_sweep.exact_bytes);
+        assert_eq!(prev_sweep.input_count, 2);
+        assert_eq!(prev_sweep.output_count, 1);
+        assert_eq!(prev_sweep.change_amount, 0);
+        assert_eq!(prev_sweep.fee, (prev_sweep.exact_bytes as u64) * 3);
+        assert_eq!(prev_sweep.send_amount + prev_sweep.fee, 120_000_000);
+
+        let boundary_op = OutPoint {
+            height: 1,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let boundary_u = make_utxo(addr0, 16_686, 11);
+        let (tx_b, prev_b) = loaded
+            .build_and_sign_tx_coin_control(
+                &[(boundary_op, boundary_u)],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                None,
+                1,
+                None,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(tx_b.to_bytes().len(), prev_b.exact_bytes);
+        assert!(prev_b.fee >= prev_b.exact_bytes as u64 * MIN_RELAY_FEE_PER_BYTE);
+        assert_eq!(prev_b.send_amount + prev_b.fee, 16_686);
+
+        // 7. fee_rate = 0 is floored at MIN_RELAY_FEE_PER_BYTE = 1, and fee_override works.
+        let prev_floor = loaded
+            .preview_coin_control_tx(
+                &[(op1, u1.clone())],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                None,
+                0,
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(prev_floor.fee, prev_floor.exact_bytes as u64 * MIN_RELAY_FEE_PER_BYTE);
+
+        let prev_ov = loaded
+            .preview_coin_control_tx(
+                &[(op1, u1.clone())],
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                None,
+                1,
+                Some(50_000),
+            )
+            .unwrap();
+        assert_eq!(prev_ov.fee, 50_000);
+        assert_eq!(prev_ov.send_amount, 100_000_000 - 50_000);
+
+        // 8. select_coins_for_fee_rate selects minimum UTXOs for target and sweeps all for None.
+        let (picked, sel_prev) = loaded
+            .select_coins_for_fee_rate(
+                &spendable,
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                Some(60_000_000),
+                2,
+                None,
+            )
+            .unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].0, op1);
+        assert_eq!(sel_prev.output_count, 2);
+
+        let (sweep_picked, sweep_prev) = loaded
+            .select_coins_for_fee_rate(
+                &spendable,
+                ADDR_VERSION_SQISIGN_L1,
+                recipient,
+                None,
+                1,
+                None,
+            )
+            .unwrap();
+        assert_eq!(sweep_picked.len(), 3);
+        assert_eq!(sweep_prev.output_count, 1);
+        assert_eq!(sweep_prev.send_amount + sweep_prev.fee, 170_000_000);
     }
 }

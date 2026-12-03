@@ -20,7 +20,7 @@ Scruple is a minimalist, post-quantum, CPU-mineable UTXO cryptocurrency designed
 | Maximum Transaction Size (`MAX_TX_SIZE`) | `100,000` bytes | Full serialized transaction bytes |
 | Maximum Inputs / Outputs / Auth (`MAX_TX_IO`) | `1,024` | Per transaction |
 | Maximum Transactions per Block | `10,000` | Wire decode upper bound |
-| Consensus Dust Floor (`DUST_FLOOR`) | `100,000` grains (`0.001 XSL`) | Enforced on all normal and coinbase outputs |
+| Consensus Dust Floor (`DUST_FLOOR`) | `5,000` grains (`0.00005 XSL`) | Enforced on all normal and coinbase outputs (~14x the ~341-grain min spend fee at `1 grain/B`) |
 | Block Version (`BLOCK_VERSION`) | `1` | Strict equality required |
 | Address Versions (`ADDR_VERSION_SQISIGN_L1` / `ADDR_VERSION_MULTISIG_SQISIGN_L1`) | `1` / `2` | `xsl1:<64-hex>` (single-key) · `xsl2:<64-hex>` (M-of-N multisig) |
 | Max Multisig Keys (`MAX_MULTISIG_KEYS`) | `15` | Upper bound `N` per `v2` multisig output / `TxAuth::Multisig` |
@@ -135,7 +135,7 @@ Ordering of `OutPoint` is lexicographical on `(height, tx_index, out_index)`.
 Output :=
     addr_version : u8          // must be 1 (xsl1 single-key) or 2 (xsl2 M-of-N multisig)
     addr_hash    : [u8; 32]    // scruple-addr-v1 or scruple-addr-v2 commitment
-    amount       : varint(u64) // grains; must be >= 100,000 (DUST_FLOOR)
+    amount       : varint(u64) // grains; must be >= 5,000 (DUST_FLOOR)
 ```
 
 Ordering of `Output` is lexicographical on `(addr_version, addr_hash, amount)`.
@@ -254,7 +254,7 @@ Every non-coinbase transaction MUST satisfy all of the following consensus rules
 1. **Size & Bounds:** `encode(tx).len() <= 100,000`; `1 <= inputs.len() <= 1,024`; `1 <= outputs.len() <= 1,024`; `1 <= auth.len() <= inputs.len()`.
 2. **Strict Ascending Inputs:** For all `i`, `inputs[i] < inputs[i+1]`. This guarantees canonical ordering and forbids duplicate inputs in a single pass.
 3. **Non-Decreasing Outputs:** For all `i`, `outputs[i] <= outputs[i+1]`. Eliminates change-position wallet fingerprinting.
-4. **Output Validity:** Every output has `addr_version` in `{1, 2}`, `amount >= 100,000`, and `sum(outputs.amount)` does not overflow `u64`.
+4. **Output Validity:** Every output has `addr_version` in `{1, 2}`, `amount >= 5,000`, and `sum(outputs.amount)` does not overflow `u64`.
 5. **UTXO Resolution & Maturity:** Every `OutPoint` exists in the active UTXO set; if `utxo.is_coinbase`, then `spend_height >= outpoint.height + coinbase_maturity`; `sum(inputs.amount)` does not overflow `u64` and `sum(inputs.amount) >= sum(outputs.amount)`.
 6. **Deduplicated, Strictly Sorted Auth (Mixed `v1`/`v2` Supported):** Compute the sorted unique set of `(addr_version, addr_hash)` pairs across all spent UTXOs. For every `a` in `tx.auth`, validate its canonical structure (for `v2` multisig: `1 <= threshold <= pubkeys.len() <= 15`, strictly ascending `pubkeys`, `sigs.len() == threshold`, strictly ascending `signer_idx < pubkeys.len()`) and derive `(a.addr_version(), a.addr_hash())`. The resulting list MUST be strictly ascending (`auth_addr[i] < auth_addr[i+1]`) and MUST equal the sorted unique spent `(addr_version, addr_hash)` set 1-to-1. Spending multiple UTXOs belonging to the same `xsl1:` or `xsl2:` address requires only **one** `TxAuth` entry, and a single transaction may cleanly mix `xsl1:` and `xsl2:` inputs.
 7. **SQIsign Verification:** For every `a` in `tx.auth`, verify over `sighash`:
@@ -272,7 +272,7 @@ For a candidate block at `height = parent.height + 1`:
 5. **Difficulty:** `header.target_bits == next_target_bits(params, recent_headers(parent, 61))`.
 6. **Proof-of-Work:** `RandomX(seed(height, parent), header[0..85]) <= bits_to_target(header.target_bits)`.
 7. **Merkle Root:** `transactions` is non-empty and `header.merkle_root == Block::compute_merkle_root(&transactions)`.
-8. **Coinbase (`transactions[0]`):** `coinbase_height == Some(height)`, `inputs` and `auth` are empty, `1 <= outputs.len() <= 1,024`, every output has `addr_version` in `{1, 2}` (allowing mining directly to an `xsl2:` multisig vault) and `amount >= 100,000`, and `sum(cb.outputs) <= BLOCK_REWARD + total_fees` (checked `u64`).
+8. **Coinbase (`transactions[0]`):** `coinbase_height == Some(height)`, `inputs` and `auth` are empty, `1 <= outputs.len() <= 1,024`, every output has `addr_version` in `{1, 2}` (allowing mining directly to an `xsl2:` multisig vault) and `amount >= 5,000`, and `sum(cb.outputs) <= BLOCK_REWARD + total_fees` (checked `u64`).
 9. **Non-Coinbase Transactions (`transactions[1..]`):** Validated sequentially against the pre-block UTXO set at `spend_height = height`. Spent inputs are removed immediately upon validating each transaction (preventing intra-block double spends), while newly created coinbase and transaction outputs are inserted into the UTXO set only **after** all transactions in the block succeed (prohibiting intra-block unconfirmed chaining).
 10. **Fork Choice:** Cumulative work `cum_work(B) = cum_work(parent) + work_from_bits(B.target_bits)` (saturating `U256`). The active chain is the valid chain with strictly greatest `cum_work`.
 
@@ -425,5 +425,5 @@ The following rules are **local node/network policy** (not consensus-critical, s
   - `get_block` (`{"height": <u64>}` or `{"hash": "<64-hex>"}`, optional `"verbose": true`) returns block metadata and raw hex; when `verbose: true`, also includes decoded `"txs"` with resolved inputs, outputs, and fees.
   - `get_headers` (optional `"from_height"`, optional `"count"` defaulting to `100` and capped at `2000`; omitting `from_height` returns the most recent `count` headers ending at tip) returns `{ tip_height, headers }` including per-block PoW `work` (64-char hex), `tx_count`, and `bytes`.
 - **HD Encrypted Wallet Standard:**
-  - 24-word BIP-39 mnemonic → 64-byte seed → `child_seed = BLAKE3("scruple-hd-v1" || master_seed_64 || index_u32_le)` → `ChaCha20Rng::from_seed(child_seed)` → deterministic SQIsign Round-3 Level 1 keypairs, supporting gap-limit (`DEFAULT_GAP_LIMIT = 20`) UTXO recovery across all receiving and change addresses.
-  - Optional at-rest encryption using Argon2id KDF (`m=19456 KiB, t=2, p=1`) + ChaCha20-Poly1305 AEAD with atomic `0600` file writes and secret zeroization on drop, plus pending outgoing UTXO tracking to prevent accidental unconfirmed double-spends.
+  - 24-word BIP-39 mnemonic (from OS RNG or Bring-Your-Own-Entropy dice rolls `scruple-byoe-dice-v1`, coin flips `scruple-byoe-coins-v1`, 64-char hex `scruple-byoe-hex-v1`, or text `scruple-byoe-text-v1`) → 64-byte seed → `child_seed = BLAKE3("scruple-hd-v1" || master_seed_64 || index_u32_le)` → `ChaCha20Rng::from_seed(child_seed)` → deterministic SQIsign Round-3 Level 1 keypairs, supporting gap-limit (`DEFAULT_GAP_LIMIT = 20`) UTXO recovery across all receiving and change addresses.
+  - Optional at-rest encryption using Argon2id KDF (`m=19456 KiB, t=2, p=1`) + ChaCha20-Poly1305 AEAD with atomic `0600` file writes and secret zeroization on drop, pending outgoing UTXO tracking, per-UTXO freezing (`frozen_outpoints`), address/UTXO labeling (`labels`), and exact byte-rate coin control & Send Max sweeps.

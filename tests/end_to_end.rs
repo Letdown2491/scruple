@@ -57,7 +57,7 @@ fn full_randomx_and_sqisign_lifecycle() {
         Err(ChainError::InvalidTx(_))
     ));
 
-    // Reject dust output (< 0.001 XSL / 100,000 grains).
+    // Reject dust output (< 0.00005 XSL / 5,000 grains).
     let mut dust_tx = tx.clone();
     dust_tx.outputs.push(Output::new_v1(bob_addr.addr_hash().unwrap(), DUST_FLOOR - 1));
     dust_tx.outputs.sort();

@@ -17,7 +17,7 @@ use scruple::p2p::{
     encode_hello, read_frame, read_frame_with_magic, start_p2p_with_addr, write_frame_with_magic,
     DandelionConfig, FrameError, NodeContext, MAX_FRAME_LEN, MSG_HELLO, MSG_TX_FLUFF,
 };
-use scruple::params::{Network, NetworkParams, BLOCK_REWARD, MAX_BLOCK_SIZE, P2P_MAGIC};
+use scruple::params::{Network, NetworkParams, BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, P2P_MAGIC};
 use scruple::pow::RandomXEngine;
 use scruple::rpc::{call_rpc, start_rpc_with_addr};
 use scruple::types::{Block, OutPoint, Output, Transaction, Utxo};
@@ -236,7 +236,7 @@ fn coinbase_abuse_shapes_rejected() {
     let dust = seal(
         &chain,
         &mut pow,
-        vec![Transaction::new_coinbase(height, addr, 99_999)],
+        vec![Transaction::new_coinbase(height, addr, DUST_FLOOR - 1)],
     );
     assert!(matches!(
         chain.add_block(dust, &mut pow),

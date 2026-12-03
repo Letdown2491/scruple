@@ -17,7 +17,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 - **Emission:** `1 ℈` (`1 XSL`) per block forever (no halvings, no premine, ~`105,120 XSL/year`)
 - **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
 - **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, optional block pruning (`--prune <N>`), and optional persistent transaction index (`--txindex`, mutually exclusive with `--prune`)
-- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`, separate even receive `0, 2, 4, ...` and odd change `1, 3, 5, ...` indices with auto-skip of already-used addresses), exclusive OS lockfile (`<wallet>.lock`, mode `0600`) preventing concurrent CLI/GUI writes, gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), pending outgoing spend locking, and two-step GUI Send confirmation with chain-synced transaction history
+- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`, separate even receive `0, 2, 4, ...` and odd change `1, 3, 5, ...` indices with auto-skip of already-used addresses), Bring-Your-Own-Entropy (BYOE) seed generation (`--entropy-dice`, `--entropy-coins`, `--entropy-hex`, `--entropy-text`, mixed with OS RNG by default), exclusive OS lockfile (`<wallet>.lock`, mode `0600`) preventing concurrent CLI/GUI writes, gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), UTXO freeze/labels, explicit coin control (`--coin`), fee-rate (`--fee-rate`, default `1 grain/B`) & `--send-max` sweeps, pending outgoing spend locking, and two-step GUI Send confirmation with live byte/fee estimation and chain-synced transaction history
 - **Network & RPC:** Persistent framed TCP P2P with per-network magic (`XSL1` mainnet / `XSLT` testnet / `XSLD` devnet), headers-first sync, DNS seed bootstrapping (`scruple.money`), atomic `peers.json` persistence, `--external-addr` NAT/VPS advertisement, `/16` IPv4 & `/32` IPv6 outbound subnet diversity (with explicit `--peer` LAN full-mesh support), misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
 
 ---
@@ -168,6 +168,13 @@ A single 24-word BIP-39 phrase deterministically recovers every receiving (`0, 2
   --wallet ./recovered.json \
   --encrypt
 
+# Or generate a new wallet using Bring-Your-Own-Entropy (dice rolls, coin flips, 64-hex, or text;
+# mixes 32 B OS RNG by default, or pass --no-mix-os-rng with >= 99 dice rolls / >= 256 coin flips)
+./target/release/scruple wallet new \
+  --wallet ./byoe.json \
+  --entropy-dice "415263..." \
+  --encrypt
+
 # Rescan active UTXO set on a synced node (automatically expands past gap limit)
 ./target/release/scruple wallet rescan \
   --data-dir ./mainnet-data \
@@ -200,8 +207,9 @@ A single 24-word BIP-39 phrase deterministically recovers every receiving (`0, 2
 # 5. Verify Node 2 synced all 3 blocks via headers-first sync
 ./target/release/scruple info --data-dir ./n2 --rpc 127.0.0.1:18335
 
-# 6. Send 0.4 XSL from Alice to Bob (SQIsign Round-3 + Dandelion++ stem relay)
-./target/release/scruple send --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --to <BOB_XSL1_ADDR> --amount 0.4 --fee 0.001
+# 6. Send 0.4 XSL from Alice to Bob at 1 grain/byte (SQIsign Round-3 + Dandelion++ stem relay;
+#    supports --fee-rate <gr/B>, --send-max, repeatable --coin <h:t:o>, and optional --fee <XSL> override)
+./target/release/scruple send --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --to <BOB_XSL1_ADDR> --amount 0.4 --fee-rate 1
 
 # 7. Mine 1 confirmation block and check Bob's balance on Node 2
 ./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --blocks 1

@@ -15,19 +15,22 @@ use scruple::p2p::{
     start_p2p, BanInfo, NodeContext, NodeContextConfig, PeerDirection, PeerInfo, PEERS_FILENAME,
 };
 use scruple::params::{
-    Network, NetworkParams, BLOCK_REWARD, DUST_FLOOR, GRAINS_PER_SCRUPLE, MAX_BLOCK_SIZE,
-    MAX_MEMPOOL_BYTES, SYMBOL, TICKER,
+    Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, DUST_FLOOR, GRAINS_PER_SCRUPLE,
+    MAX_BLOCK_SIZE, MAX_MEMPOOL_BYTES, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine, RandomXMiner, RandomXMode};
 use scruple::rpc::start_rpc;
-use scruple::types::{Block, OutPoint, Output, Transaction};
+use scruple::types::{Block, OutPoint, Output, Transaction, Utxo};
 use scruple::wallet::{
-    TxDirection, TxHistoryEntry, Wallet, WalletBalance, WalletFileLock, DEFAULT_GAP_LIMIT,
+    estimate_v1_tx_bytes, TxDirection, TxHistoryEntry, Wallet, WalletBalance, WalletFileLock,
+    DEFAULT_GAP_LIMIT,
 };
 
 const MIN_PRUNE_KEEP: u64 = 288;
 const DEFAULT_SEND_AMOUNT: &str = "";
-const DEFAULT_SEND_FEE: &str = "0.001";
+const DEFAULT_SEND_FEE_RATE: &str = "1";
+const TYPICAL_1IN_2OUT_BYTES: usize = 341;
+const TYPICAL_1IN_1OUT_BYTES: usize = 304;
 const HISTORY_SCAN_BATCH_BLOCKS: u64 = 64;
 const MAX_UI_HISTORY_ROWS: usize = 500;
 
@@ -160,9 +163,16 @@ struct PendingSendConfirm {
     recipient_addr: String,
     recipient_version: u8,
     recipient_hash: Hash32,
+    send_max: bool,
+    fee_rate: u64,
     amount: u64,
     fee: u64,
     total: u64,
+    exact_bytes: usize,
+    input_count: usize,
+    output_count: usize,
+    change_amount: u64,
+    change_absorbed_as_fee: u64,
 }
 
 #[derive(Clone, Default)]
@@ -178,6 +188,7 @@ struct UiSnapshot {
     chain_busy: bool,
     wallet_balance: Option<WalletBalance>,
     owned_outpoints: Option<(u64, HashSet<OutPoint>)>,
+    mature_utxos: Vec<(OutPoint, Utxo)>,
     chain_history: Vec<ChainTxHistoryRow>,
     history_scanning: bool,
     recent_blocks: Vec<(u64, String, usize, usize, u64)>,
@@ -216,7 +227,8 @@ struct ScrupleApp {
     tab: Tab,
     send_to: String,
     send_amount: String,
-    send_fee: String,
+    send_max: bool,
+    send_fee_rate: String,
     pending_send: Option<PendingSendConfirm>,
     show_change_addresses: bool,
     new_peer: String,
@@ -303,7 +315,8 @@ impl ScrupleApp {
             tab: Tab::Overview,
             send_to: String::new(),
             send_amount: DEFAULT_SEND_AMOUNT.to_string(),
-            send_fee: DEFAULT_SEND_FEE.to_string(),
+            send_max: false,
+            send_fee_rate: DEFAULT_SEND_FEE_RATE.to_string(),
             pending_send: None,
             show_change_addresses: false,
             new_peer: String::new(),
@@ -808,9 +821,95 @@ impl ScrupleApp {
             self.set_err("Unlock or create a wallet before sending.");
             return;
         }
-        match validate_send_inputs(&self.send_to, &self.send_amount, &self.send_fee) {
-            Ok(pending) => {
-                self.pending_send = Some(pending);
+        let validated = match validate_send_inputs(
+            &self.send_to,
+            &self.send_amount,
+            self.send_max,
+            &self.send_fee_rate,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.pending_send = None;
+                self.set_err(e);
+                return;
+            }
+        };
+
+        let addr_hashes_res: Result<Vec<Hash32>, String> = {
+            let guard = self.wallet.lock().unwrap();
+            match guard.as_ref() {
+                Some(w) => w.address_hashes().map_err(|e| e.to_string()),
+                None => Err("Unlock or create a wallet before sending.".into()),
+            }
+        };
+        let addr_hashes = match addr_hashes_res {
+            Ok(h) => h,
+            Err(e) => {
+                self.pending_send = None;
+                self.set_err(e);
+                return;
+            }
+        };
+
+        let (owned_utxos, mature_utxos) = {
+            let chain = self.ctx.chain.lock().unwrap();
+            let next_h = chain.height() + 1;
+            let maturity = chain.params.coinbase_maturity;
+            let owned = chain.utxos_for_addresses(&addr_hashes);
+            let mature = owned
+                .iter()
+                .filter(|(op, u)| !u.is_coinbase || next_h >= op.height.saturating_add(maturity))
+                .cloned()
+                .collect::<Vec<_>>();
+            (owned, mature)
+        };
+        let live_outpoints: HashSet<OutPoint> = owned_utxos.iter().map(|(op, _)| *op).collect();
+
+        let preview_res = {
+            let mut guard = self.wallet.lock().unwrap();
+            match guard.as_mut() {
+                Some(w) => {
+                    w.reconcile_with_owned_outpoints(&live_outpoints);
+                    w.select_coins_for_fee_rate(
+                        &mature_utxos,
+                        validated.recipient_version,
+                        validated.recipient_hash,
+                        validated.amount,
+                        validated.fee_rate,
+                        None,
+                    )
+                    .map(|(_, prev)| prev)
+                    .map_err(|e| e.to_string())
+                }
+                None => Err("Unlock or create a wallet before sending.".into()),
+            }
+        };
+
+        match preview_res {
+            Ok(preview) => {
+                let total = match preview.send_amount.checked_add(preview.fee) {
+                    Some(t) => t,
+                    None => {
+                        self.pending_send = None;
+                        self.set_err("Amount + fee overflow.");
+                        return;
+                    }
+                };
+                self.pending_send = Some(PendingSendConfirm {
+                    recipient_addr: validated.recipient_addr,
+                    recipient_version: validated.recipient_version,
+                    recipient_hash: validated.recipient_hash,
+                    send_max: validated.amount.is_none(),
+                    fee_rate: validated.fee_rate,
+                    amount: preview.send_amount,
+                    fee: preview.fee,
+                    total,
+                    exact_bytes: preview.exact_bytes,
+                    input_count: preview.input_count,
+                    output_count: preview.output_count,
+                    change_amount: preview.change_amount,
+                    change_absorbed_as_fee: preview.change_absorbed_as_fee,
+                });
                 self.status_msg = None;
             }
             Err(e) => {
@@ -862,38 +961,54 @@ impl ScrupleApp {
             (owned, mature, mp_hashes)
         };
         let live_outpoints: HashSet<OutPoint> = owned_utxos.iter().map(|(op, _)| *op).collect();
+        let amount_opt = if pending.send_max {
+            None
+        } else {
+            Some(pending.amount)
+        };
 
         let tx_res = {
             let mut guard = self.wallet.lock().unwrap();
             match guard.as_mut() {
                 Some(w) => {
                     w.reconcile_with_owned_outpoints(&live_outpoints);
-                    w.build_and_sign_tx_checked(
+                    w.select_coins_for_fee_rate(
                         &mature_utxos,
                         pending.recipient_version,
                         pending.recipient_hash,
-                        pending.amount,
-                        pending.fee,
-                        |hash: &Hash32| {
-                            if mempool_output_hashes.contains(hash) {
-                                return true;
-                            }
-                            !self
-                                .ctx
-                                .chain
-                                .lock()
-                                .unwrap()
-                                .utxos_for_addresses(&[*hash])
-                                .is_empty()
-                        },
+                        amount_opt,
+                        pending.fee_rate,
+                        None,
                     )
+                    .and_then(|(selected, _)| {
+                        w.build_and_sign_tx_coin_control(
+                            &selected,
+                            pending.recipient_version,
+                            pending.recipient_hash,
+                            amount_opt,
+                            pending.fee_rate,
+                            None,
+                            |hash: &Hash32| {
+                                if mempool_output_hashes.contains(hash) {
+                                    return true;
+                                }
+                                !self
+                                    .ctx
+                                    .chain
+                                    .lock()
+                                    .unwrap()
+                                    .utxos_for_addresses(&[*hash])
+                                    .is_empty()
+                            },
+                        )
+                    })
                     .map_err(|e| e.to_string())
                 }
                 None => Err("Unlock or create a wallet before sending.".into()),
             }
         };
-        let tx = match tx_res {
-            Ok(t) => t,
+        let (tx, built_preview) = match tx_res {
+            Ok(res) => res,
             Err(e) => {
                 self.set_err(e);
                 return;
@@ -911,7 +1026,7 @@ impl ScrupleApp {
                             &tx,
                             pending.recipient_version,
                             pending.recipient_hash,
-                            pending.amount,
+                            built_preview.send_amount,
                             paid_fee,
                         );
                         let _ = self.save_wallet_locked(w);
@@ -920,12 +1035,14 @@ impl ScrupleApp {
                 self.mark_wallet_dirty();
                 self.ctx.relay_tx(&tx, true);
                 self.set_ok(format!(
-                    "Broadcasted SQIsign tx {}.. ({size} B, fee {SYMBOL}{} {TICKER} / {paid_fee} grains)",
+                    "Broadcasted SQIsign tx {}.. ({size} B, fee {SYMBOL}{} {TICKER} / {paid_fee} grains, {:.2} gr/B)",
                     hex::encode(&txid[..8]),
-                    format_scruples(paid_fee)
+                    format_scruples(paid_fee),
+                    paid_fee as f64 / size.max(1) as f64
                 ));
                 self.send_to.clear();
                 self.send_amount.clear();
+                self.send_max = false;
             }
             Err(e) => self.set_err(e.to_string()),
         }
@@ -1550,28 +1667,81 @@ impl eframe::App for ScrupleApp {
                                 ui.end_row();
 
                                 ui.label(format!("Amount ({TICKER}):"));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.send_amount)
-                                            .hint_text("e.g. 1.0")
-                                            .desired_width(160.0),
-                                    )
-                                    .changed()
-                                {
-                                    edited = true;
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.send_max,
+                                            egui::TextEdit::singleline(&mut self.send_amount)
+                                                .hint_text(if self.send_max {
+                                                    "Sweeping all spendable UTXOs"
+                                                } else {
+                                                    "e.g. 1.0"
+                                                })
+                                                .desired_width(160.0),
+                                        )
+                                        .changed()
+                                    {
+                                        edited = true;
+                                    }
+                                    if ui
+                                        .checkbox(&mut self.send_max, "Send Max (sweep all)")
+                                        .changed()
+                                    {
+                                        edited = true;
+                                    }
+                                });
                                 ui.end_row();
 
-                                ui.label(format!("Fee ({TICKER}):"));
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.send_fee)
-                                            .hint_text("0.001")
-                                            .desired_width(160.0),
-                                    )
-                                    .changed()
-                                {
-                                    edited = true;
+                                ui.label("Fee Rate (grains/B):");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.send_fee_rate)
+                                                .hint_text("1")
+                                                .desired_width(80.0),
+                                        )
+                                        .changed()
+                                    {
+                                        edited = true;
+                                    }
+                                    for (label, preset) in [
+                                        ("1 gr/B (Min)", "1"),
+                                        ("2 gr/B", "2"),
+                                        ("5 gr/B", "5"),
+                                    ] {
+                                        let active = self.send_fee_rate.trim() == preset;
+                                        if ui.selectable_label(active, label).clicked() {
+                                            self.send_fee_rate = preset.to_string();
+                                            edited = true;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                ui.label("Live Fee Estimate:");
+                                let live_est = compute_live_send_estimate(
+                                    &self.wallet,
+                                    &snap.mature_utxos,
+                                    &self.send_to,
+                                    &self.send_amount,
+                                    self.send_max,
+                                    &self.send_fee_rate,
+                                );
+                                match live_est {
+                                    Ok(msg) => {
+                                        ui.label(
+                                            egui::RichText::new(msg)
+                                                .small()
+                                                .color(egui::Color32::from_rgb(165, 220, 185)),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        ui.label(
+                                            egui::RichText::new(err)
+                                                .small()
+                                                .color(egui::Color32::from_rgb(240, 165, 110)),
+                                        );
+                                    }
                                 }
                                 ui.end_row();
                             });
@@ -1596,20 +1766,55 @@ impl eframe::App for ScrupleApp {
                                         ui.end_row();
 
                                         ui.label("Amount:");
+                                        let sweep_note = if pending.send_max {
+                                            "  [Send Max sweep]"
+                                        } else {
+                                            ""
+                                        };
                                         ui.label(format!(
-                                            "{SYMBOL}{} {TICKER} ({} grains)",
+                                            "{SYMBOL}{} {TICKER} ({} grains){sweep_note}",
                                             format_scruples(pending.amount),
                                             pending.amount
                                         ));
                                         ui.end_row();
 
-                                        ui.label("Fee:");
+                                        ui.label("Size / I/O:");
                                         ui.label(format!(
-                                            "{SYMBOL}{} {TICKER} ({} grains)",
-                                            format_scruples(pending.fee),
-                                            pending.fee
+                                            "{} bytes ({} in / {} out)",
+                                            pending.exact_bytes,
+                                            pending.input_count,
+                                            pending.output_count
                                         ));
                                         ui.end_row();
+
+                                        ui.label("Fee:");
+                                        let eff_rate = pending.fee as f64
+                                            / pending.exact_bytes.max(1) as f64;
+                                        let absorb_note = if pending.change_absorbed_as_fee > 0 {
+                                            format!(
+                                                " (includes {} grains sub-dust change)",
+                                                pending.change_absorbed_as_fee
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
+                                        ui.label(format!(
+                                            "{SYMBOL}{} {TICKER} ({} grains, {:.2} gr/B){absorb_note}",
+                                            format_scruples(pending.fee),
+                                            pending.fee,
+                                            eff_rate
+                                        ));
+                                        ui.end_row();
+
+                                        if pending.change_amount > 0 {
+                                            ui.label("Change:");
+                                            ui.label(format!(
+                                                "{SYMBOL}{} {TICKER} ({} grains -> fresh odd HD index)",
+                                                format_scruples(pending.change_amount),
+                                                pending.change_amount
+                                            ));
+                                            ui.end_row();
+                                        }
 
                                         ui.strong("Total:");
                                         ui.strong(format!(
@@ -1974,36 +2179,149 @@ impl eframe::App for ScrupleApp {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedSendInputs {
+    recipient_addr: String,
+    recipient_version: u8,
+    recipient_hash: Hash32,
+    amount: Option<u64>,
+    fee_rate: u64,
+}
+
+fn parse_fee_rate(input: &str) -> Result<u64, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a fee rate in grains/byte (minimum 1).".into());
+    }
+    let rate: u64 = trimmed.parse().map_err(|_| {
+        format!("Invalid fee rate {input:?}: expected a positive integer in grains/byte (e.g. 1, 2, 5).")
+    })?;
+    if rate < MIN_RELAY_FEE_PER_BYTE {
+        return Err(format!(
+            "Fee rate must be at least {MIN_RELAY_FEE_PER_BYTE} grain/byte (MIN_RELAY_FEE_PER_BYTE)."
+        ));
+    }
+    Ok(rate)
+}
+
 fn validate_send_inputs(
     send_to: &str,
     send_amount: &str,
-    send_fee: &str,
-) -> Result<PendingSendConfirm, String> {
+    send_max: bool,
+    send_fee_rate: &str,
+) -> Result<ValidatedSendInputs, String> {
     let trimmed_to = send_to.trim();
     let (recipient_version, recipient_hash) = parse_address(trimmed_to)?;
-    let amount = parse_scruples(send_amount)?;
-    if amount == 0 {
-        return Err("Send amount must be greater than zero.".into());
-    }
-    if amount < DUST_FLOOR {
-        return Err(format!(
-            "Send amount ({SYMBOL}{} {TICKER}) is below dust floor ({SYMBOL}{} {TICKER} / {DUST_FLOOR} grains).",
-            format_scruples(amount),
-            format_scruples(DUST_FLOOR)
-        ));
-    }
-    let fee = parse_scruples(send_fee)?;
-    let total = amount
-        .checked_add(fee)
-        .ok_or_else(|| "Amount + fee overflow.".to_string())?;
-    Ok(PendingSendConfirm {
+    let fee_rate = parse_fee_rate(send_fee_rate)?;
+    let amount = if send_max {
+        None
+    } else {
+        let amt = parse_scruples(send_amount)?;
+        if amt == 0 {
+            return Err("Send amount must be greater than zero.".into());
+        }
+        if amt < DUST_FLOOR {
+            return Err(format!(
+                "Send amount ({SYMBOL}{} {TICKER}) is below dust floor ({SYMBOL}{} {TICKER} / {DUST_FLOOR} grains).",
+                format_scruples(amt),
+                format_scruples(DUST_FLOOR)
+            ));
+        }
+        Some(amt)
+    };
+    Ok(ValidatedSendInputs {
         recipient_addr: trimmed_to.to_string(),
         recipient_version,
         recipient_hash,
         amount,
-        fee,
-        total,
+        fee_rate,
     })
+}
+
+fn compute_live_send_estimate(
+    wallet: &Arc<Mutex<Option<Wallet>>>,
+    mature_utxos: &[(OutPoint, Utxo)],
+    send_to: &str,
+    send_amount: &str,
+    send_max: bool,
+    send_fee_rate: &str,
+) -> Result<String, String> {
+    let fee_rate = parse_fee_rate(send_fee_rate)?;
+    let (recip_ver, recip_hash) = parse_address(send_to.trim())
+        .unwrap_or((ADDR_VERSION_SQISIGN_L1, [0u8; 32]));
+    let amount_opt = if send_max {
+        None
+    } else if send_amount.trim().is_empty() {
+        Some(0)
+    } else {
+        match parse_scruples(send_amount) {
+            Ok(a) if a >= DUST_FLOOR => Some(a),
+            Ok(a) => {
+                return Err(format!(
+                    "Amount ({a} grains) is below dust floor ({DUST_FLOOR} grains / {SYMBOL}{} {TICKER}).",
+                    format_scruples(DUST_FLOOR)
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    if !mature_utxos.is_empty() && (send_max || amount_opt.is_some_and(|a| a >= DUST_FLOOR)) {
+        let guard = wallet.lock().unwrap();
+        if let Some(w) = guard.as_ref() {
+            let preview_res = w.select_coins_for_fee_rate(
+                mature_utxos,
+                recip_ver,
+                recip_hash,
+                if send_max { None } else { amount_opt },
+                fee_rate,
+                None,
+            );
+            match preview_res {
+                Ok((_, prev)) => {
+                    let sweep_suffix = if send_max {
+                        format!(
+                            "  ·  Sweep: {SYMBOL}{} {TICKER}",
+                            format_scruples(prev.send_amount)
+                        )
+                    } else if prev.change_absorbed_as_fee > 0 {
+                        format!("  ·  +{} gr sub-dust absorbed", prev.change_absorbed_as_fee)
+                    } else {
+                        String::new()
+                    };
+                    return Ok(format!(
+                        "Exact: {} B ({} in / {} out)  ·  Fee: {} grains ({SYMBOL}{} {TICKER}, {:.2} gr/B){sweep_suffix}",
+                        prev.exact_bytes,
+                        prev.input_count,
+                        prev.output_count,
+                        prev.fee,
+                        format_scruples(prev.fee),
+                        prev.effective_fee_rate,
+                    ));
+                }
+                Err(e) => {
+                    return Err(e.to_string());
+                }
+            }
+        }
+    }
+
+    let est_bytes = if !mature_utxos.is_empty() {
+        if send_max {
+            estimate_v1_tx_bytes(mature_utxos, recip_ver, false)
+        } else {
+            estimate_v1_tx_bytes(&mature_utxos[..1], recip_ver, true)
+        }
+    } else if send_max {
+        TYPICAL_1IN_1OUT_BYTES
+    } else {
+        TYPICAL_1IN_2OUT_BYTES
+    };
+    let est_fee = (est_bytes as u64).saturating_mul(fee_rate);
+    Ok(format!(
+        "Est. ~{est_bytes} B  ·  Est. fee: {est_fee} grains ({SYMBOL}{} {TICKER}) @ {fee_rate} gr/B",
+        format_scruples(est_fee)
+    ))
 }
 
 fn render_history_grid(ui: &mut egui::Ui, grid_id: &str, rows: &[ChainTxHistoryRow]) {
@@ -2327,9 +2645,9 @@ fn spawn_snapshot_worker(
             let wallet_query = {
                 let guard = wallet.lock().unwrap();
                 guard.as_ref().and_then(|w| {
-                    w.address_hashes()
-                        .ok()
-                        .map(|hashes| (hashes, w.pending_spent.clone()))
+                    w.address_hashes().ok().map(|hashes| {
+                        (hashes, w.pending_spent.clone(), w.frozen_outpoints.clone())
+                    })
                 })
             };
 
@@ -2398,7 +2716,7 @@ fn spawn_snapshot_worker(
 
                     let dirty = wallet_dirty.swap(false, Ordering::AcqRel);
                     match wallet_query {
-                        Some((addrs, pending_spent)) => {
+                        Some((addrs, pending_spent, frozen_outpoints)) => {
                             let tip_changed = last_wallet_tip != Some(tip);
                             if dirty || tip_changed {
                                 let owned = if addrs.is_empty() {
@@ -2410,6 +2728,7 @@ fn spawn_snapshot_worker(
                                 let maturity = c.params.coinbase_maturity;
                                 let mut bal = WalletBalance::default();
                                 let mut live_outpoints = HashSet::with_capacity(owned.len());
+                                let mut mature_utxos = Vec::new();
                                 for (op, u) in &owned {
                                     live_outpoints.insert(*op);
                                     bal.utxo_count += 1;
@@ -2419,8 +2738,11 @@ fn spawn_snapshot_worker(
                                     } else if !u.is_coinbase
                                         || next_h >= op.height.saturating_add(maturity)
                                     {
-                                        bal.spendable =
-                                            bal.spendable.saturating_add(u.output.amount);
+                                        if !frozen_outpoints.contains(op) {
+                                            bal.spendable =
+                                                bal.spendable.saturating_add(u.output.amount);
+                                            mature_utxos.push((*op, u.clone()));
+                                        }
                                     } else {
                                         bal.immature =
                                             bal.immature.saturating_add(u.output.amount);
@@ -2428,6 +2750,7 @@ fn spawn_snapshot_worker(
                                 }
                                 next_snap.wallet_balance = Some(bal);
                                 next_snap.owned_outpoints = Some((height, live_outpoints));
+                                next_snap.mature_utxos = mature_utxos;
                                 last_wallet_tip = Some(tip);
                             }
 
@@ -2568,6 +2891,7 @@ fn spawn_snapshot_worker(
                         None => {
                             next_snap.wallet_balance = None;
                             next_snap.owned_outpoints = None;
+                            next_snap.mature_utxos.clear();
                             next_snap.chain_history.clear();
                             next_snap.history_scanning = false;
                             last_wallet_tip = None;
@@ -2958,36 +3282,48 @@ mod tests {
             DEFAULT_SEND_AMOUNT, "",
             "GUI send_amount must default to empty string to prevent accidental sends"
         );
+        assert_eq!(
+            DEFAULT_SEND_FEE_RATE, "1",
+            "GUI send_fee_rate must default to 1 grain/byte"
+        );
 
         let (wallet, _) = Wallet::create_new();
         let valid_v1 = wallet.keys[0].address.clone();
         let valid_v2 = format!("xsl2:{}", "ab".repeat(32));
 
-        // Empty default amount is rejected before confirmation opens.
-        assert!(validate_send_inputs(&valid_v1, DEFAULT_SEND_AMOUNT, DEFAULT_SEND_FEE).is_err());
-        // Zero and sub-dust amounts are rejected.
-        assert!(validate_send_inputs(&valid_v1, "0", DEFAULT_SEND_FEE).is_err());
-        assert!(validate_send_inputs(&valid_v1, "0.00000001", DEFAULT_SEND_FEE).is_err());
-        // Invalid address is rejected.
-        assert!(validate_send_inputs("not-an-address", "1.0", DEFAULT_SEND_FEE).is_err());
+        // Empty default amount is rejected before confirmation opens (when Send Max is off).
+        assert!(validate_send_inputs(&valid_v1, DEFAULT_SEND_AMOUNT, false, DEFAULT_SEND_FEE_RATE).is_err());
+        // Zero and sub-dust (< 5,000 grains) amounts are rejected; exact 5,000 grains (0.00005 XSL) succeeds.
+        assert!(validate_send_inputs(&valid_v1, "0", false, DEFAULT_SEND_FEE_RATE).is_err());
+        assert!(validate_send_inputs(&valid_v1, "0.00004999", false, DEFAULT_SEND_FEE_RATE).is_err());
+        let dust_ok = validate_send_inputs(&valid_v1, "0.00005", false, DEFAULT_SEND_FEE_RATE).unwrap();
+        assert_eq!(dust_ok.amount, Some(DUST_FLOOR));
+        // Invalid address and invalid fee rates are rejected.
+        assert!(validate_send_inputs("not-an-address", "1.0", false, DEFAULT_SEND_FEE_RATE).is_err());
+        assert!(validate_send_inputs(&valid_v1, "1.0", false, "0").is_err());
+        assert!(validate_send_inputs(&valid_v1, "1.0", false, "-1").is_err());
+        assert!(validate_send_inputs(&valid_v1, "1.0", false, "abc").is_err());
 
-        // Valid inputs yield an exact PendingSendConfirm with matching recipient, amount, fee, total.
-        let confirmed_v1 = validate_send_inputs(&valid_v1, "1.25", "0.001").unwrap();
-        assert_eq!(confirmed_v1.recipient_addr, valid_v1);
-        assert_eq!(confirmed_v1.amount, 125_000_000);
-        assert_eq!(confirmed_v1.fee, 100_000);
-        assert_eq!(confirmed_v1.total, 125_100_000);
+        // Valid inputs yield exact ValidatedSendInputs (fixed amount and Send Max).
+        let validated_v1 = validate_send_inputs(&valid_v1, "1.25", false, "2").unwrap();
+        assert_eq!(validated_v1.recipient_addr, valid_v1);
+        assert_eq!(validated_v1.amount, Some(125_000_000));
+        assert_eq!(validated_v1.fee_rate, 2);
 
-        let confirmed_v2 = validate_send_inputs(&valid_v2, "0.5", "0.002").unwrap();
-        assert_eq!(confirmed_v2.recipient_addr, valid_v2);
-        assert_eq!(confirmed_v2.recipient_version, 2);
-        assert_eq!(confirmed_v2.amount, 50_000_000);
-        assert_eq!(confirmed_v2.fee, 200_000);
-        assert_eq!(confirmed_v2.total, 50_200_000);
+        let validated_v2 = validate_send_inputs(&valid_v2, "", true, "5").unwrap();
+        assert_eq!(validated_v2.recipient_addr, valid_v2);
+        assert_eq!(validated_v2.recipient_version, 2);
+        assert_eq!(validated_v2.amount, None);
+        assert_eq!(validated_v2.fee_rate, 5);
 
-        // Exercise ScrupleApp review -> edit clears pending -> review -> cancel clears pending.
+        // Exercise ScrupleApp review -> edit clears pending -> review -> Send Max on a funded devnet chain.
         let params = NetworkParams::for_network(Network::Devnet);
-        let chain = ChainState::new_in_memory(params);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let addr0 = wallet.keys[0].addr_hash().unwrap();
+        // Mine 2 blocks so block 1 coinbase (1 XSL) is mature on devnet (maturity = 2).
+        chain.mine_one_block(addr0, &mut pow).unwrap();
+        chain.mine_one_block(addr0, &mut pow).unwrap();
         let ctx = NodeContext::new_with_config(
             chain,
             NodeContextConfig {
@@ -3015,6 +3351,8 @@ mod tests {
             "127.0.0.1:18332".into(),
         );
         assert_eq!(app.send_amount, "");
+        assert_eq!(app.send_fee_rate, "1");
+        assert!(!app.send_max);
         assert!(app.pending_send.is_none());
         assert!(!app.show_change_addresses);
 
@@ -3024,7 +3362,7 @@ mod tests {
         assert!(app.pending_send.is_none());
         assert!(app.status_msg.as_ref().is_some_and(|(is_err, _)| *is_err));
 
-        // Entering a valid amount opens pending_send confirmation state.
+        // Entering a valid amount at 1 gr/B opens pending_send confirmation state with exact bytes & fee.
         app.send_amount = "0.5".into();
         app.review_send();
         let pending = app
@@ -3032,8 +3370,25 @@ mod tests {
             .clone()
             .expect("valid inputs must open pending confirmation");
         assert_eq!(pending.amount, 50_000_000);
-        assert_eq!(pending.fee, 100_000);
-        assert_eq!(pending.total, 50_100_000);
+        assert_eq!(pending.fee_rate, 1);
+        assert_eq!(pending.exact_bytes, 341);
+        assert_eq!(pending.fee, 341);
+        assert_eq!(pending.total, 50_000_341);
+        assert_eq!(pending.output_count, 2);
+
+        // Toggling Send Max sweeps the entire 1 XSL mature UTXO into 1 output with zero change.
+        app.send_max = true;
+        app.send_fee_rate = "2".into();
+        app.review_send();
+        let max_pending = app
+            .pending_send
+            .clone()
+            .expect("send max must open pending confirmation");
+        assert!(max_pending.send_max);
+        assert_eq!(max_pending.output_count, 1);
+        assert_eq!(max_pending.change_amount, 0);
+        assert_eq!(max_pending.fee, (max_pending.exact_bytes as u64) * 2);
+        assert_eq!(max_pending.amount + max_pending.fee, BLOCK_REWARD);
 
         // Cleanly shut down background snapshot worker and remove temp lockfile.
         app.snapshot_stop.store(true, Ordering::SeqCst);

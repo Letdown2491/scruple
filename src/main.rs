@@ -13,7 +13,8 @@ use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState}
 use scruple::crypto::{parse_address, Hash32};
 use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
 use scruple::params::{
-    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, GRAINS_PER_SCRUPLE, SYMBOL, TICKER,
+    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, GRAINS_PER_SCRUPLE,
+    MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
@@ -22,7 +23,9 @@ use scruple::rpc::{
 };
 use scruple::types::OutPoint;
 use scruple::wallet::{
-    MultisigDescriptor, PartialTx, Wallet, WalletError, WalletFileLock, DEFAULT_GAP_LIMIT,
+    entropy_from_coin_flips, entropy_from_dice_rolls, entropy_from_hex, entropy_from_text,
+    estimate_coin_entropy_bits, estimate_dice_entropy_bits, MultisigDescriptor, PartialTx, Wallet,
+    WalletError, WalletFileLock, DEFAULT_GAP_LIMIT,
 };
 use zeroize::Zeroizing;
 
@@ -227,12 +230,21 @@ enum Commands {
         /// Recipient address (xsl1:<64-hex> or xsl2:<64-hex>)
         #[arg(long)]
         to: String,
-        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5)
+        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max)
         #[arg(long)]
-        amount: String,
-        /// Fee in Scruples (exact decimal XSL; default 0.001 XSL = 100,000 grains)
-        #[arg(long, default_value = "0.001")]
-        fee: String,
+        amount: Option<String>,
+        /// Sweep all selected (or all mature spendable) UTXOs minus fee into 1 output (zero change)
+        #[arg(long, default_value_t = false)]
+        send_max: bool,
+        /// Fee rate in grains per serialized byte (default 1 = MIN_RELAY_FEE_PER_BYTE)
+        #[arg(long, default_value_t = MIN_RELAY_FEE_PER_BYTE)]
+        fee_rate: u64,
+        /// Optional explicit fee override in Scruples (exact decimal XSL; floored at exact_bytes * --fee-rate)
+        #[arg(long)]
+        fee: Option<String>,
+        /// Explicit UTXO(s) to spend (`<height>:<tx_index>:<out_index>`, repeatable coin control)
+        #[arg(long = "coin")]
+        coins: Vec<String>,
     },
 }
 
@@ -248,6 +260,21 @@ enum WalletAction {
         /// Encryption passphrase (discouraged: visible in `ps`/shell history; prefer --encrypt or $SCRUPLE_PASSPHRASE)
         #[arg(long)]
         passphrase: Option<String>,
+        /// Bring-Your-Own-Entropy from 6-sided dice rolls ('1'-'6', whitespace ignored; >= 99 rolls if --no-mix-os-rng)
+        #[arg(long)]
+        entropy_dice: Option<String>,
+        /// Bring-Your-Own-Entropy from coin flips ('0'/'1'/'H'/'T', whitespace ignored; >= 256 flips if --no-mix-os-rng)
+        #[arg(long)]
+        entropy_coins: Option<String>,
+        /// Bring-Your-Own-Entropy from exact 64-character hex (32 bytes)
+        #[arg(long)]
+        entropy_hex: Option<String>,
+        /// Bring-Your-Own-Entropy from arbitrary text (>= 32 bytes if --no-mix-os-rng)
+        #[arg(long)]
+        entropy_text: Option<String>,
+        /// Disable mixing 32 bytes of OS RNG with BYOE entropy (pure deterministic user entropy)
+        #[arg(long, default_value_t = false)]
+        no_mix_os_rng: bool,
     },
     /// Recover a deterministic SQIsign HD wallet from a 24-word BIP-39 mnemonic
     Recover {
@@ -862,12 +889,75 @@ fn run() -> Result<(), String> {
                 wallet,
                 encrypt,
                 passphrase,
+                entropy_dice,
+                entropy_coins,
+                entropy_hex,
+                entropy_text,
+                no_mix_os_rng,
             } => {
+                let byoe_count = usize::from(entropy_dice.is_some())
+                    + usize::from(entropy_coins.is_some())
+                    + usize::from(entropy_hex.is_some())
+                    + usize::from(entropy_text.is_some());
+                if byoe_count > 1 {
+                    return Err(
+                        "specify at most one of --entropy-dice, --entropy-coins, --entropy-hex, or --entropy-text"
+                            .into(),
+                    );
+                }
+                if no_mix_os_rng && byoe_count == 0 {
+                    return Err(
+                        "--no-mix-os-rng requires one of --entropy-dice, --entropy-coins, --entropy-hex, or --entropy-text"
+                            .into(),
+                    );
+                }
                 let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
                 if !wallet.exists() {
-                    let passphrase = new_wallet_passphrase(passphrase, encrypt)?;
-                    let (w, mnemonic) = Wallet::create_new();
+                    let mix_os_rng = !no_mix_os_rng;
+                    let (w, mnemonic, entropy_note) = if let Some(rolls) = entropy_dice.as_deref() {
+                        let (cnt, bits) =
+                            estimate_dice_entropy_bits(rolls).map_err(|e| e.to_string())?;
+                        let ent =
+                            entropy_from_dice_rolls(rolls, mix_os_rng).map_err(|e| e.to_string())?;
+                        let (w, m) =
+                            Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
+                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure BYOE" };
+                        (
+                            w,
+                            m,
+                            Some(format!("dice ({cnt} rolls, {bits:.1} bits, {mix_lbl})")),
+                        )
+                    } else if let Some(flips) = entropy_coins.as_deref() {
+                        let (cnt, bits) =
+                            estimate_coin_entropy_bits(flips).map_err(|e| e.to_string())?;
+                        let ent =
+                            entropy_from_coin_flips(flips, mix_os_rng).map_err(|e| e.to_string())?;
+                        let (w, m) =
+                            Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
+                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure BYOE" };
+                        (
+                            w,
+                            m,
+                            Some(format!("coins ({cnt} flips, {bits:.1} bits, {mix_lbl})")),
+                        )
+                    } else if let Some(hx) = entropy_hex.as_deref() {
+                        let ent = entropy_from_hex(hx, mix_os_rng).map_err(|e| e.to_string())?;
+                        let (w, m) =
+                            Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
+                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure 256-bit hex" };
+                        (w, m, Some(format!("hex ({mix_lbl})")))
+                    } else if let Some(txt) = entropy_text.as_deref() {
+                        let ent = entropy_from_text(txt, mix_os_rng).map_err(|e| e.to_string())?;
+                        let (w, m) =
+                            Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
+                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure BYOE" };
+                        (w, m, Some(format!("text ({} bytes, {mix_lbl})", txt.len())))
+                    } else {
+                        let (w, m) = Wallet::create_new();
+                        (w, m, None)
+                    };
                     let mnemonic = Zeroizing::new(mnemonic);
+                    let passphrase = new_wallet_passphrase(passphrase, encrypt)?;
                     w.save_with_passphrase(&wallet, pass_str(&passphrase))
                         .map_err(|e| e.to_string())?;
                     let mode = if passphrase.is_some() {
@@ -879,12 +969,21 @@ fn run() -> Result<(), String> {
                         "Created new SQIsign Level 1 HD wallet in {} ({mode}):",
                         wallet.display()
                     );
+                    if let Some(note) = entropy_note {
+                        println!("  entropy: {note}");
+                    }
                     print_mnemonic_backup(&mnemonic);
                     println!("  [0] {}", w.keys[0].address);
                 } else {
                     if encrypt {
                         return Err(
                             "wallet already exists; `--encrypt` only applies when creating a new wallet"
+                                .into(),
+                        );
+                    }
+                    if byoe_count > 0 || no_mix_os_rng {
+                        return Err(
+                            "wallet already exists; BYOE entropy flags only apply when creating a new wallet"
                                 .into(),
                         );
                     }
@@ -1577,10 +1676,13 @@ fn run() -> Result<(), String> {
             let mut spendable_sum: u64 = 0;
             let mut immature_sum: u64 = 0;
             let mut pending_out_sum: u64 = 0;
+            let mut frozen_sum: u64 = 0;
             let mut spendable_count: usize = 0;
             for item in &list {
                 if w.pending_spent.contains(&item.outpoint) {
                     pending_out_sum = pending_out_sum.saturating_add(item.utxo.output.amount);
+                } else if w.is_frozen(&item.outpoint) {
+                    frozen_sum = frozen_sum.saturating_add(item.utxo.output.amount);
                 } else if item.mature {
                     spendable_sum = spendable_sum.saturating_add(item.utxo.output.amount);
                     spendable_count += 1;
@@ -1598,6 +1700,12 @@ fn run() -> Result<(), String> {
                     format_scruples(immature_sum)
                 );
             }
+            if frozen_sum > 0 {
+                println!(
+                    "frozen:    {SYMBOL}{} {TICKER} ({frozen_sum} grains)",
+                    format_scruples(frozen_sum)
+                );
+            }
             if pending_out_sum > 0 {
                 println!(
                     "pending:   {SYMBOL}{} {TICKER} ({pending_out_sum} grains locked in unconfirmed outgoing tx)",
@@ -1613,15 +1721,46 @@ fn run() -> Result<(), String> {
             passphrase,
             to,
             amount,
+            send_max,
+            fee_rate,
             fee,
+            coins,
         } => {
             let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
             let (recipient_ver, recipient_hash) = parse_address(&to)?;
-            let amount_grains = parse_scruples(&amount)?;
-            if amount_grains == 0 {
-                return Err("amount must be greater than zero".into());
+            if send_max && amount.is_some() {
+                return Err("cannot combine --send-max with --amount".into());
             }
-            let fee_grains = parse_scruples(&fee)?;
+            let amount_grains = if send_max {
+                None
+            } else {
+                let raw_amt = amount
+                    .as_deref()
+                    .ok_or_else(|| "specify --amount <XSL> or --send-max".to_string())?;
+                let parsed = parse_scruples(raw_amt)?;
+                if parsed == 0 {
+                    return Err("amount must be greater than zero".into());
+                }
+                Some(parsed)
+            };
+            if fee_rate < MIN_RELAY_FEE_PER_BYTE {
+                return Err(format!(
+                    "--fee-rate must be >= {MIN_RELAY_FEE_PER_BYTE} grain/byte"
+                ));
+            }
+            let fee_override = match fee.as_deref() {
+                Some(f) => Some(parse_scruples(f)?),
+                None => None,
+            };
+            let mut explicit_coins: Vec<OutPoint> = Vec::with_capacity(coins.len());
+            let mut seen_coins: HashSet<OutPoint> = HashSet::new();
+            for raw_op in &coins {
+                let op = parse_outpoint_arg(raw_op)?;
+                if seen_coins.insert(op) {
+                    explicit_coins.push(op);
+                }
+            }
+
             let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
 
@@ -1637,20 +1776,54 @@ fn run() -> Result<(), String> {
             let live_outpoints: HashSet<OutPoint> = list.iter().map(|u| u.outpoint).collect();
             w.reconcile_with_owned_outpoints(&live_outpoints);
 
-            let mature: Vec<_> = list
-                .into_iter()
-                .filter(|u| u.mature)
-                .map(|u| (u.outpoint, u.utxo))
-                .collect();
+            let selected_utxos = if !explicit_coins.is_empty() {
+                let mut by_op: std::collections::HashMap<OutPoint, SpendableUtxo> =
+                    list.into_iter().map(|u| (u.outpoint, u)).collect();
+                let mut picked = Vec::with_capacity(explicit_coins.len());
+                for op in explicit_coins {
+                    let Some(item) = by_op.remove(&op) else {
+                        return Err(format!(
+                            "selected coin {}:{}:{} not found among wallet UTXOs",
+                            op.height, op.tx_index, op.out_index
+                        ));
+                    };
+                    if !item.mature {
+                        return Err(format!(
+                            "selected coin {}:{}:{} is an immature coinbase UTXO and cannot be spent yet",
+                            op.height, op.tx_index, op.out_index
+                        ));
+                    }
+                    picked.push((item.outpoint, item.utxo));
+                }
+                picked
+            } else {
+                let mature: Vec<_> = list
+                    .into_iter()
+                    .filter(|u| u.mature)
+                    .map(|u| (u.outpoint, u.utxo))
+                    .collect();
+                let (picked, _preview) = w
+                    .select_coins_for_fee_rate(
+                        &mature,
+                        recipient_ver,
+                        recipient_hash,
+                        amount_grains,
+                        fee_rate,
+                        fee_override,
+                    )
+                    .map_err(|e| e.to_string())?;
+                picked
+            };
 
             let mut rpc_check_err: Option<String> = None;
-            let tx = w
-                .build_and_sign_tx_checked(
-                    &mature,
+            let (tx, preview) = w
+                .build_and_sign_tx_coin_control(
+                    &selected_utxos,
                     recipient_ver,
                     recipient_hash,
                     amount_grains,
-                    fee_grains,
+                    fee_rate,
+                    fee_override,
                     |candidate: &Hash32| {
                         if rpc_check_err.is_some() {
                             return false;
@@ -1686,7 +1859,13 @@ fn run() -> Result<(), String> {
             // right after broadcast cannot lose the double-spend lock; roll back on RPC error.
             let prev_pending = w.pending_spent.clone();
             let prev_history_len = w.tx_history.len();
-            w.record_pending_tx_to(&tx, recipient_ver, recipient_hash, amount_grains, fee_grains);
+            w.record_pending_tx_to(
+                &tx,
+                recipient_ver,
+                recipient_hash,
+                preview.send_amount,
+                preview.fee,
+            );
             w.save_with_passphrase(&wallet, pass_str(&save_pass)).map_err(|e| {
                 format!("failed to persist pending spend to wallet before broadcast: {e}")
             })?;
@@ -1707,7 +1886,16 @@ fn run() -> Result<(), String> {
                 }
             };
 
-            println!("Broadcasted SQIsign transaction ({} bytes):", raw.len());
+            println!(
+                "Broadcasted SQIsign transaction ({} bytes, {} in / {} out, amount {SYMBOL}{} {TICKER}, fee {SYMBOL}{} {TICKER} / {} grains, {:.2} gr/B):",
+                raw.len(),
+                preview.input_count,
+                preview.output_count,
+                format_scruples(preview.send_amount),
+                format_scruples(preview.fee),
+                preview.fee,
+                preview.effective_fee_rate,
+            );
             println!("{}", serde_json::to_string_pretty(&res).unwrap());
         }
     }
@@ -2104,5 +2292,128 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_byoe_and_coin_control_send_flag_parsing() {
+        // wallet new BYOE flags
+        let cli_dice = Cli::try_parse_from([
+            "scruple",
+            "wallet",
+            "new",
+            "--wallet",
+            "byoe.json",
+            "--entropy-dice",
+            "123456",
+        ])
+        .unwrap();
+        match cli_dice.command {
+            Commands::Wallet {
+                action:
+                    WalletAction::New {
+                        entropy_dice,
+                        entropy_coins,
+                        entropy_hex,
+                        entropy_text,
+                        no_mix_os_rng,
+                        ..
+                    },
+            } => {
+                assert_eq!(entropy_dice.as_deref(), Some("123456"));
+                assert!(entropy_coins.is_none());
+                assert!(entropy_hex.is_none());
+                assert!(entropy_text.is_none());
+                assert!(!no_mix_os_rng);
+            }
+            _ => panic!("expected Wallet New"),
+        }
+
+        let cli_hex = Cli::try_parse_from([
+            "scruple",
+            "wallet",
+            "new",
+            "--entropy-hex",
+            &"aa".repeat(32),
+            "--no-mix-os-rng",
+        ])
+        .unwrap();
+        match cli_hex.command {
+            Commands::Wallet {
+                action:
+                    WalletAction::New {
+                        entropy_hex,
+                        no_mix_os_rng,
+                        ..
+                    },
+            } => {
+                assert_eq!(entropy_hex.as_deref(), Some("aa".repeat(32).as_str()));
+                assert!(no_mix_os_rng);
+            }
+            _ => panic!("expected Wallet New"),
+        }
+
+        // send with --fee-rate, --send-max, repeatable --coin, optional --fee override
+        let recip = format!("xsl1:{}", "11".repeat(32));
+        let cli_send = Cli::try_parse_from([
+            "scruple",
+            "send",
+            "--to",
+            &recip,
+            "--send-max",
+            "--fee-rate",
+            "5",
+            "--coin",
+            "1:0:0",
+            "--coin",
+            "2:1:0",
+        ])
+        .unwrap();
+        match cli_send.command {
+            Commands::Send {
+                amount,
+                send_max,
+                fee_rate,
+                fee,
+                coins,
+                ..
+            } => {
+                assert!(amount.is_none());
+                assert!(send_max);
+                assert_eq!(fee_rate, 5);
+                assert!(fee.is_none());
+                assert_eq!(coins, vec!["1:0:0".to_string(), "2:1:0".to_string()]);
+            }
+            _ => panic!("expected Send"),
+        }
+
+        // Backward-compatible send with --amount and explicit --fee override
+        let cli_legacy_send = Cli::try_parse_from([
+            "scruple",
+            "send",
+            "--to",
+            &recip,
+            "--amount",
+            "0.4",
+            "--fee",
+            "0.001",
+        ])
+        .unwrap();
+        match cli_legacy_send.command {
+            Commands::Send {
+                amount,
+                send_max,
+                fee_rate,
+                fee,
+                coins,
+                ..
+            } => {
+                assert_eq!(amount.as_deref(), Some("0.4"));
+                assert!(!send_max);
+                assert_eq!(fee_rate, 1);
+                assert_eq!(fee.as_deref(), Some("0.001"));
+                assert!(coins.is_empty());
+            }
+            _ => panic!("expected Send"),
+        }
     }
 }
