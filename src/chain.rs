@@ -22,7 +22,41 @@ use crate::storage::{
     ActiveChainUpdate, BlockCommit, BlockUndo, ChainStore, StorageError, StoredHeaderEntry,
     FLAG_BODY_VALIDATED, FLAG_HAS_BODY,
 };
-use crate::types::{Block, BlockHeader, OutPoint, Transaction, Utxo};
+use crate::types::{Block, BlockHeader, OutPoint, Output, Transaction, Utxo};
+
+/// Maximum number of headers returned in a single `headers_range` / `get_headers` call.
+pub const MAX_HEADERS_RANGE: usize = 2000;
+
+/// Storage and indexing configuration for opening a persistent `ChainState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChainConfig {
+    /// Optional block pruning: keep only the most recent `N` full blocks (plus genesis).
+    pub prune_keep_blocks: Option<u64>,
+    /// Maintain a persistent `txid -> (height, tx_index)` index in `redb` (incompatible with pruning).
+    pub txindex: bool,
+}
+
+/// A decoded transaction input with its resolved previous output when available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedInput {
+    pub outpoint: OutPoint,
+    pub prev_output: Option<Output>,
+}
+
+/// Detailed transaction lookup result returned by `ChainState::get_tx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxLookupResult {
+    pub tx: Transaction,
+    pub in_mempool: bool,
+    pub block_height: Option<u64>,
+    pub block_hash: Option<Hash32>,
+    pub tx_index: Option<u32>,
+    pub timestamp: Option<u64>,
+    pub confirmations: u64,
+    pub bytes: usize,
+    pub fee: Option<u64>,
+    pub inputs: Vec<ResolvedInput>,
+}
 
 #[derive(Debug, Error)]
 pub enum ChainError {
@@ -56,6 +90,8 @@ pub enum ChainError {
     MempoolFull,
     #[error("cannot reorg to height {fork_height} below pruned height {pruned_below}")]
     PrunedReorg { fork_height: u64, pruned_below: u64 },
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
     #[error("storage I/O error: {0}")]
@@ -208,6 +244,7 @@ pub struct ChainState {
     pub params: NetworkParams,
     store: ChainStore,
     prune_keep_blocks: Option<u64>,
+    txindex: bool,
     tip_entry: BlockIndexEntry,
     best_header_entry: BlockIndexEntry,
     pruned_below_height: u64,
@@ -222,7 +259,7 @@ impl ChainState {
     /// exercising the exact same ACID storage engine as disk-backed nodes).
     pub fn new_in_memory(params: NetworkParams) -> Self {
         let store = ChainStore::open_in_memory().expect("in-memory redb");
-        Self::from_store(params, store, None).expect("init in-memory chain")
+        Self::from_store(params, store, None, false).expect("init in-memory chain")
     }
 
     /// Open or initialize a persistent `redb`-backed chain directory (`chain.redb`),
@@ -232,7 +269,7 @@ impl ChainState {
         data_dir: &Path,
         pow: &mut RandomXEngine,
     ) -> Result<Self, ChainError> {
-        Self::open_with_options(params, data_dir, None, pow)
+        Self::open_with_config(params, data_dir, ChainConfig::default(), pow)
     }
 
     /// Open or initialize a persistent `redb`-backed chain directory with optional block pruning.
@@ -247,11 +284,36 @@ impl ChainState {
         prune_keep_blocks: Option<u64>,
         pow: &mut RandomXEngine,
     ) -> Result<Self, ChainError> {
+        Self::open_with_config(
+            params,
+            data_dir,
+            ChainConfig {
+                prune_keep_blocks,
+                txindex: false,
+            },
+            pow,
+        )
+    }
+
+    /// Open or initialize a persistent `redb`-backed chain directory with full `ChainConfig`
+    /// (optional block pruning or optional persistent `--txindex`; mutually exclusive).
+    pub fn open_with_config(
+        params: NetworkParams,
+        data_dir: &Path,
+        config: ChainConfig,
+        pow: &mut RandomXEngine,
+    ) -> Result<Self, ChainError> {
+        if config.txindex && config.prune_keep_blocks.is_some() {
+            return Err(ChainError::InvalidConfig(
+                "--txindex cannot be combined with --prune".into(),
+            ));
+        }
+
         fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("chain.redb");
         let is_fresh_db = !db_path.exists();
         let store = ChainStore::open_file(&db_path)?;
-        let mut state = Self::from_store(params, store, prune_keep_blocks)?;
+        let mut state = Self::from_store(params, store, config.prune_keep_blocks, config.txindex)?;
 
         // One-time migration from legacy v0.1-alpha `blocks.dat` if upgrading an existing data dir.
         let legacy_path = data_dir.join("blocks.dat");
@@ -260,17 +322,18 @@ impl ChainState {
         }
 
         // If reopened with a tighter pruning window, prune now.
-        if let Some(keep) = prune_keep_blocks {
+        if let Some(keep) = config.prune_keep_blocks {
             state.pruned_below_height = state.store.prune_to_keep(keep)?;
         }
 
         if state.height() > 0 {
             eprintln!(
-                "[chain] opened redb state (tip height {}, headers {}, utxos {}, pruned_below {})",
+                "[chain] opened redb state (tip height {}, headers {}, utxos {}, pruned_below {}, txindex {})",
                 state.height(),
                 state.header_height(),
                 state.utxo_count(),
                 state.pruned_below_height(),
+                state.txindex_enabled(),
             );
         }
         Ok(state)
@@ -280,9 +343,30 @@ impl ChainState {
         params: NetworkParams,
         store: ChainStore,
         prune_keep_blocks: Option<u64>,
+        txindex: bool,
     ) -> Result<Self, ChainError> {
+        if txindex && prune_keep_blocks.is_some() {
+            return Err(ChainError::InvalidConfig(
+                "--txindex cannot be combined with --prune".into(),
+            ));
+        }
         let gen = genesis_block(&params);
         let meta = store.ensure_initialized(&gen)?;
+        if txindex && meta.pruned_below_height > 0 {
+            return Err(ChainError::InvalidConfig(format!(
+                "--txindex cannot be enabled on a pruned database (pruned_below_height={})",
+                meta.pruned_below_height
+            )));
+        }
+        if txindex && store.txindex_tip_hash()? != Some(meta.tip_hash) {
+            let indexed = store.rebuild_txindex()?;
+            if meta.tip_height > 0 {
+                eprintln!(
+                    "[chain] backfilled txindex ({indexed} txs across heights 0..={})",
+                    meta.tip_height
+                );
+            }
+        }
         let tip_stored = store
             .get_header_entry(&meta.tip_hash)?
             .ok_or_else(|| StorageError::Corrupt("missing tip header entry".into()))?;
@@ -294,6 +378,7 @@ impl ChainState {
             params,
             store,
             prune_keep_blocks,
+            txindex,
             tip_entry: tip_stored.into(),
             best_header_entry: best_hdr_stored.into(),
             pruned_below_height: meta.pruned_below_height,
@@ -378,6 +463,178 @@ impl ChainState {
 
     pub fn prune_keep_blocks(&self) -> Option<u64> {
         self.prune_keep_blocks
+    }
+
+    pub fn txindex_enabled(&self) -> bool {
+        self.txindex
+    }
+
+    /// Enable or disable the persistent transaction index (`TX_INDEX`).
+    /// When enabling on a chain whose index is missing or stale, backfills atomically from stored blocks.
+    /// Returns `Err(ChainError::InvalidConfig)` if pruning is active or the database has pruned blocks.
+    pub fn set_txindex(&mut self, enabled: bool) -> Result<(), ChainError> {
+        if enabled {
+            if self.prune_keep_blocks.is_some() {
+                return Err(ChainError::InvalidConfig(
+                    "--txindex cannot be combined with --prune".into(),
+                ));
+            }
+            if self.pruned_below_height > 0 {
+                return Err(ChainError::InvalidConfig(format!(
+                    "--txindex cannot be enabled on a pruned database (pruned_below_height={})",
+                    self.pruned_below_height
+                )));
+            }
+            if self.store.txindex_tip_hash()? != Some(self.tip_hash()) {
+                self.store.rebuild_txindex()?;
+            }
+        }
+        self.txindex = enabled;
+        Ok(())
+    }
+
+    /// Look up the confirmed `(block_height, tx_index)` of `txid` in `TX_INDEX`.
+    /// Returns `None` if `--txindex` is disabled or `txid` is not on the active chain.
+    pub fn get_tx_location(&self, txid: &Hash32) -> Option<(u64, u32)> {
+        if !self.txindex {
+            return None;
+        }
+        self.store.get_tx_location(txid).ok().flatten()
+    }
+
+    /// Resolve spent `OutPoint -> Output` prevouts for every transaction in `block`,
+    /// preferring the block's persisted `BlockUndo` (single DB read) with ancestor-block fallback.
+    pub fn resolve_block_prevouts(&self, block: &Block) -> HashMap<OutPoint, Output> {
+        let block_hash = block.header.block_hash();
+        let mut prevouts = HashMap::new();
+        if let Ok(Some(undo)) = self.store.get_undo(&block_hash) {
+            prevouts.reserve(undo.spent.len());
+            for (op, utxo) in undo.spent {
+                prevouts.insert(op, utxo.output);
+            }
+        }
+
+        // Fallback for any input not found in undo (e.g. side-branch block queried by hash).
+        let mut ancestor_blocks: HashMap<u64, Option<Block>> = HashMap::new();
+        for tx in &block.transactions {
+            if tx.is_coinbase() {
+                continue;
+            }
+            for op in &tx.inputs {
+                if prevouts.contains_key(op) {
+                    continue;
+                }
+                let anc_blk = ancestor_blocks.entry(op.height).or_insert_with(|| {
+                    let anc_hash = self.ancestor_hash(block.header.prev_hash, op.height)?;
+                    self.get_block(&anc_hash)
+                });
+                if let Some(prev_blk) = anc_blk.as_ref() {
+                    if let Some(prev_tx) = prev_blk.transactions.get(op.tx_index as usize) {
+                        if let Some(prev_out) = prev_tx.outputs.get(op.out_index as usize) {
+                            prevouts.insert(*op, prev_out.clone());
+                        }
+                    }
+                }
+            }
+        }
+        prevouts
+    }
+
+    /// Look up a transaction by `txid`, checking the mempool first (works even without `--txindex`),
+    /// then `TX_INDEX` (when enabled) to load the confirmed block and resolve input prevouts & fee.
+    pub fn get_tx(&self, txid: &Hash32) -> Option<TxLookupResult> {
+        if let Some(entry) = self.mempool.get(txid) {
+            let inputs = entry
+                .tx
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(i, op)| ResolvedInput {
+                    outpoint: *op,
+                    prev_output: entry.spent_utxos.get(i).map(|u| u.output.clone()),
+                })
+                .collect();
+            return Some(TxLookupResult {
+                tx: entry.tx.clone(),
+                in_mempool: true,
+                block_height: None,
+                block_hash: None,
+                tx_index: None,
+                timestamp: None,
+                confirmations: 0,
+                bytes: entry.size,
+                fee: Some(entry.fee),
+                inputs,
+            });
+        }
+
+        let (height, tx_index) = self.get_tx_location(txid)?;
+        let block_hash = self.hash_at_height(height)?;
+        let block = self.get_block(&block_hash)?;
+        let tx = block.transactions.get(tx_index as usize)?.clone();
+        if tx.txid() != *txid {
+            return None;
+        }
+        let bytes = tx.to_bytes().len();
+        let confirmations = self.height().saturating_sub(height).saturating_add(1);
+
+        let (inputs, fee) = if tx.is_coinbase() {
+            (Vec::new(), Some(0))
+        } else {
+            let prevouts = self.resolve_block_prevouts(&block);
+            let mut resolved_inputs = Vec::with_capacity(tx.inputs.len());
+            let mut total_in: u64 = 0;
+            let mut all_resolved = true;
+            for op in &tx.inputs {
+                let prev = prevouts.get(op).cloned();
+                if let Some(ref out) = prev {
+                    total_in = total_in.saturating_add(out.amount);
+                } else {
+                    all_resolved = false;
+                }
+                resolved_inputs.push(ResolvedInput {
+                    outpoint: *op,
+                    prev_output: prev,
+                });
+            }
+            let total_out: u64 = tx
+                .outputs
+                .iter()
+                .map(|o| o.amount)
+                .fold(0u64, u64::saturating_add);
+            let fee = if all_resolved {
+                Some(total_in.saturating_sub(total_out))
+            } else {
+                None
+            };
+            (resolved_inputs, fee)
+        };
+
+        Some(TxLookupResult {
+            tx,
+            in_mempool: false,
+            block_height: Some(height),
+            block_hash: Some(block_hash),
+            tx_index: Some(tx_index),
+            timestamp: Some(block.header.timestamp),
+            confirmations,
+            bytes,
+            fee,
+            inputs,
+        })
+    }
+
+    /// Return up to `count` (capped at `MAX_HEADERS_RANGE` = 2000) active-chain headers starting
+    /// at `from_height`, along with optional `(tx_count, block_bytes)` when the block body is stored.
+    pub fn headers_range(
+        &self,
+        from_height: u64,
+        count: usize,
+    ) -> Vec<(u64, BlockHeader, Option<usize>, Option<usize>)> {
+        let limit = count.min(MAX_HEADERS_RANGE);
+        self.store
+            .headers_range(from_height, limit)
+            .unwrap_or_default()
     }
 
     /// Configure the mempool byte capacity (defaults to `MAX_MEMPOOL_BYTES`).
@@ -1255,6 +1512,17 @@ impl ChainState {
             let undo = Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)?;
             if became_tip {
                 let (utxos_removed, utxos_added) = overlay.into_diff();
+                let txindex_update = if self.txindex {
+                    let added = block
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tx)| (tx.txid(), height, i as u32))
+                        .collect();
+                    Some((Vec::new(), added))
+                } else {
+                    None
+                };
                 Some(ActiveChainUpdate {
                     old_tip_height: self.tip_entry.height,
                     new_tip_hash: hash,
@@ -1263,6 +1531,7 @@ impl ChainState {
                     undo_entries: vec![(hash, undo)],
                     utxos_removed,
                     utxos_added,
+                    txindex_update,
                 })
             } else {
                 None
@@ -1280,6 +1549,8 @@ impl ChainState {
             }
 
             let mut overlay = UtxoOverlay::new(&self.store);
+            let mut txindex_removed: Vec<Hash32> = Vec::new();
+            let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
 
             // Roll back active blocks from current tip down to fork_height + 1.
             for rb_hash in &rollback_hashes {
@@ -1290,6 +1561,11 @@ impl ChainState {
                 overlay.rollback(&undo)?;
                 if became_tip {
                     if let Some(old_blk) = self.store.get_block(rb_hash)? {
+                        if self.txindex {
+                            for tx in &old_blk.transactions {
+                                txindex_removed.push(tx.txid());
+                            }
+                        }
                         for tx in old_blk.transactions.into_iter().skip(1) {
                             disconnected_txs.push(tx);
                         }
@@ -1309,6 +1585,11 @@ impl ChainState {
                     }
                 })?;
                 let su = Self::apply_block_txs_overlay(&self.params, &sblk, sh, &mut overlay)?;
+                if became_tip && self.txindex {
+                    for (i, tx) in sblk.transactions.iter().enumerate() {
+                        txindex_added.push((tx.txid(), sh, i as u32));
+                    }
+                }
                 active_height_updates.push((sh, *shash));
                 undo_entries.push((*shash, su));
             }
@@ -1316,11 +1597,21 @@ impl ChainState {
             // Validate & apply the incoming block itself.
             let new_undo =
                 Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)?;
+            if became_tip && self.txindex {
+                for (i, tx) in block.transactions.iter().enumerate() {
+                    txindex_added.push((tx.txid(), height, i as u32));
+                }
+            }
             active_height_updates.push((height, hash));
             undo_entries.push((hash, new_undo));
 
             if became_tip {
                 let (utxos_removed, utxos_added) = overlay.into_diff();
+                let txindex_update = if self.txindex {
+                    Some((txindex_removed, txindex_added))
+                } else {
+                    None
+                };
                 Some(ActiveChainUpdate {
                     old_tip_height: self.tip_entry.height,
                     new_tip_hash: hash,
@@ -1329,6 +1620,7 @@ impl ChainState {
                     undo_entries,
                     utxos_removed,
                     utxos_added,
+                    txindex_update,
                 })
             } else {
                 None
@@ -2119,5 +2411,153 @@ mod tests {
             chain.add_block(blk_infl, &mut pow),
             Err(ChainError::BadCoinbase(_))
         ));
+    }
+
+    #[test]
+    fn txindex_backfill_reorg_mempool_and_prune_rejection() {
+        let dir = temp_dir("txindex_lifecycle");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut pow = RandomXEngine::new();
+
+        // Combining --txindex and --prune is rejected cleanly.
+        assert!(matches!(
+            ChainState::open_with_config(
+                params,
+                &dir,
+                ChainConfig {
+                    prune_keep_blocks: Some(3),
+                    txindex: true,
+                },
+                &mut pow,
+            ),
+            Err(ChainError::InvalidConfig(_))
+        ));
+
+        let mut alice = Wallet::default();
+        let alice_hash = alice.new_address().addr_hash().unwrap();
+        let bob_hash = [0x44; 32];
+        let miner_b = [0x55; 32];
+
+        let b1_cb_txid;
+        let spend_txid;
+        let b4_a_cb_txid;
+        let b4_a_hash;
+        {
+            // Start WITHOUT txindex and mine 3 blocks.
+            let mut chain = ChainState::open(params, &dir, &mut pow).unwrap();
+            assert!(!chain.txindex_enabled());
+            let (b1, _, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+            b1_cb_txid = b1.transactions[0].txid();
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+            assert_eq!(chain.get_tx_location(&b1_cb_txid), None);
+            assert!(chain.get_tx(&b1_cb_txid).is_none());
+        }
+
+        {
+            // Reopen WITH txindex -> must backfill heights 0..=3 automatically!
+            let mut chain = ChainState::open_with_config(
+                params,
+                &dir,
+                ChainConfig {
+                    prune_keep_blocks: None,
+                    txindex: true,
+                },
+                &mut pow,
+            )
+            .unwrap();
+            assert!(chain.txindex_enabled());
+            assert_eq!(chain.get_tx_location(&b1_cb_txid), Some((1, 0)));
+
+            // Submit a spend tx to mempool -> get_tx resolves inputs & fee from mempool.
+            let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+            utxos.sort_by_key(|(op, _)| *op);
+            let tx = alice
+                .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+                .unwrap();
+            spend_txid = tx.txid();
+            chain.add_to_mempool(tx).unwrap();
+
+            let mp_res = chain.get_tx(&spend_txid).expect("mempool tx");
+            assert!(mp_res.in_mempool);
+            assert_eq!(mp_res.confirmations, 0);
+            assert_eq!(mp_res.fee, Some(100_000));
+            assert_eq!(mp_res.inputs.len(), 1);
+            assert_eq!(
+                mp_res.inputs[0].prev_output.as_ref().map(|o| (o.addr_hash, o.amount)),
+                Some((alice_hash, BLOCK_REWARD))
+            );
+
+            // Mine block 4 confirming spend_txid.
+            let (b4_a, h4, _) = chain.mine_one_block(alice_hash, &mut pow).unwrap();
+            assert_eq!(h4, 4);
+            b4_a_cb_txid = b4_a.transactions[0].txid();
+            b4_a_hash = b4_a.header.block_hash();
+
+            assert_eq!(chain.get_tx_location(&spend_txid), Some((4, 1)));
+            let conf_res = chain.get_tx(&spend_txid).expect("confirmed tx");
+            assert!(!conf_res.in_mempool);
+            assert_eq!(conf_res.block_height, Some(4));
+            assert_eq!(conf_res.block_hash, Some(b4_a_hash));
+            assert_eq!(conf_res.tx_index, Some(1));
+            assert_eq!(conf_res.confirmations, 1);
+            assert_eq!(conf_res.fee, Some(100_000));
+            assert_eq!(
+                conf_res.inputs[0].prev_output.as_ref().map(|o| (o.addr_hash, o.amount)),
+                Some((alice_hash, BLOCK_REWARD))
+            );
+
+            // headers_range returns 0..=4 with exact tx_counts & byte sizes.
+            let hdrs = chain.headers_range(0, 100);
+            assert_eq!(hdrs.len(), 5);
+            assert_eq!(hdrs[4].0, 4);
+            assert_eq!(hdrs[4].2, Some(2));
+            assert_eq!(hdrs[4].3, Some(b4_a.to_bytes().len()));
+
+            // Build competing 2-block fork from height 3 (heights 4 and 5) without spend_txid.
+            let mut fork = ChainState::new_in_memory(params);
+            for h in 1..=3 {
+                let blk = chain.get_block_by_height(h).unwrap();
+                fork.add_block(blk, &mut pow).unwrap();
+            }
+            let (fb4, _, _) = fork.mine_one_block(miner_b, &mut pow).unwrap();
+            let (fb5, _, _) = fork.mine_one_block(miner_b, &mut pow).unwrap();
+            let fb5_cb_txid = fb5.transactions[0].txid();
+
+            // Apply reorg onto chain -> b4_a disconnected, fb4 & fb5 connected.
+            chain.add_block(fb4, &mut pow).unwrap();
+            let (new_h, became_tip) = chain.add_block(fb5, &mut pow).unwrap();
+            assert_eq!(new_h, 5);
+            assert!(became_tip);
+
+            // Disconnected coinbase is removed from txindex; disconnected spend is back in mempool.
+            assert_eq!(chain.get_tx_location(&b4_a_cb_txid), None);
+            assert!(chain.get_tx(&b4_a_cb_txid).is_none());
+            assert_eq!(chain.get_tx_location(&spend_txid), None);
+            let requeued = chain.get_tx(&spend_txid).expect("requeued in mempool");
+            assert!(requeued.in_mempool);
+            assert_eq!(requeued.confirmations, 0);
+            // New fork block tx is indexed at height 5.
+            assert_eq!(chain.get_tx_location(&fb5_cb_txid), Some((5, 0)));
+        }
+
+        // Reopen persisted DB with txindex -> O(1) synced check, fb5 still indexed.
+        {
+            let chain = ChainState::open_with_config(
+                params,
+                &dir,
+                ChainConfig {
+                    prune_keep_blocks: None,
+                    txindex: true,
+                },
+                &mut pow,
+            )
+            .unwrap();
+            assert_eq!(chain.height(), 5);
+            assert_eq!(chain.get_tx_location(&b1_cb_txid), Some((1, 0)));
+            assert_eq!(chain.get_tx_location(&b4_a_cb_txid), None);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use scruple::chain::{genesis_block, genesis_commitment, ChainState};
+use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState};
 use scruple::crypto::{parse_address, Hash32};
 use scruple::p2p::{start_p2p, NodeContext};
 use scruple::params::{Network, NetworkParams, GRAINS_PER_SCRUPLE, SYMBOL, TICKER};
@@ -65,6 +65,9 @@ enum Commands {
         /// Optional block pruning: keep only the most recent N (>= 288) full blocks (retains all headers & UTXOs)
         #[arg(long)]
         prune: Option<u64>,
+        /// Maintain a persistent txid -> (height, tx_index) index in redb for `get_tx` RPC queries (mutually exclusive with --prune)
+        #[arg(long, default_value_t = false)]
+        txindex: bool,
         /// Nostr fair-launch 32-byte event ID (64 hex chars) anchoring genesis & RandomX epoch-0 seed
         #[arg(long)]
         nostr_anchor: Option<String>,
@@ -381,6 +384,17 @@ fn check_prune(prune: Option<u64>) -> Result<(), String> {
     }
 }
 
+fn check_storage_flags(prune: Option<u64>, txindex: bool) -> Result<(), String> {
+    check_prune(prune)?;
+    if txindex && prune.is_some() {
+        return Err(
+            "--txindex cannot be combined with --prune (pruned nodes discard historical block bodies needed by get_tx)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_tty_echo(on: bool) -> bool {
     std::process::Command::new("stty")
@@ -689,6 +703,7 @@ fn run() -> Result<(), String> {
             peers,
             seeds,
             prune,
+            txindex,
             nostr_anchor,
             genesis_time,
             rpc_cookie,
@@ -696,20 +711,29 @@ fn run() -> Result<(), String> {
             let params =
                 build_network_params(network, nostr_anchor.as_deref(), genesis_time)?;
             ensure_launchable(&params)?;
-            check_prune(prune)?;
+            check_storage_flags(prune, txindex)?;
             let mut pow = RandomXEngine::new();
-            let chain = ChainState::open_with_options(params, &data_dir, prune, &mut pow)
-                .map_err(|e| e.to_string())?;
+            let chain = ChainState::open_with_config(
+                params,
+                &data_dir,
+                ChainConfig {
+                    prune_keep_blocks: prune,
+                    txindex,
+                },
+                &mut pow,
+            )
+            .map_err(|e| e.to_string())?;
             let genesis_hex = hex::encode(chain.genesis_hash());
             let tip_hex = hex::encode(chain.tip_hash());
             eprintln!(
-                "[node] started ({network:?}) height={} header_height={} tip={}.. genesis={}.. anchor={}.. prune={:?}",
+                "[node] started ({network:?}) height={} header_height={} tip={}.. genesis={}.. anchor={}.. prune={:?} txindex={}",
                 chain.height(),
                 chain.header_height(),
                 &tip_hex[..12],
                 &genesis_hex[..12],
                 &params.genesis_anchor_hex()[..12],
-                prune
+                prune,
+                chain.txindex_enabled(),
             );
 
             let mut initial_peers = Vec::new();
@@ -803,6 +827,7 @@ fn run() -> Result<(), String> {
                 info.mempool_len, info.mempool_bytes
             );
             println!("pruned_below:    {}", info.pruned_below_height);
+            println!("txindex:         {}", info.txindex);
             println!(
                 "peers:           {} connected / {} known ({:?})",
                 info.connected_peers,
@@ -1045,5 +1070,16 @@ mod tests {
         assert!(check_prune(Some(MIN_PRUNE_KEEP - 1)).is_err());
         assert!(check_prune(Some(MIN_PRUNE_KEEP)).is_ok());
         assert!(check_prune(None).is_ok());
+        assert!(check_storage_flags(Some(MIN_PRUNE_KEEP), true).is_err());
+        assert!(check_storage_flags(None, true).is_ok());
+
+        let cli_tx = Cli::try_parse_from(["scruple", "node", "--txindex"]).unwrap();
+        match cli_tx.command {
+            Commands::Node { txindex, prune, .. } => {
+                assert!(txindex);
+                assert!(prune.is_none());
+            }
+            _ => panic!("expected Node"),
+        }
     }
 }

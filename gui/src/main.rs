@@ -9,7 +9,7 @@ use clap::Parser;
 use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
-use scruple::chain::ChainState;
+use scruple::chain::{ChainConfig, ChainState};
 use scruple::crypto::{parse_address, Hash32};
 use scruple::p2p::{start_p2p, BanInfo, NodeContext, PeerDirection, PeerInfo};
 use scruple::params::{
@@ -50,6 +50,9 @@ struct Args {
     /// Optional block pruning: keep only the most recent N (>= 288) full blocks
     #[arg(long)]
     prune: Option<u64>,
+    /// Maintain a persistent txid -> (height, tx_index) index in redb for `get_tx` RPC queries (mutually exclusive with --prune)
+    #[arg(long, default_value_t = false)]
+    txindex: bool,
     /// Nostr fair-launch 32-byte event ID (64 hex chars) anchoring genesis & RandomX epoch-0 seed
     #[arg(long)]
     nostr_anchor: Option<String>,
@@ -2010,11 +2013,22 @@ fn check_prune(prune: Option<u64>) -> Result<(), String> {
     }
 }
 
+fn check_storage_flags(prune: Option<u64>, txindex: bool) -> Result<(), String> {
+    check_prune(prune)?;
+    if txindex && prune.is_some() {
+        return Err(
+            "--txindex cannot be combined with --prune (pruned nodes discard historical block bodies needed by get_tx)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn run_gui() -> Result<(), String> {
     let args = Args::parse();
     let params = build_params(&args)?;
     ensure_launchable(&params)?;
-    check_prune(args.prune)?;
+    check_storage_flags(args.prune, args.txindex)?;
 
     if let Ok(addr) = args.rpc.parse::<std::net::SocketAddr>() {
         if !addr.ip().is_loopback() {
@@ -2025,8 +2039,16 @@ fn run_gui() -> Result<(), String> {
     }
 
     let mut pow = RandomXEngine::new();
-    let chain = ChainState::open_with_options(params, &args.data_dir, args.prune, &mut pow)
-        .map_err(|e| {
+    let chain = ChainState::open_with_config(
+        params,
+        &args.data_dir,
+        ChainConfig {
+            prune_keep_blocks: args.prune,
+            txindex: args.txindex,
+        },
+        &mut pow,
+    )
+    .map_err(|e| {
             let msg = e.to_string();
             if msg.contains("Database already open") {
                 format!(
@@ -2125,5 +2147,11 @@ mod tests {
         assert!(ensure_launchable(&params).is_err());
         assert!(check_prune(Some(10)).is_err());
         assert!(check_prune(Some(MIN_PRUNE_KEEP)).is_ok());
+        assert!(check_storage_flags(Some(MIN_PRUNE_KEEP), true).is_err());
+        assert!(check_storage_flags(None, true).is_ok());
+
+        let args_tx = Args::try_parse_from(["scruple-gui", "--txindex"]).unwrap();
+        assert!(args_tx.txindex);
+        assert!(args_tx.prune.is_none());
     }
 }

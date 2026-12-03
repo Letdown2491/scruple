@@ -22,6 +22,7 @@ const BLOCKS_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("bl
 const UTXOS_TABLE: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("utxos");
 const ADDR_UTXOS_TABLE: TableDefinition<&[u8; 48], ()> = TableDefinition::new("addr_utxos");
 const UNDO_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("undo");
+const TX_INDEX_TABLE: TableDefinition<&[u8; 32], &[u8; 12]> = TableDefinition::new("tx_index");
 
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_GENESIS_HASH: &str = "genesis_hash";
@@ -30,6 +31,7 @@ const META_TIP_HEIGHT: &str = "tip_height";
 const META_BEST_HEADER_HASH: &str = "best_header_hash";
 const META_BEST_HEADER_HEIGHT: &str = "best_header_height";
 const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
+const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -106,6 +108,10 @@ pub struct ActiveChainUpdate {
     pub undo_entries: Vec<(Hash32, BlockUndo)>,
     pub utxos_removed: Vec<OutPoint>,
     pub utxos_added: Vec<(OutPoint, Utxo)>,
+    /// Optional atomic `TX_INDEX_TABLE` update: `Some((removed_txids, added_tx_locations))` when
+    /// `--txindex` is active (removals are applied strictly before insertions so a tx moved by a
+    /// reorg lands at its new location), or `None` when disabled (marks any prior txindex stale).
+    pub txindex_update: Option<(Vec<Hash32>, Vec<(Hash32, u64, u32)>)>,
 }
 
 /// Atomic block commit descriptor (handles both side-branch blocks and active-tip extensions/reorgs).
@@ -153,6 +159,7 @@ impl ChainStore {
             let _ = w.open_table(UTXOS_TABLE)?;
             let _ = w.open_table(ADDR_UTXOS_TABLE)?;
             let _ = w.open_table(UNDO_TABLE)?;
+            let _ = w.open_table(TX_INDEX_TABLE)?;
         }
         w.commit()?;
         Ok(())
@@ -278,6 +285,115 @@ impl ChainStore {
         }
     }
 
+    pub fn get_tx_location(&self, txid: &Hash32) -> Result<Option<(u64, u32)>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(TX_INDEX_TABLE)?;
+        Ok(tbl.get(txid)?.map(|g| decode_tx_location(g.value())))
+    }
+
+    pub fn txindex_tip_hash(&self) -> Result<Option<Hash32>, StorageError> {
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        match meta_tbl.get(META_TXINDEX_TIP_HASH)? {
+            Some(g) => Ok(Some(decode_hash32(g.value(), META_TXINDEX_TIP_HASH)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically rebuild `TX_INDEX_TABLE` across the entire active chain (`0..=tip_height`)
+    /// from stored unpruned blocks and record `tip_hash` as synced.
+    /// Returns the total number of indexed transactions.
+    pub fn rebuild_txindex(&self) -> Result<usize, StorageError> {
+        let w = self.db.begin_write()?;
+        let mut indexed = 0usize;
+        {
+            let _ = w.delete_table(TX_INDEX_TABLE)?;
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut tx_tbl = w.open_table(TX_INDEX_TABLE)?;
+
+            let meta = read_meta_from_table(&meta_tbl)?;
+            for h in 0..=meta.tip_height {
+                let hash = active_tbl
+                    .get(h)?
+                    .map(|g| *g.value())
+                    .ok_or_else(|| StorageError::Corrupt(format!("missing active hash at height {h}")))?;
+                let raw = blk_tbl.get(&hash)?.ok_or_else(|| {
+                    StorageError::Corrupt(format!(
+                        "missing block body at height {h} while building txindex"
+                    ))
+                })?;
+                let block = Block::from_bytes(raw.value())
+                    .map_err(|e| StorageError::Corrupt(format!("block decode at height {h}: {e}")))?;
+                for (idx, tx) in block.transactions.iter().enumerate() {
+                    let txid = tx.txid();
+                    let loc = encode_tx_location(h, idx as u32);
+                    tx_tbl.insert(&txid, &loc)?;
+                    indexed += 1;
+                }
+            }
+            meta_tbl.insert(META_TXINDEX_TIP_HASH, meta.tip_hash.as_slice())?;
+        }
+        w.commit()?;
+        Ok(indexed)
+    }
+
+    /// Read up to `count` active-chain headers starting at `from_height` in a single read
+    /// transaction. For each height, returns `(height, header, tx_count, block_bytes)` where
+    /// `tx_count` and `block_bytes` are `Some` iff the raw block body is stored (not pruned).
+    pub fn headers_range(
+        &self,
+        from_height: u64,
+        count: usize,
+    ) -> Result<Vec<(u64, BlockHeader, Option<usize>, Option<usize>)>, StorageError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let r = self.db.begin_read()?;
+        let meta_tbl = r.open_table(META_TABLE)?;
+        let tip_height = match meta_tbl.get(META_TIP_HEIGHT)? {
+            Some(g) => decode_u64(g.value(), META_TIP_HEIGHT)?,
+            None => return Ok(Vec::new()),
+        };
+        if from_height > tip_height {
+            return Ok(Vec::new());
+        }
+        let end_height = tip_height.min(from_height.saturating_add(count as u64 - 1));
+        let active_tbl = r.open_table(ACTIVE_HEIGHT_TABLE)?;
+        let hdr_tbl = r.open_table(HEADERS_TABLE)?;
+        let blk_tbl = r.open_table(BLOCKS_TABLE)?;
+
+        let mut out = Vec::with_capacity((end_height - from_height + 1) as usize);
+        for h in from_height..=end_height {
+            let Some(hash_guard) = active_tbl.get(h)? else {
+                break;
+            };
+            let hash = *hash_guard.value();
+            let Some(hdr_guard) = hdr_tbl.get(&hash)? else {
+                break;
+            };
+            let entry = decode_header_entry(hash, hdr_guard.value())?;
+            let (tx_count, block_bytes) = match blk_tbl.get(&hash)? {
+                Some(raw_guard) => {
+                    let raw = raw_guard.value();
+                    if raw.len() > BlockHeader::BYTE_LEN {
+                        let mut dec = Decoder::new(&raw[BlockHeader::BYTE_LEN..]);
+                        match dec.read_varint_usize(10_000) {
+                            Ok(n) => (Some(n), Some(raw.len())),
+                            Err(_) => (None, Some(raw.len())),
+                        }
+                    } else {
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
+            out.push((h, entry.header, tx_count, block_bytes));
+        }
+        Ok(out)
+    }
+
     pub fn get_utxo(&self, op: &OutPoint) -> Result<Option<Utxo>, StorageError> {
         let r = self.db.begin_read()?;
         let tbl = r.open_table(UTXOS_TABLE)?;
@@ -401,6 +517,7 @@ impl ChainStore {
             let mut utxo_tbl = w.open_table(UTXOS_TABLE)?;
             let mut addr_tbl = w.open_table(ADDR_UTXOS_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+            let mut tx_tbl = w.open_table(TX_INDEX_TABLE)?;
 
             hdr_tbl.insert(&commit.hash, encoded_entry.as_slice())?;
             blk_tbl.insert(&commit.hash, commit.raw_block)?;
@@ -469,6 +586,19 @@ impl ChainStore {
 
                 meta_tbl.insert(META_TIP_HASH, active.new_tip_hash.as_slice())?;
                 meta_tbl.insert(META_TIP_HEIGHT, active.new_tip_height.to_le_bytes().as_slice())?;
+
+                if let Some((removed_txids, added_txs)) = active.txindex_update {
+                    for txid in removed_txids {
+                        tx_tbl.remove(&txid)?;
+                    }
+                    for (txid, h, tx_idx) in added_txs {
+                        let loc = encode_tx_location(h, tx_idx);
+                        tx_tbl.insert(&txid, &loc)?;
+                    }
+                    meta_tbl.insert(META_TXINDEX_TIP_HASH, active.new_tip_hash.as_slice())?;
+                } else {
+                    meta_tbl.remove(META_TXINDEX_TIP_HASH)?;
+                }
 
                 // Optional block pruning: keep the last `keep` active blocks (plus genesis 0).
                 if let Some(keep) = commit.prune_keep_blocks {
@@ -663,6 +793,19 @@ fn encode_addr_utxo_key(addr_hash: &Hash32, op: &OutPoint) -> [u8; 48] {
     key[0..32].copy_from_slice(addr_hash);
     key[32..48].copy_from_slice(&encode_outpoint_key(op));
     key
+}
+
+fn encode_tx_location(height: u64, tx_index: u32) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[0..8].copy_from_slice(&height.to_le_bytes());
+    buf[8..12].copy_from_slice(&tx_index.to_le_bytes());
+    buf
+}
+
+fn decode_tx_location(bytes: &[u8; 12]) -> (u64, u32) {
+    let height = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let tx_index = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    (height, tx_index)
 }
 
 const UTXO_BYTES: usize = 32 + 1 + 1 + 32 + 8; // 74 bytes
@@ -900,10 +1043,48 @@ mod tests {
                     undo_entries: vec![],
                     utxos_removed: vec![],
                     utxos_added: vec![(op, utxo)],
+                    txindex_update: None,
                 }),
                 prune_keep_blocks: None,
             })
             .unwrap();
         assert_eq!(store.utxos_for_addresses(&[addr, addr]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn txindex_codec_rebuild_and_headers_range() {
+        assert_eq!(
+            decode_tx_location(&encode_tx_location(123_456, 789)),
+            (123_456, 789)
+        );
+
+        let params = NetworkParams::for_network(Network::Devnet);
+        let gen = genesis_block(&params);
+        let gen_txid = gen.transactions[0].txid();
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&gen).unwrap();
+
+        // Initially txindex is not populated.
+        assert_eq!(store.txindex_tip_hash().unwrap(), None);
+        assert_eq!(store.get_tx_location(&gen_txid).unwrap(), None);
+
+        // Rebuilding indexes genesis coinbase and records tip hash.
+        let count = store.rebuild_txindex().unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            store.txindex_tip_hash().unwrap(),
+            Some(gen.header.block_hash())
+        );
+        assert_eq!(store.get_tx_location(&gen_txid).unwrap(), Some((0, 0)));
+
+        // headers_range returns genesis with exact tx_count and raw byte length.
+        let hdrs = store.headers_range(0, 10).unwrap();
+        assert_eq!(hdrs.len(), 1);
+        assert_eq!(hdrs[0].0, 0);
+        assert_eq!(hdrs[0].1, gen.header);
+        assert_eq!(hdrs[0].2, Some(1));
+        assert_eq!(hdrs[0].3, Some(gen.to_bytes().len()));
+        assert!(store.headers_range(1, 10).unwrap().is_empty());
+        assert!(store.headers_range(0, 0).unwrap().is_empty());
     }
 }

@@ -12,11 +12,12 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{parse_address, Hash32};
+use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
+use crate::crypto::{format_address, parse_address, Hash32};
 use crate::p2p::NodeContext;
 use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
-use crate::pow::{RandomXMiner, RandomXMode};
-use crate::types::{Block, OutPoint, Transaction, Utxo};
+use crate::pow::{work_from_bits, RandomXMiner, RandomXMode, U256};
+use crate::types::{Block, OutPoint, Output, Transaction, Utxo};
 
 pub const RPC_COOKIE_FILENAME: &str = ".cookie";
 
@@ -71,6 +72,9 @@ pub struct ChainInfo {
     /// Consensus dust floor in grains.
     #[serde(default)]
     pub dust_floor: u64,
+    /// Whether the persistent transaction index (`--txindex`) is enabled.
+    #[serde(default)]
+    pub txindex: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -898,6 +902,99 @@ fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash3
     Ok(Some(out))
 }
 
+fn decoded_input_json(inp: &ResolvedInput) -> serde_json::Value {
+    let (amount, address, addr_version, addr_hash) = match &inp.prev_output {
+        Some(out) => (
+            serde_json::json!(out.amount),
+            serde_json::json!(format_address(out.addr_version, &out.addr_hash)),
+            serde_json::json!(out.addr_version),
+            serde_json::json!(hex::encode(out.addr_hash)),
+        ),
+        None => (
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+    };
+    serde_json::json!({
+        "height": inp.outpoint.height,
+        "tx_index": inp.outpoint.tx_index,
+        "out_index": inp.outpoint.out_index,
+        "amount": amount,
+        "address": address,
+        "addr_version": addr_version,
+        "addr_hash": addr_hash,
+    })
+}
+
+fn decoded_outputs_json(outputs: &[Output]) -> Vec<serde_json::Value> {
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(index, out)| {
+            serde_json::json!({
+                "index": index as u32,
+                "address": format_address(out.addr_version, &out.addr_hash),
+                "addr_version": out.addr_version,
+                "addr_hash": hex::encode(out.addr_hash),
+                "amount": out.amount,
+            })
+        })
+        .collect()
+}
+
+fn decode_block_tx_json(
+    tx_index: usize,
+    tx: &Transaction,
+    prevouts: &HashMap<OutPoint, Output>,
+) -> serde_json::Value {
+    let bytes = tx.to_bytes().len();
+    let is_coinbase = tx.is_coinbase();
+    let (inputs, fee) = if is_coinbase {
+        (Vec::new(), Some(0u64))
+    } else {
+        let mut resolved = Vec::with_capacity(tx.inputs.len());
+        let mut total_in: u64 = 0;
+        let mut all_resolved = true;
+        for op in &tx.inputs {
+            let prev = prevouts.get(op).cloned();
+            if let Some(ref out) = prev {
+                total_in = total_in.saturating_add(out.amount);
+            } else {
+                all_resolved = false;
+            }
+            resolved.push(decoded_input_json(&ResolvedInput {
+                outpoint: *op,
+                prev_output: prev,
+            }));
+        }
+        let total_out: u64 = tx
+            .outputs
+            .iter()
+            .map(|o| o.amount)
+            .fold(0u64, u64::saturating_add);
+        let fee = if all_resolved {
+            Some(total_in.saturating_sub(total_out))
+        } else {
+            None
+        };
+        (resolved, fee)
+    };
+    let fee_per_byte = fee.map(|f| (f as f64) / (bytes.max(1) as f64));
+    serde_json::json!({
+        "txid": hex::encode(tx.txid()),
+        "wtxid": hex::encode(tx.wtxid()),
+        "tx_index": tx_index as u32,
+        "is_coinbase": is_coinbase,
+        "bytes": bytes,
+        "fee": fee,
+        "fee_per_byte": fee_per_byte,
+        "inputs": inputs,
+        "outputs": decoded_outputs_json(&tx.outputs),
+    })
+}
+
 fn dispatch_rpc(
     ctx: &Arc<NodeContext>,
     req: RpcRequest,
@@ -934,6 +1031,7 @@ fn dispatch_rpc(
                 coinbase_maturity: c.params.coinbase_maturity,
                 block_reward: BLOCK_REWARD,
                 dust_floor: DUST_FLOOR,
+                txindex: c.txindex_enabled(),
             };
             ok_resp(serde_json::to_value(info).unwrap())
         }
@@ -1010,6 +1108,107 @@ fn dispatch_rpc(
             }))
         }
 
+        "get_tx" => {
+            let txid_hex = match req.params.get("txid") {
+                Some(v) => match v.as_str() {
+                    Some(s) => s,
+                    None => return err_resp("'txid' must be a 64-char hex string"),
+                },
+                None => return err_resp("missing 'txid'"),
+            };
+            let raw_txid = match hex::decode(txid_hex) {
+                Ok(b) => b,
+                Err(e) => return err_resp(format!("bad txid hex: {e}")),
+            };
+            let txid: Hash32 = match raw_txid.try_into() {
+                Ok(a) => a,
+                Err(_) => return err_resp("txid must be 32 bytes (64 hex chars)"),
+            };
+
+            let c = ctx.chain.lock().unwrap();
+            match c.get_tx(&txid) {
+                Some(res) => {
+                    let raw = res.tx.to_bytes();
+                    let fee_per_byte = res.fee.map(|f| (f as f64) / (res.bytes.max(1) as f64));
+                    let inputs: Vec<serde_json::Value> =
+                        res.inputs.iter().map(decoded_input_json).collect();
+                    let outputs = decoded_outputs_json(&res.tx.outputs);
+                    ok_resp(serde_json::json!({
+                        "txid": hex::encode(res.tx.txid()),
+                        "wtxid": hex::encode(res.tx.wtxid()),
+                        "status": if res.in_mempool { "mempool" } else { "confirmed" },
+                        "confirmations": res.confirmations,
+                        "block_height": res.block_height,
+                        "block_hash": res.block_hash.map(hex::encode),
+                        "tx_index": res.tx_index,
+                        "timestamp": res.timestamp,
+                        "is_coinbase": res.tx.is_coinbase(),
+                        "bytes": res.bytes,
+                        "fee": res.fee,
+                        "fee_per_byte": fee_per_byte,
+                        "inputs": inputs,
+                        "outputs": outputs,
+                        "raw_hex": hex::encode(raw),
+                    }))
+                }
+                None => {
+                    if !c.txindex_enabled() {
+                        err_resp(
+                            "transaction not found in mempool; start the node with --txindex to look up confirmed transactions",
+                        )
+                    } else {
+                        err_resp(format!("transaction not found: {txid_hex}"))
+                    }
+                }
+            }
+        }
+
+        "get_headers" => {
+            let from_height = match req.params.get("from_height") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(h) => Some(h),
+                    None => return err_resp("'from_height' must be a non-negative integer"),
+                },
+            };
+            let count = match req.params.get("count") {
+                None | Some(serde_json::Value::Null) => 100usize,
+                Some(v) => match v.as_u64() {
+                    Some(0) => return err_resp("'count' must be at least 1"),
+                    Some(n) => n.min(MAX_HEADERS_RANGE as u64) as usize,
+                    None => return err_resp("'count' must be a positive integer"),
+                },
+            };
+
+            let c = ctx.chain.lock().unwrap();
+            let tip_height = c.height();
+            let start_height =
+                from_height.unwrap_or_else(|| tip_height.saturating_sub(count as u64 - 1));
+            let items = c.headers_range(start_height, count);
+            let headers: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|(height, header, tx_count, bytes)| {
+                    let work = work_from_bits(header.target_bits).unwrap_or(U256::ONE);
+                    serde_json::json!({
+                        "height": height,
+                        "hash": hex::encode(header.block_hash()),
+                        "prev_hash": hex::encode(header.prev_hash),
+                        "merkle_root": hex::encode(header.merkle_root),
+                        "timestamp": header.timestamp,
+                        "target_bits": format!("0x{:08x}", header.target_bits),
+                        "nonce": header.nonce,
+                        "work": hex::encode(work.to_be_bytes()),
+                        "tx_count": tx_count,
+                        "bytes": bytes,
+                    })
+                })
+                .collect();
+            ok_resp(serde_json::json!({
+                "tip_height": tip_height,
+                "headers": headers,
+            }))
+        }
+
         "get_block" => {
             let height_param = match req.params.get("height") {
                 None | Some(serde_json::Value::Null) => None,
@@ -1023,6 +1222,13 @@ fn dispatch_rpc(
                 Some(v) => match v.as_str() {
                     Some(s) => Some(s),
                     None => return err_resp("'hash' must be a 64-char hex string"),
+                },
+            };
+            let verbose = match req.params.get("verbose") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return err_resp("'verbose' must be a boolean"),
                 },
             };
 
@@ -1069,7 +1275,7 @@ fn dispatch_rpc(
                 .iter()
                 .map(|t| hex::encode(t.txid()))
                 .collect();
-            ok_resp(serde_json::json!({
+            let mut resp = serde_json::json!({
                 "height": resolved_height,
                 "hash": hex::encode(block.header.block_hash()),
                 "prev_hash": hex::encode(block.header.prev_hash),
@@ -1081,7 +1287,20 @@ fn dispatch_rpc(
                 "bytes": raw.len(),
                 "txids": txids,
                 "raw_hex": hex::encode(&raw),
-            }))
+            });
+            if verbose {
+                let prevouts = c.resolve_block_prevouts(&block);
+                let txs: Vec<serde_json::Value> = block
+                    .transactions
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tx)| decode_block_tx_json(idx, tx, &prevouts))
+                    .collect();
+                resp.as_object_mut()
+                    .unwrap()
+                    .insert("txs".to_string(), serde_json::Value::Array(txs));
+            }
+            ok_resp(resp)
         }
 
         "get_block_template" => {
@@ -1720,6 +1939,173 @@ mod tests {
             &addr_str,
             "mine",
             serde_json::json!({ "address": reward_addr, "threads": "two" }),
+            Some(&cookie),
+        )
+        .is_err());
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_rpcs_get_tx_verbose_block_and_get_headers() {
+        let dir = temp_dir("explorer_rpcs");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = crate::pow::RandomXEngine::new();
+
+        let mut alice = crate::wallet::Wallet::default();
+        let alice_rec = alice.new_address();
+        let alice_hash = alice_rec.addr_hash().unwrap();
+        let bob_hash = [0x99; 32];
+        let bob_addr = format_address(1, &bob_hash);
+
+        for _ in 0..3 {
+            chain.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let b1_cb_txid_hex = hex::encode(chain.get_block_by_height(1).unwrap().transactions[0].txid());
+
+        let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
+        utxos.sort_by_key(|(op, _)| *op);
+        let tx = alice
+            .build_and_sign_tx(&[utxos[0].clone()], bob_hash, 40_000_000, 100_000)
+            .unwrap();
+        let txid_hex = hex::encode(tx.txid());
+        let wtxid_hex = hex::encode(tx.wtxid());
+        chain.add_to_mempool(tx).unwrap();
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        // 1) txindex disabled initially -> info.txindex == false.
+        let info: ChainInfo = serde_json::from_value(
+            call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap(),
+        )
+        .unwrap();
+        assert!(!info.txindex);
+
+        // Confirmed tx lookup fails with clear --txindex message when disabled.
+        let err = call_rpc(
+            &addr_str,
+            "get_tx",
+            serde_json::json!({ "txid": b1_cb_txid_hex }),
+            Some(&cookie),
+        )
+        .unwrap_err();
+        assert!(err.contains("--txindex"), "err={err}");
+
+        // Mempool tx lookup STILL succeeds even when --txindex is disabled!
+        let mp_tx = call_rpc(
+            &addr_str,
+            "get_tx",
+            serde_json::json!({ "txid": txid_hex }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(mp_tx["status"], "mempool");
+        assert_eq!(mp_tx["confirmations"], 0);
+        assert!(mp_tx["block_height"].is_null());
+        assert_eq!(mp_tx["txid"], txid_hex);
+        assert_eq!(mp_tx["wtxid"], wtxid_hex);
+        assert_eq!(mp_tx["fee"], 100_000);
+        assert_eq!(mp_tx["is_coinbase"], false);
+        assert_eq!(mp_tx["inputs"][0]["address"], alice_rec.address);
+        assert_eq!(mp_tx["inputs"][0]["amount"], BLOCK_REWARD);
+
+        // 2) Enable txindex (backfills blocks 0..=3) and mine block 4 confirming the spend tx.
+        {
+            let mut c = ctx.chain.lock().unwrap();
+            c.set_txindex(true).unwrap();
+            c.mine_one_block(alice_hash, &mut pow).unwrap();
+        }
+        let info2: ChainInfo = serde_json::from_value(
+            call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap(),
+        )
+        .unwrap();
+        assert!(info2.txindex);
+
+        // Confirmed spend tx lookup now succeeds with resolved input, fee, and confirmations=1.
+        let conf_tx = call_rpc(
+            &addr_str,
+            "get_tx",
+            serde_json::json!({ "txid": txid_hex }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(conf_tx["status"], "confirmed");
+        assert_eq!(conf_tx["confirmations"], 1);
+        assert_eq!(conf_tx["block_height"], 4);
+        assert_eq!(conf_tx["fee"], 100_000);
+        assert_eq!(conf_tx["inputs"][0]["address"], alice_rec.address);
+        assert_eq!(conf_tx["inputs"][0]["amount"], BLOCK_REWARD);
+        assert!(conf_tx["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["address"] == bob_addr && o["amount"] == 40_000_000));
+
+        // 3) get_block default (verbose: false) omits `txs`; verbose: true includes decoded `txs`.
+        let b4_compact = call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "height": 4 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert!(b4_compact.get("txs").is_none());
+        assert_eq!(b4_compact["tx_count"], 2);
+
+        let b4_verbose = call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "height": 4, "verbose": true }),
+            Some(&cookie),
+        )
+        .unwrap();
+        let txs = b4_verbose["txs"].as_array().unwrap();
+        assert_eq!(txs.len(), 2);
+        assert_eq!(txs[0]["is_coinbase"], true);
+        assert_eq!(txs[0]["fee"], 0);
+        assert_eq!(txs[1]["txid"], txid_hex);
+        assert_eq!(txs[1]["fee"], 100_000);
+        assert_eq!(txs[1]["inputs"][0]["address"], alice_rec.address);
+
+        // 4) get_headers with explicit range, omitted from_height, and invalid params.
+        let h_all = call_rpc(
+            &addr_str,
+            "get_headers",
+            serde_json::json!({ "from_height": 0, "count": 5000 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(h_all["tip_height"], 4);
+        assert_eq!(h_all["headers"].as_array().unwrap().len(), 5);
+        assert_eq!(h_all["headers"][4]["tx_count"], 2);
+        assert_eq!(h_all["headers"][4]["work"].as_str().unwrap().len(), 64);
+
+        let h_recent = call_rpc(
+            &addr_str,
+            "get_headers",
+            serde_json::json!({ "count": 2 }),
+            Some(&cookie),
+        )
+        .unwrap();
+        assert_eq!(h_recent["headers"].as_array().unwrap().len(), 2);
+        assert_eq!(h_recent["headers"][0]["height"], 3);
+        assert_eq!(h_recent["headers"][1]["height"], 4);
+
+        assert!(call_rpc(
+            &addr_str,
+            "get_headers",
+            serde_json::json!({ "count": 0 }),
+            Some(&cookie),
+        )
+        .is_err());
+        assert!(call_rpc(
+            &addr_str,
+            "get_block",
+            serde_json::json!({ "height": 4, "verbose": "yes" }),
             Some(&cookie),
         )
         .is_err());

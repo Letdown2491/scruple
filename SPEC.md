@@ -377,14 +377,19 @@ The following rules are **local node/network policy** (not consensus-critical, s
 - **Mempool Anti-DoS:**
   - Minimum relay fee rate: `1 grain / byte` (`MIN_RELAY_FEE_PER_BYTE`).
   - Bounded mempool memory cap: `50,000,000` bytes (`MAX_MEMPOOL_BYTES`), evicting lowest fee-rate transactions when full.
-- **Persistent Storage & Pruning:**
-  - Disk-backed embedded database (`redb`) storing headers, height index, cumulative work, active UTXO set, raw block bytes, and per-block undo logs (for fast, bounded-RAM restarts and reorgs).
+- **Persistent Storage, Pruning & Transaction Index:**
+  - Disk-backed embedded database (`redb`) storing headers, height index, cumulative work, active UTXO set, raw block bytes, per-block undo logs (for fast, bounded-RAM restarts and reorgs), and an optional `tx_index` table (`txid [32 B] -> (height u64_le, tx_index u32_le)`).
   - Optional pruning (`--prune <N>`, CLI/GUI minimum `288` blocks) retains all headers and the full active UTXO set while discarding raw block bodies and undo logs older than the most recent `N` blocks.
+  - Optional `--txindex` maintains `tx_index` atomically across tip extensions and chain reorganizations (backfilling from unpruned blocks on startup if needed) and is mutually exclusive with `--prune` / pruned databases.
 - **P2P Transport & Privacy:**
   - Framed TCP (`[4B magic "XSL1"][1B kind][4B len_le][payload]`, `MAX_FRAME_LEN = MAX_BLOCK_SIZE + 128`) over persistent peer connections with `Ping`/`Pong` keepalives, bounded slots (`MAX_OUTBOUND = 8`, `MAX_INBOUND = 32`), `/16` IPv4 outbound subnet diversity, `GetPeers`/`Peers` gossip, headers-first sync (`GetHeaders` → `Headers` → `GetBlock` → `Block`), and misbehavior ban scoring (threshold `100` → 1-hour IP ban).
   - **Dandelion++:** Originated transactions enter a stem phase routed along a per-epoch (10-minute) relay peer with an embargo timer (20 seconds) that automatically falls back to fluff broadcast if the transaction is not observed fluffed, protecting against both source-IP snooping and black-hole peers.
-- **JSON-RPC Authentication:**
+- **JSON-RPC Authentication & Explorer Endpoints:**
   - Local HTTP JSON-RPC server generates a fresh 32-byte random hex `.cookie` file (Unix mode `0600`) in `--data-dir` on startup and requires valid `X-Scruple-Cookie` or HTTP Basic (`__cookie__:<hex>`) authentication using constant-time comparison on every request.
+  - `info` reports chain/mempool/peer status including `txindex: bool`.
+  - `get_tx` (`{"txid": "<64-hex>"}`) returns decoded transaction details, resolved input prevouts (`address`, `amount`), `fee`, `fee_per_byte`, `confirmations`, and `raw_hex` for mempool transactions (always available) and confirmed transactions (requires `--txindex`).
+  - `get_block` (`{"height": <u64>}` or `{"hash": "<64-hex>"}`, optional `"verbose": true`) returns block metadata and raw hex; when `verbose: true`, also includes decoded `"txs"` with resolved inputs, outputs, and fees.
+  - `get_headers` (optional `"from_height"`, optional `"count"` defaulting to `100` and capped at `2000`; omitting `from_height` returns the most recent `count` headers ending at tip) returns `{ tip_height, headers }` including per-block PoW `work` (64-char hex), `tx_count`, and `bytes`.
 - **HD Encrypted Wallet Standard:**
   - 24-word BIP-39 mnemonic → 64-byte seed → `child_seed = BLAKE3("scruple-hd-v1" || master_seed_64 || index_u32_le)` → `ChaCha20Rng::from_seed(child_seed)` → deterministic SQIsign Round-3 Level 1 keypairs, supporting gap-limit (`DEFAULT_GAP_LIMIT = 20`) UTXO recovery across all receiving and change addresses.
   - Optional at-rest encryption using Argon2id KDF (`m=19456 KiB, t=2, p=1`) + ChaCha20-Poly1305 AEAD with atomic `0600` file writes and secret zeroization on drop, plus pending outgoing UTXO tracking to prevent accidental unconfirmed double-spends.

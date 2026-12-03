@@ -16,7 +16,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 - **Hashing:** Domain-separated BLAKE3 across addresses, non-malleable `txid`s, `wtxid`s, dual Merkle roots, reorg-safe sighashes, and headers
 - **Emission:** `1 ℈` (`1 XSL`) per block forever (no halvings, no premine, ~`105,120 XSL/year`)
 - **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
-- **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, and optional block pruning (`--prune <N>`)
+- **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, optional block pruning (`--prune <N>`), and optional persistent transaction index (`--txindex`, mutually exclusive with `--prune`)
 - **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`), gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), and pending outgoing spend locking
 - **Network & RPC:** Persistent framed TCP P2P (`XSL1`), headers-first sync, `/16` IPv4 outbound subnet diversity, misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
 
@@ -150,6 +150,27 @@ A single 24-word BIP-39 phrase deterministically recovers every receiving and ch
 ./target/release/scruple mine --data-dir ./n1 --rpc 127.0.0.1:18332 --wallet alice.json --blocks 1
 ./target/release/scruple balance --data-dir ./n2 --rpc 127.0.0.1:18335 --wallet bob.json
 ```
+
+---
+
+## Block Explorer RPC & `--txindex`
+
+To serve a block explorer or inspect historical transactions by `txid`, start your archive node with `--txindex` (supported on both `scruple node` and `scruple-gui`; mutually exclusive with `--prune`, and automatically backfills from stored unpruned blocks on startup):
+
+```bash
+./target/release/scruple node \
+  --network devnet \
+  --data-dir ./explorer-data \
+  --rpc 127.0.0.1:18332 \
+  --txindex
+```
+
+Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` or HTTP Basic `__cookie__:<hex>`):
+
+- **`info`** — includes `"txindex": true|false` alongside chain height, tip hash, UTXO count, mempool stats, and peer info.
+- **`get_tx`** — params `{"txid": "<64-hex>"}`. Resolves mempool transactions (even when `--txindex` is disabled) and confirmed transactions (requires `--txindex`), returning status (`"mempool"` / `"confirmed"`), confirmations, block height/hash/timestamp, `tx_index`, `bytes`, `fee`, `fee_per_byte`, decoded `inputs` (with resolved `address` and `amount`), decoded `outputs`, and `raw_hex`.
+- **`get_block`** — params `{"height": <u64>}` or `{"hash": "<64-hex>"}`, plus optional `"verbose": true` (default `false`). When `verbose` is `true`, appends `"txs"` containing full decoded transactions (`txid`, `wtxid`, `tx_index`, `is_coinbase`, `bytes`, `fee`, `fee_per_byte`, `inputs`, `outputs`).
+- **`get_headers`** — params `{"from_height": <u64>, "count": <u64>}` (both optional; `count` defaults to `100` and is capped at `2000`; omitting `from_height` returns the most recent `count` headers ending at tip). Returns `{ tip_height, headers: [{ height, hash, prev_hash, merkle_root, timestamp, target_bits, nonce, work, tx_count, bytes }] }`.
 
 ---
 
