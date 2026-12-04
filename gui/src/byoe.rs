@@ -19,6 +19,7 @@ pub enum EntropySource {
 }
 
 impl EntropySource {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::OsRandom => "OS Random",

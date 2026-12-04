@@ -37,6 +37,7 @@ impl HistoryKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn color(self) -> egui::Color32 {
         match self {
             HistoryKind::Mined => egui::Color32::from_rgb(240, 200, 100),
