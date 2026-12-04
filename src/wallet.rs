@@ -1674,7 +1674,6 @@ impl Wallet {
     ) where
         F: FnMut(&str) -> Option<bool>,
     {
-        self.pending_spent.retain(|op| utxos.contains_key(op));
         let owned_hashes: HashSet<Hash32> = self
             .keys
             .iter()
@@ -1682,21 +1681,67 @@ impl Wallet {
             .collect();
         let live_txids: HashSet<Hash32> = utxos.values().map(|u| u.txid).collect();
 
+        let mut live_pending_ops: HashSet<OutPoint> = HashSet::new();
+        let mut dead_ops: HashSet<OutPoint> = HashSet::new();
+
         for entry in &mut self.tx_history {
-            if entry.confirmed || entry.spent_outpoints.is_empty() {
+            if entry.spent_outpoints.is_empty() {
                 continue;
             }
+            let live_count = entry
+                .spent_outpoints
+                .iter()
+                .filter(|op| utxos.contains_key(op))
+                .count();
+            let all_inputs_live = live_count == entry.spent_outpoints.len();
+            let all_inputs_gone = live_count == 0;
+
+            // Re-verify previously confirmed entries in case a chain reorg invalidated them
+            // (either spent inputs reappeared unspent in `utxos`, or the node explicitly reports
+            // `is_tx_confirmed == Some(false)`).
+            if entry.confirmed {
+                let probe = is_tx_confirmed(&entry.txid_hex);
+                if live_count > 0 || probe == Some(false) {
+                    entry.confirmed = false;
+                    if !all_inputs_live {
+                        // At least one input is spent on the competing chain without this tx
+                        // confirming -> permanently dropped/conflicted.
+                        self.tx_statuses
+                            .insert(entry.txid_hex.clone(), "dropped_reorg".into());
+                        self.pending_tx_raw.remove(&entry.txid_hex);
+                        dead_ops.extend(entry.spent_outpoints.iter().copied());
+                    } else if self.tx_statuses.get(&entry.txid_hex).map(String::as_str)
+                        == Some("dropped_reorg")
+                    {
+                        self.tx_statuses.remove(&entry.txid_hex);
+                    }
+                }
+                continue;
+            }
+
             if let Some(status) = self.tx_statuses.get(&entry.txid_hex) {
                 if status.starts_with("replaced:") || status == "dropped_reorg" {
                     self.pending_tx_raw.remove(&entry.txid_hex);
+                    dead_ops.extend(entry.spent_outpoints.iter().copied());
                     continue;
                 }
             }
-            let all_inputs_gone = entry
-                .spent_outpoints
-                .iter()
-                .all(|op| !utxos.contains_key(op));
+
+            // Still pending with all inputs live on-chain: keep inputs locked.
+            if all_inputs_live {
+                live_pending_ops.extend(entry.spent_outpoints.iter().copied());
+                continue;
+            }
+
+            // Partial input disappearance (`0 < live_count < spent_outpoints.len()`): because UTXO
+            // transactions are atomic, this pending tx is permanently dead/conflicted (at least one
+            // input was spent by a competing tx). Mark it dropped and release its surviving live
+            // inputs from `pending_spent`.
             if !all_inputs_gone {
+                self.tx_statuses
+                    .insert(entry.txid_hex.clone(), "dropped_reorg".into());
+                self.pending_tx_raw.remove(&entry.txid_hex);
+                dead_ops.extend(entry.spent_outpoints.iter().copied());
                 continue;
             }
 
@@ -1750,31 +1795,72 @@ impl Wallet {
             }
             self.pending_tx_raw.remove(&entry.txid_hex);
         }
+
+        // Retain only live UTXOs that are not exclusively owned by dead/conflicted/replaced txs.
+        self.pending_spent
+            .retain(|op| utxos.contains_key(op) && (!dead_ops.contains(op) || live_pending_ops.contains(op)));
     }
 
     /// Reconcile `pending_spent` and `tx_history` using only the set of currently live
     /// `OutPoint`s owned by this wallet (handy for RPC-based CLI clients).
     pub fn reconcile_with_owned_outpoints(&mut self, live_outpoints: &HashSet<OutPoint>) {
-        self.pending_spent.retain(|op| live_outpoints.contains(op));
+        let mut live_pending_ops: HashSet<OutPoint> = HashSet::new();
+        let mut dead_ops: HashSet<OutPoint> = HashSet::new();
+
         for entry in &mut self.tx_history {
-            if entry.confirmed || entry.spent_outpoints.is_empty() {
+            if entry.spent_outpoints.is_empty() {
                 continue;
             }
+            let live_count = entry
+                .spent_outpoints
+                .iter()
+                .filter(|op| live_outpoints.contains(op))
+                .count();
+            let all_inputs_live = live_count == entry.spent_outpoints.len();
+            let all_inputs_gone = live_count == 0;
+
+            if entry.confirmed {
+                if live_count > 0 {
+                    entry.confirmed = false;
+                    if !all_inputs_live {
+                        self.tx_statuses
+                            .insert(entry.txid_hex.clone(), "dropped_reorg".into());
+                        self.pending_tx_raw.remove(&entry.txid_hex);
+                        dead_ops.extend(entry.spent_outpoints.iter().copied());
+                    } else if self.tx_statuses.get(&entry.txid_hex).map(String::as_str)
+                        == Some("dropped_reorg")
+                    {
+                        self.tx_statuses.remove(&entry.txid_hex);
+                    }
+                }
+                continue;
+            }
+
             if let Some(status) = self.tx_statuses.get(&entry.txid_hex) {
                 if status.starts_with("replaced:") || status == "dropped_reorg" {
                     self.pending_tx_raw.remove(&entry.txid_hex);
+                    dead_ops.extend(entry.spent_outpoints.iter().copied());
                     continue;
                 }
             }
-            if entry
-                .spent_outpoints
-                .iter()
-                .all(|op| !live_outpoints.contains(op))
-            {
+
+            if all_inputs_live {
+                live_pending_ops.extend(entry.spent_outpoints.iter().copied());
+            } else if !all_inputs_gone {
+                // Partial input disappearance -> conflicting spend invalidated this pending tx.
+                self.tx_statuses
+                    .insert(entry.txid_hex.clone(), "dropped_reorg".into());
+                self.pending_tx_raw.remove(&entry.txid_hex);
+                dead_ops.extend(entry.spent_outpoints.iter().copied());
+            } else {
                 entry.confirmed = true;
                 self.pending_tx_raw.remove(&entry.txid_hex);
             }
         }
+
+        self.pending_spent.retain(|op| {
+            live_outpoints.contains(op) && (!dead_ops.contains(op) || live_pending_ops.contains(op))
+        });
     }
 
     /// Clear all pending outgoing spend locks (escape hatch if a broadcast tx was dropped
@@ -2253,6 +2339,7 @@ impl Wallet {
                 // First attempt 2-output layout (recipient + change >= DUST_FLOOR).
                 let out_recip = Output::new(recipient_version, recipient_hash, amt);
                 let mut best_two: Option<(usize, u64, u64)> = None;
+                let mut two_out_blocked_by_size = false;
                 if total_in > amt {
                     let mut change_est = total_in - amt;
                     for _ in 0..4 {
@@ -2262,8 +2349,9 @@ impl Wallet {
                             signer_count,
                         );
                         if bytes_2 > MAX_TX_SIZE {
-                            // Fall through to 1-output layout; a near-limit tx may still fit
-                            // without a change output (absorbing any small remainder into fee).
+                            // Fall through to 1-output layout ONLY if the unreturned remainder is
+                            // genuinely sub-dust (< DUST_FLOOR); never silently burn >= DUST_FLOOR.
+                            two_out_blocked_by_size = true;
                             break;
                         }
                         let min_fee_2 = (bytes_2 as u64)
@@ -2334,6 +2422,11 @@ impl Wallet {
                     }
                     let total_fee = total_in - amt;
                     let absorbed = total_fee - req_fee_1;
+                    if two_out_blocked_by_size && absorbed >= DUST_FLOOR {
+                        return Err(WalletError::Msg(format!(
+                            "adding a change output exceeds MAX_TX_SIZE ({MAX_TX_SIZE}); refusing to burn {absorbed} grains as excess fee (use fewer inputs or Send Max)"
+                        )));
+                    }
                     TxBuildPreview {
                         exact_bytes: bytes_1,
                         fee: total_fee,
@@ -2871,40 +2964,47 @@ impl Wallet {
 
             // Try with change output first (if output count allows).
             let mut best_with_change: Option<(usize, u64, u64)> = None;
-            if base_outputs.len() < MAX_TX_IO && total_in > total_send {
-                let mut change_est = total_in - total_send;
-                for _ in 0..4 {
-                    let mut outs = base_outputs.clone();
-                    outs.push(Output::new_v1([0u8; 32], change_est));
-                    let b = exact_v1_tx_bytes_with_outputs(&inputs, &outs, signer_count);
-                    if b > MAX_TX_SIZE {
-                        break;
-                    }
-                    let min_fee = (b as u64)
-                        .checked_mul(eff_rate)
-                        .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
-                    let fee = min_fee.max(override_fee);
-                    let target = total_send
-                        .checked_add(fee)
-                        .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
-                    if total_in < target {
-                        break;
-                    }
-                    let rem = total_in - target;
-                    if rem < DUST_FLOOR {
-                        break;
-                    }
-                    let mut actual_outs = base_outputs.clone();
-                    actual_outs.push(Output::new_v1([0u8; 32], rem));
-                    let actual_b = exact_v1_tx_bytes_with_outputs(&inputs, &actual_outs, signer_count);
-                    if actual_b <= b {
-                        best_with_change = Some((actual_b, fee, rem));
-                        if actual_b == b {
+            let mut change_blocked_by_limit: Option<&'static str> = None;
+            if total_in > total_send {
+                if base_outputs.len() >= MAX_TX_IO {
+                    change_blocked_by_limit = Some("MAX_TX_IO");
+                } else {
+                    let mut change_est = total_in - total_send;
+                    for _ in 0..4 {
+                        let mut outs = base_outputs.clone();
+                        outs.push(Output::new_v1([0u8; 32], change_est));
+                        let b = exact_v1_tx_bytes_with_outputs(&inputs, &outs, signer_count);
+                        if b > MAX_TX_SIZE {
+                            change_blocked_by_limit = Some("MAX_TX_SIZE");
                             break;
                         }
-                        change_est = rem;
-                    } else {
-                        break;
+                        let min_fee = (b as u64)
+                            .checked_mul(eff_rate)
+                            .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                        let fee = min_fee.max(override_fee);
+                        let target = total_send
+                            .checked_add(fee)
+                            .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                        if total_in < target {
+                            break;
+                        }
+                        let rem = total_in - target;
+                        if rem < DUST_FLOOR {
+                            break;
+                        }
+                        let mut actual_outs = base_outputs.clone();
+                        actual_outs.push(Output::new_v1([0u8; 32], rem));
+                        let actual_b =
+                            exact_v1_tx_bytes_with_outputs(&inputs, &actual_outs, signer_count);
+                        if actual_b <= b {
+                            best_with_change = Some((actual_b, fee, rem));
+                            if actual_b == b {
+                                break;
+                            }
+                            change_est = rem;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -2941,13 +3041,21 @@ impl Wallet {
                     )));
                 }
                 let total_fee = total_in - total_send;
+                let absorbed = total_fee - req_fee;
+                if let Some(limit) = change_blocked_by_limit {
+                    if absorbed >= DUST_FLOOR {
+                        return Err(WalletError::Msg(format!(
+                            "adding a change output exceeds {limit}; refusing to burn {absorbed} grains as excess fee (use fewer recipients or exact-match inputs)"
+                        )));
+                    }
+                }
                 TxBuildPreview {
                     exact_bytes: bytes_no_chg,
                     fee: total_fee,
                     effective_fee_rate: total_fee as f64 / bytes_no_chg as f64,
                     send_amount: total_send,
                     change_amount: 0,
-                    change_absorbed_as_fee: total_fee - req_fee,
+                    change_absorbed_as_fee: absorbed,
                     input_count: inputs.len(),
                     output_count: base_outputs.len(),
                 }
@@ -3002,14 +3110,60 @@ impl Wallet {
                     owned.push((*op, u.clone()));
                 }
             }
+            if owned.is_empty() {
+                return Err(WalletError::Msg(format!(
+                    "insufficient spendable mature funds: have 0, need {total_send} plus fee"
+                )));
+            }
             let new_addr_cost = ((MIN_TX_AUTH_BYTES + 5) as u64).saturating_mul(eff_rate);
             let same_addr_cost = 5u64.saturating_mul(eff_rate);
+
+            // Group by address to account for 260-byte SQIsign signature deduplication across
+            // same-address UTXOs, matching `select_coins_for_fee_rate`.
+            let mut by_addr: HashMap<Hash32, Vec<(OutPoint, Utxo)>> = HashMap::new();
+            for item in owned {
+                by_addr.entry(item.1.output.addr_hash).or_default().push(item);
+            }
+            let mut economical: Vec<(OutPoint, Utxo)> = Vec::new();
+            let mut uneconomical_count: usize = 0;
+            for (_addr, mut grp) in by_addr {
+                grp.sort_by(|(op_a, ua), (op_b, ub)| {
+                    ub.output
+                        .amount
+                        .cmp(&ua.output.amount)
+                        .then_with(|| op_a.cmp(op_b))
+                });
+                let mut positive_grp: Vec<(OutPoint, Utxo)> = Vec::new();
+                let mut grp_sum: u64 = 0;
+                for item in grp {
+                    if item.1.output.amount > same_addr_cost {
+                        grp_sum = grp_sum.saturating_add(item.1.output.amount);
+                        positive_grp.push(item);
+                    } else {
+                        uneconomical_count += 1;
+                    }
+                }
+                let grp_cost = (MIN_TX_AUTH_BYTES as u64)
+                    .saturating_mul(eff_rate)
+                    .saturating_add((positive_grp.len() as u64).saturating_mul(same_addr_cost));
+                if !positive_grp.is_empty() && grp_sum > grp_cost {
+                    economical.extend(positive_grp);
+                } else {
+                    uneconomical_count += positive_grp.len();
+                }
+            }
+            if economical.is_empty() {
+                return Err(WalletError::Msg(format!(
+                    "no economical UTXOs at {eff_rate} gr/B ({uneconomical_count} dust UTXO(s) cost more in fee than their value)"
+                )));
+            }
+
             let mut selected_addrs: HashSet<Hash32> = HashSet::new();
             let mut picked = Vec::new();
             let mut total_in: u64 = 0;
             let mut resolved = None;
-            while !owned.is_empty() {
-                let best_idx = owned
+            while !economical.is_empty() {
+                let best_idx = economical
                     .iter()
                     .enumerate()
                     .max_by(|(_, (op_a, ua)), (_, (op_b, ub))| {
@@ -3025,22 +3179,23 @@ impl Wallet {
                         };
                         ((ua.output.amount as i128) - (ca as i128))
                             .cmp(&((ub.output.amount as i128) - (cb as i128)))
+                            .then_with(|| ua.output.amount.cmp(&ub.output.amount))
                             .then_with(|| op_b.cmp(op_a))
                     })
                     .map(|(i, _)| i)
                     .unwrap();
-                let item = owned.swap_remove(best_idx);
-                let cost = if selected_addrs.contains(&item.1.output.addr_hash) {
-                    same_addr_cost
-                } else {
-                    new_addr_cost
-                };
-                if item.1.output.amount <= cost {
-                    break;
-                }
+                let item = economical.swap_remove(best_idx);
                 selected_addrs.insert(item.1.output.addr_hash);
-                total_in = total_in.saturating_add(item.1.output.amount);
+                total_in = total_in
+                    .checked_add(item.1.output.amount)
+                    .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
                 picked.push(item);
+                if picked.len() > MAX_TX_IO {
+                    return Err(WalletError::Msg(format!(
+                        "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                        picked.len()
+                    )));
+                }
                 if total_in >= total_send {
                     match plan_for_selected(&picked) {
                         Ok(plan) => {
@@ -3963,6 +4118,7 @@ impl PartialTx {
                 Some(amt) => {
                     let out_recip = Output::new(recipient_version, recipient_hash, amt);
                     let mut best_two = None;
+                    let mut two_out_blocked_by_size = false;
                     if total_in > amt {
                         let mut chg_est = total_in - amt;
                         for _ in 0..4 {
@@ -3971,6 +4127,7 @@ impl PartialTx {
                                 &[out_recip.clone(), Output::new_v2(ms_hash, chg_est)],
                             );
                             if b2 > MAX_TX_SIZE {
+                                two_out_blocked_by_size = true;
                                 break;
                             }
                             let min_fee = (b2 as u64)
@@ -4036,6 +4193,12 @@ impl PartialTx {
                             )));
                         }
                         let total_fee = total_in - amt;
+                        let absorbed = total_fee - req_fee;
+                        if two_out_blocked_by_size && absorbed >= DUST_FLOOR {
+                            return Err(WalletError::Msg(format!(
+                                "adding a multisig change output exceeds MAX_TX_SIZE ({MAX_TX_SIZE}); refusing to burn {absorbed} grains as excess fee (use fewer inputs or Send Max)"
+                            )));
+                        }
                         Ok((
                             vec![out_recip],
                             TxBuildPreview {
@@ -4044,7 +4207,7 @@ impl PartialTx {
                                 effective_fee_rate: total_fee as f64 / b1 as f64,
                                 send_amount: amt,
                                 change_amount: 0,
-                                change_absorbed_as_fee: total_fee - req_fee,
+                                change_absorbed_as_fee: absorbed,
                                 input_count: sorted_inputs.len(),
                                 output_count: 1,
                             },
