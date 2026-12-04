@@ -1,6 +1,32 @@
-# ℈ Scruple (`XSL`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/scruple-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/scruple-logo.svg" />
+    <img alt="Scruple (XSL / ℈)" src="./assets/scruple-logo.svg" width="320" />
+  </picture>
+</p>
 
-A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wallet written in pure Rust.
+<p align="center">
+  <strong>A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wallet written in pure Rust.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/scruple-money/scruple/actions/workflows/ci.yml"><img src="https://github.com/scruple-money/scruple/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI Status" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
+  <a href="./SPEC.md"><img src="https://img.shields.io/badge/spec-v1.0%20mainnet%20candidate-78A47B.svg" alt="Protocol Spec v1.0" /></a>
+  <a href="./SECURITY.md"><img src="https://img.shields.io/badge/security-policy-informational.svg" alt="Security Policy" /></a>
+</p>
+
+<p align="center">
+  <a href="https://scruple.money">Website</a> ·
+  <a href="https://scruple.money/whitepaper/">Whitepaper</a> ·
+  <a href="./SPEC.md">Protocol Specification</a> ·
+  <a href="./docs/THREAT_MODEL.md">Threat Model</a> ·
+  <a href="./SECURITY.md">Security</a> ·
+  <a href="./CONTRIBUTING.md">Contributing</a>
+</p>
+
+---
 
 - **Name:** Scruple · **Ticker:** `XSL` · **Symbol:** `℈` (U+2108)
 - **Base Unit:** `grains` (`1 ℈` = `1 XSL` = `100,000,000 grains`)
@@ -282,3 +308,19 @@ Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` 
   ```bash
   cargo test --release --workspace
   ```
+
+---
+
+## Documentation, Security & Community
+
+- **Protocol Specification:** [`SPEC.md`](./SPEC.md) — frozen consensus constants, wire format, LWMA math, RandomX epochs, and deterministic genesis derivation.
+- **Threat Model:** [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) — cryptographic assumptions, security boundaries, and mitigations.
+- **Security Policy:** [`SECURITY.md`](./SECURITY.md) — responsible disclosure via GitHub Private Vulnerability Reporting. **Never report security vulnerabilities in public issues.**
+- **Contributing:** [`CONTRIBUTING.md`](./CONTRIBUTING.md) — development setup, consensus-change discipline, and pull request standards.
+- **Release Process:** [`docs/RELEASE_PROCESS.md`](./docs/RELEASE_PROCESS.md) — SHA-256 verification, build provenance attestations, and maintainer signing.
+- **Changelog:** [`CHANGELOG.md`](./CHANGELOG.md) — release history.
+- **Code of Conduct:** [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)
+
+## License
+
+Scruple is released under the [MIT License](./LICENSE).

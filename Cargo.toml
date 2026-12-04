@@ -5,7 +5,15 @@ members = [".", "gui"]
 name = "scruple"
 version = "0.1.0-alpha.1"
 edition = "2021"
+authors = ["Scruple Developers"]
+license = "MIT"
 description = "Scruple (XSL / ℈) — minimalist, post-quantum (SQIsign + RandomX) UTXO cryptocurrency node"
+homepage = "https://scruple.money"
+repository = "https://github.com/scruple-money/scruple"
+documentation = "https://scruple.money/spec/"
+readme = "README.md"
+keywords = ["cryptocurrency", "post-quantum", "sqisign", "randomx", "utxo"]
+categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
 
 [dependencies]
 argon2 = "0.5"

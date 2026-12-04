@@ -2,7 +2,12 @@
 name = "scruple-gui"
 version = "0.1.0-alpha.1"
 edition = "2021"
+authors = ["Scruple Developers"]
+license = "MIT"
 description = "Sparrow-grade pure-Rust desktop wallet, embedded full node, and solo miner for Scruple (XSL / ℈)"
+homepage = "https://scruple.money"
+repository = "https://github.com/scruple-money/scruple"
+readme = "../README.md"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
