@@ -1,7 +1,7 @@
 //! Bitcoin-Core-inspired mempool, fee/RBF, eviction, reorg, expiry & transaction-policy
 //! integration test suite for Scruple.
 //!
-//! Draws inspiration from Bitcoin Core's functional & unit tests:
+//! Tests cover:
 //! - `mempool_accept.py` (standard/non-standard tx policy, 0-fee consensus vs relay, dust,
 //!   genesis coinbase spend, structural/canonical rejections, witness malleability idempotency)
 //! - `mempool_spend_coinbase.py` (exact coinbase maturity boundaries & maturity rollback on
@@ -19,8 +19,9 @@
 //!   expiry pruning)
 //! - `mining_basic.py` (fee-per-byte template ordering vs absolute fee, coinbase fee accounting,
 //!   RPC `mempool` / `get_tx` consistency)
-//!
-//! Also contains `#[ignore = "BUG: ..."]` reproducers for real bugs discovered in `src/chain.rs`.
+//! - 0-conf DSProof & FSS-RBF security regressions (forged single-tx DSProof rejection,
+//!   `original_txid` & superseded pre-RBF ancestor guards, reorg-safe positional-OutPoint
+//!   DSProof pruning, multi-conflict DSProof recording, forged shrink-proof DSProof recording).
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -369,7 +370,22 @@ fn mempool_accept_zero_fee_policy_vs_consensus_and_structural_rejections() {
         Err(ChainError::InvalidTx(ref m)) if m.contains("insufficient input value")
     ));
 
-    // Multi-output tx where only ONE output is sub-dust (DUST_FLOOR - 1) is rejected by mempool.
+    // Multi-output tx where only ONE output is sub-dust (DUST_FLOOR - 1) is rejected by mempool
+    // dust policy, while a consensus-invalid 0-grain output reports "below consensus minimum"
+    // (never masked as benign dust policy, so P2P still scores misbehavior).
+    let zero_out_tx = sign_v1_tx(
+        &alice,
+        &[utxos_h0[0].clone()],
+        vec![
+            Output::new_v1(bob_h, 0),
+            Output::new_v1(alice_h0, BLOCK_REWARD - 10_000),
+        ],
+    );
+    assert!(matches!(
+        chain.add_to_mempool(zero_out_tx),
+        Err(ChainError::InvalidTx(ref m)) if m.contains("below consensus minimum")
+    ));
+
     let one_subdust = sign_v1_tx(
         &alice,
         &[utxos_h0[0].clone()],
@@ -1393,6 +1409,23 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
         chain_a.add_rbf_bump(subdust_bump),
         Err(ChainError::InvalidTx(ref m)) if m.contains("below dust floor")
     ));
+    // Consensus-invalid 0-grain output in RBF bump must report "below consensus minimum", not dust policy!
+    let zero_rbf_tx = sign_v1_tx(
+        &alice,
+        &[utxos[1].clone()],
+        vec![
+            Output::new_v1(merchant_h, 40_000_000),
+            Output::new_v1(alice_chg, 0),
+        ],
+    );
+    let zero_rbf_bump = TxBump {
+        shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, t3_id, zero_rbf_tx.txid())],
+        tx: zero_rbf_tx,
+    };
+    assert!(matches!(
+        chain_a.add_rbf_bump(zero_rbf_bump),
+        Err(ChainError::InvalidTx(ref m)) if m.contains("below consensus minimum")
+    ));
     assert!(chain_a.mempool_contains(&t3_id));
     assert_mempool_invariants(&chain_a);
 }
@@ -1785,20 +1818,20 @@ fn mempool_expiry_partial_ttl_clean_re_spend_and_block_prune() {
     chain.mine_one_block(burn_h, &mut pow).unwrap();
     let utxos = sorted_utxos(&chain, alice_h);
 
-    chain.set_mempool_ttl(Duration::from_millis(80));
+    chain.set_mempool_ttl(Duration::from_millis(200));
 
     let tx_old = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0x81; 32], 50_000_000, alice_h, 5_000);
     let tx_old_id = tx_old.txid();
     chain.add_to_mempool(tx_old).unwrap();
 
-    thread::sleep(Duration::from_millis(55));
+    thread::sleep(Duration::from_millis(120));
 
     let tx_fresh = build_exact_fee_tx(&alice, &[utxos[1].clone()], [0x82; 32], 50_000_000, alice_h, 5_000);
     let tx_fresh_id = tx_fresh.txid();
     chain.add_to_mempool(tx_fresh).unwrap();
 
-    // Sleep 40ms -> tx_old (~95ms >= 80ms) expires, while tx_fresh (~40ms < 80ms) stays!
-    thread::sleep(Duration::from_millis(40));
+    // Sleep 110ms -> tx_old (~230ms >= 200ms) expires, while tx_fresh (~110ms < 200ms) stays!
+    thread::sleep(Duration::from_millis(110));
     let removed = chain.prune_expired_mempool();
     assert_eq!(removed, 1);
     assert!(!chain.mempool_contains(&tx_old_id));
@@ -1815,7 +1848,7 @@ fn mempool_expiry_partial_ttl_clean_re_spend_and_block_prune() {
     // Wait for both remaining txs to age past TTL, then connect an EMPTY block:
     // `prune_mempool()` on block connect MUST also evict expired entries even though the block
     // did not spend their inputs!
-    thread::sleep(Duration::from_millis(95));
+    thread::sleep(Duration::from_millis(220));
     let empty_blk = seal_custom_block(
         &chain,
         &mut pow,
@@ -2069,20 +2102,14 @@ fn mempool_dsproof_clears_on_block_confirm_and_restart_reaccepts_unconfirmed_tx(
 }
 
 // ===========================================================================
-// REAL BUG REPRODUCERS (marked #[ignore = "BUG: ..."] so suite stays green)
-// Run with: cargo test --test btc_inspired_mempool -- --ignored
+// 0-CONF DSPROOF & FSS-RBF SECURITY REGRESSION TESTS
 // ===========================================================================
 
-/// BUG 1 (`src/chain.rs:2092-2126`, Severity: HIGH):
-/// `ChainState::add_dsproof` accepts a forged `DoubleSpendProof` containing ONLY ONE honest
-/// transaction (`conflicting_tx = tx_honest`) paired with a completely fabricated `original_txid`
-/// whenever the receiving node does not yet hold `tx_honest` in its mempool (e.g., racing ahead
-/// of Dandelion++ stem delay, or before gossip arrives). `add_dsproof` returns `Ok(true)`, stores
-/// the forged proof, relays it network-wide via `MSG_DSPROOF`, and permanently poisons
-/// `has_dsproof_for_tx(&tx_honest)` / `get_tx`'s `"double_spend_detected": true` once `tx_honest`
-/// arrives — with ZERO double-spend ever having occurred!
+/// Regression for BUG 1 (`src/chain.rs:add_dsproof`):
+/// `ChainState::add_dsproof` must ignore (`Ok(false)`, not `Err` so peers aren't banned on
+/// propagation races) a forged single-tx `DoubleSpendProof` with a fabricated `original_txid`
+/// when the receiving node does not hold a matching conflicting tx in `mempool_spent`.
 #[test]
-#[ignore = "BUG: add_dsproof accepts forged single-tx DSProof with fake original_txid and poisons honest 0-conf tx (src/chain.rs:2092-2126)"]
 fn bug_add_dsproof_accepts_forged_proof_without_conflict_and_poisons_honest_tx() {
     let params = NetworkParams::for_network(Network::Devnet);
     let mut chain = ChainState::new_in_memory(params);
@@ -2102,36 +2129,29 @@ fn bug_add_dsproof_accepts_forged_proof_without_conflict_and_poisons_honest_tx()
     let tx_honest = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 40_000_000, alice_h, 5_000);
     let honest_id = tx_honest.txid();
 
-    // An unauthenticated peer sees tx_honest (e.g. during Dandelion++ stem phase) and crafts a
-    // forged DoubleSpendProof with a random fake `original_txid` and `conflicting_tx = tx_honest`,
-    // delivering it to Merchant's node BEFORE tx_honest fluffs!
+    // An unauthenticated peer wraps tx_honest with a fabricated `original_txid` before tx_honest arrives.
     let forged_proof = DoubleSpendProof {
         outpoint: utxos[0].0,
-        original_txid: [0xdeu8; 32], // completely fabricated, does not exist!
+        original_txid: [0xdeu8; 32],
         conflicting_tx: tx_honest.clone(),
     };
 
-    // EXPECTED: Must NOT accept or relay a DSProof when no conflicting spend is proven/known.
-    // ACTUAL: Returns Ok(true), stores the forged proof, and poisons tx_honest!
-    let accepted = chain.add_dsproof(forged_proof).unwrap_or(false);
+    // Must return Ok(false) (benign ignore, no ban) and must NOT poison tx_honest!
+    assert_eq!(chain.add_dsproof(forged_proof).unwrap(), false);
     chain.add_to_mempool(tx_honest).unwrap();
 
     assert!(
-        !accepted && !chain.has_dsproof_for_tx(&honest_id),
-        "forged single-tx DSProof with fake original_txid must NOT be accepted or poison honest tx"
+        !chain.has_dsproof_for_tx(&honest_id),
+        "forged single-tx DSProof with fake original_txid must NOT poison honest tx"
     );
+    assert!(chain.dsproofs().is_empty());
 }
 
-/// BUG 2 (`src/chain.rs:2113-2118`, Severity: HIGH):
-/// Despite the comment on `src/chain.rs:2113` (`// If we hold a mempool tx spending outpoint,
-/// verify original_txid matches (or ignore stale).`), `add_dsproof` NEVER checks
-/// `proof.original_txid == mem_txid`. Worse, after a legitimate Ownership-Proven FSS-RBF fee bump
-/// replaces `tx_orig` with `tx_bumped`, ANY bystander who saw `tx_orig` can submit a
-/// `DoubleSpendProof { outpoint, original_txid: <arbitrary or tx_bumped>, conflicting_tx: tx_orig }`
-/// and `add_dsproof` accepts it (`Ok(true)`), relays it network-wide, and flags the legitimate
-/// FSS-RBF-bumped payment `tx_bumped` as `double_spend_detected: true`!
+/// Regression for BUG 2 (`src/chain.rs:add_dsproof` & `add_to_mempool`):
+/// `add_dsproof` must require `proof.original_txid == mem_txid` AND reject/ignore superseded
+/// pre-RBF ancestors (both with bogus `original_txid` and with `original_txid == bumped_id`),
+/// and late gossip of `tx_orig` via `add_to_mempool` must not emit a false DSProof against `tx_bumped`.
 #[test]
-#[ignore = "BUG: add_dsproof ignores original_txid check and lets stale pre-RBF tx poison legitimate FSS-RBF bump (src/chain.rs:2113-2118)"]
 fn bug_add_dsproof_ignores_original_txid_and_poisons_legitimate_rbf_bump() {
     let params = NetworkParams::for_network(Network::Devnet);
     let mut chain = ChainState::new_in_memory(params);
@@ -2164,32 +2184,35 @@ fn bug_add_dsproof_ignores_original_txid_and_poisons_legitimate_rbf_bump() {
     assert!(chain.mempool_contains(&bumped_id));
     assert!(!chain.has_dsproof_for_tx(&bumped_id));
 
-    // Bystander wraps old tx_orig with a completely unrelated bogus original_txid (not even bumped_id!).
+    // 1. DSProof with mismatched original_txid must return Ok(false) and not poison bumped_id.
     let bogus_proof = DoubleSpendProof {
         outpoint: utxos[0].0,
-        original_txid: [0xbau8; 32], // does NOT match mem_txid == bumped_id!
-        conflicting_tx: tx_orig,
+        original_txid: [0xbau8; 32],
+        conflicting_tx: tx_orig.clone(),
     };
+    assert_eq!(chain.add_dsproof(bogus_proof).unwrap(), false);
+    assert!(!chain.has_dsproof_for_tx(&bumped_id));
 
-    // EXPECTED: Rejected/ignored (original_txid != mem_txid; and tx_orig was legitimately superseded).
-    // ACTUAL: Accepted (Ok(true)) and poisons tx_bumped with has_dsproof_for_tx == true!
-    let accepted = chain.add_dsproof(bogus_proof).unwrap_or(false);
-    assert!(
-        !accepted && !chain.has_dsproof_for_tx(&bumped_id),
-        "DSProof with mismatched original_txid must NOT be accepted or poison legitimate RBF tx"
-    );
+    // 2. DSProof naming bumped_id as original_txid with superseded pre-RBF tx_orig must also return Ok(false).
+    let replay_pre_rbf = DoubleSpendProof {
+        outpoint: utxos[0].0,
+        original_txid: bumped_id,
+        conflicting_tx: tx_orig.clone(),
+    };
+    assert_eq!(chain.add_dsproof(replay_pre_rbf).unwrap(), false);
+    assert!(!chain.has_dsproof_for_tx(&bumped_id));
+
+    // 3. Late P2P gossip of superseded tx_orig into add_to_mempool must reject without poisoning bumped_id.
+    assert!(chain.add_to_mempool(tx_orig).is_err());
+    assert!(!chain.has_dsproof_for_tx(&bumped_id));
+    assert!(chain.dsproofs().is_empty());
 }
 
-/// BUG 3 (`src/chain.rs:2610-2616`, Severity: MEDIUM-HIGH):
-/// `prune_mempool()` retains any `dsproofs` entry solely based on
-/// `store.get_utxo(op).ok().flatten().is_some()`. Because Scruple uses positional
-/// `OutPoint(height, tx_index, out_index)` coordinates (`SPEC.md` §4.2), a chain reorg that
-/// replaces Block H's tx at `(H, 1, 0)` with a completely unrelated transaction at the same
-/// `(H, 1, 0)` leaves the stale, cryptographically-invalid `DoubleSpendProof` alive in `dsproofs`!
-/// Any subsequent honest transaction spending the new UTXO at `(H, 1, 0)` is falsely flagged with
-/// `has_dsproof_for_tx == true` (`"double_spend_detected": true`)!
+/// Regression for BUG 3 (`src/chain.rs:prune_mempool`):
+/// `prune_mempool()` must re-verify each stored DSProof's recorded `spent_utxos` (exact UTXO
+/// `txid` + `Output` + coinbase maturity) so a stale DSProof does not survive a positional-`OutPoint`
+/// reorg and poison an unrelated honest UTXO at the same `(height, tx_index, out_index)`.
 #[test]
-#[ignore = "BUG: prune_mempool retains stale DSProof across positional-OutPoint reorg, poisoning unrelated honest UTXO (src/chain.rs:2610-2616)"]
 fn bug_prune_mempool_retains_stale_dsproof_across_positional_outpoint_reorg() {
     let params = NetworkParams::for_network(Network::Devnet);
     let mut pow = RandomXEngine::new();
@@ -2274,27 +2297,20 @@ fn bug_prune_mempool_retains_stale_dsproof_across_positional_outpoint_reorg() {
     let dave_txid = dave_honest_tx.txid();
     chain_a.add_to_mempool(dave_honest_tx).unwrap();
 
-    // EXPECTED: Carol's stale DSProof must have been purged on reorg; Dave's honest tx is clean!
-    // ACTUAL: Stale DSProof survived because store.get_utxo(5:1:0).is_some() was true, poisoning Dave!
     assert!(
         chain_a.dsproofs().is_empty() && !chain_a.has_dsproof_for_tx(&dave_txid),
         "stale DSProof from reorged-out UTXO at 5:1:0 must NOT survive reorg or poison Dave's honest tx"
     );
 }
 
-/// BUG 4 (`src/chain.rs:1810-1817` & `src/chain.rs:1915-1925, 2028-2035`, Severity: MEDIUM-HIGH):
-/// In `add_to_mempool`, the conflict loop returns on the VERY FIRST conflicting input, recording a
-/// `DoubleSpendProof` ONLY for that first outpoint. Likewise, `add_rbf_bump` tracks only
-/// `first_conflict` and records a DSProof ONLY for `first_conflict` on unauthorized output theft.
-/// Consequently, an attacker with two UTXOs `op_a < op_b` can submit a decoy mempool tx spending
-/// `op_a` (to self) and a merchant payment `tx_merchant` spending `op_b`, then double-spend
-/// `[op_a, op_b]` via EITHER `add_to_mempool` OR `add_rbf_bump`: the node records a DSProof ONLY
-/// for the decoy `op_a`, leaving `has_dsproof_for_tx(&tx_merchant) == false` (total DSProof evasion)!
+/// Regression for BUG 4 (`src/chain.rs:add_to_mempool` & `add_rbf_bump`):
+/// Both `add_to_mempool` and `add_rbf_bump` must record DSProofs for ALL conflicting outpoints
+/// (not just the first input), preventing decoy-input DSProof evasion against a second victim.
 #[test]
-#[ignore = "BUG: multi-conflict double-spend only records DSProof for first input, hiding alert from second victim (src/chain.rs:1810-1817, 2028-2035)"]
 fn bug_multi_conflict_double_spend_hides_dsproof_from_second_victim() {
     let params = NetworkParams::for_network(Network::Devnet);
-    let mut chain = ChainState::new_in_memory(params);
+    let mut chain_raw = ChainState::new_in_memory(params);
+    let mut chain_rbf = ChainState::new_in_memory(params);
     let mut pow = RandomXEngine::new();
 
     let (attacker, _) = Wallet::create_new();
@@ -2302,14 +2318,14 @@ fn bug_multi_conflict_double_spend_hides_dsproof_from_second_victim() {
     let merchant_h = [0x99u8; 32];
     let burn_h = [0xeeu8; 32];
 
-    chain.mine_one_block(attacker_h, &mut pow).unwrap(); // op_a = 1:0:0
-    chain.mine_one_block(attacker_h, &mut pow).unwrap(); // op_b = 2:0:0 (op_a < op_b)
-    chain.mine_one_block(burn_h, &mut pow).unwrap();
-    chain.mine_one_block(burn_h, &mut pow).unwrap();
-    let utxos = sorted_utxos(&chain, attacker_h);
+    for h in 1..=4 {
+        let addr = if h <= 2 { attacker_h } else { burn_h };
+        let (blk, _, _) = chain_raw.mine_one_block(addr, &mut pow).unwrap();
+        chain_rbf.add_block(blk, &mut pow).unwrap();
+    }
+    let utxos = sorted_utxos(&chain_raw, attacker_h);
     assert!(utxos[0].0 < utxos[1].0);
 
-    // 1. Attacker places decoy tx on op_a (to self) and merchant payment on op_b (to Merchant).
     let tx_decoy = sign_v1_tx(
         &attacker,
         &[utxos[0].clone()],
@@ -2323,19 +2339,27 @@ fn bug_multi_conflict_double_spend_hides_dsproof_from_second_victim() {
         attacker_h,
         1_000,
     );
+    let decoy_txid = tx_decoy.txid();
     let merchant_txid = tx_merchant.txid();
-    chain.add_to_mempool(tx_decoy).unwrap();
-    chain.add_to_mempool(tx_merchant).unwrap();
 
-    // 2. Attacker submits valid double-spend spending [op_a, op_b] stealing Merchant's payment!
+    // Path A: Raw double-spend via add_to_mempool on chain_raw.
+    chain_raw.add_to_mempool(tx_decoy.clone()).unwrap();
+    chain_raw.add_to_mempool(tx_merchant.clone()).unwrap();
     let evil_tx = sign_v1_tx(
         &attacker,
         &[utxos[0].clone(), utxos[1].clone()],
         vec![Output::new_v1(attacker_h, 2 * BLOCK_REWARD - 20_000)],
     );
-    assert!(chain.add_to_mempool(evil_tx.clone()).is_err());
+    assert!(chain_raw.add_to_mempool(evil_tx).is_err());
+    assert!(chain_raw.has_dsproof_for_tx(&decoy_txid));
+    assert!(
+        chain_raw.has_dsproof_for_tx(&merchant_txid),
+        "add_to_mempool double-spend conflicting with decoy op_a and merchant op_b must alert merchant_txid"
+    );
 
-    // Also try via add_rbf_bump (preserving tx_decoy's output while stealing tx_merchant's output!).
+    // Path B: Unauthorized RBF bump via add_rbf_bump on chain_rbf (preserving tx_decoy while stealing tx_merchant!).
+    chain_rbf.add_to_mempool(tx_decoy).unwrap();
+    chain_rbf.add_to_mempool(tx_merchant).unwrap();
     let evil_bump_tx = sign_v1_tx(
         &attacker,
         &[utxos[0].clone(), utxos[1].clone()],
@@ -2345,32 +2369,24 @@ fn bug_multi_conflict_double_spend_hides_dsproof_from_second_victim() {
         ],
     );
     assert!(
-        chain
+        chain_rbf
             .add_rbf_bump(TxBump {
                 tx: evil_bump_tx,
                 shrink_proofs: Vec::new(),
             })
             .is_err()
     );
-
-    // EXPECTED: Merchant's transaction tx_merchant MUST be flagged with has_dsproof_for_tx == true!
-    // ACTUAL: Only op_a (tx_decoy) got a DSProof; has_dsproof_for_tx(&merchant_txid) is FALSE!
     assert!(
-        chain.has_dsproof_for_tx(&merchant_txid),
-        "double-spend conflicting with both decoy op_a and merchant op_b must record DSProof for merchant_txid too"
+        chain_rbf.has_dsproof_for_tx(&merchant_txid),
+        "add_rbf_bump stealing merchant op_b while preserving decoy op_a must record DSProof for merchant_txid"
     );
 }
 
-/// BUG 5 (`src/chain.rs:2013-2052`, Severity: MEDIUM):
-/// In `add_rbf_bump`, if an attacker steals a merchant's output and attaches a dummy
-/// `RbfShrinkProof` containing the merchant's known 83-byte public key (public on-chain once the
-/// merchant has ever spent any output) with a garbage 176-byte signature, lines 2016-2023 match
-/// `(old_txid, addr_version, addr_hash)` and skip the `maybe_record_conflict_dsproof` branch at
-/// line 2028. Then line 2051 rejects on `verify_single_auth` WITHOUT recording a `DoubleSpendProof`
-/// — even though `bump.tx` itself is a validly signed unauthorized double-spend stealing the
-/// merchant's payment!
+/// Regression for BUG 5 (`src/chain.rs:add_rbf_bump`):
+/// Attaching a forged or structurally-invalid `RbfShrinkProof` using a merchant's known pubkey
+/// must NOT suppress 0-conf `DoubleSpendProof` recording when `bump.tx` carries valid spend
+/// signatures attempting an unauthorized double-spend.
 #[test]
-#[ignore = "BUG: add_rbf_bump with dummy shrink proof using merchant's known pubkey suppresses 0-conf DSProof (src/chain.rs:2013-2052)"]
 fn bug_rbf_forged_shrink_proof_with_known_pubkey_suppresses_dsproof() {
     let params = NetworkParams::for_network(Network::Devnet);
     let mut chain = ChainState::new_in_memory(params);
@@ -2378,22 +2394,33 @@ fn bug_rbf_forged_shrink_proof_with_known_pubkey_suppresses_dsproof() {
 
     let (alice, _) = Wallet::create_new();
     let (merchant, _) = Wallet::create_new();
+    let (ms1, _) = Wallet::create_new();
+    let (ms2, _) = Wallet::create_new();
+    let desc = MultisigDescriptor::new(
+        2,
+        vec![
+            ms1.keys[0].pubkey_bytes().unwrap(),
+            ms2.keys[0].pubkey_bytes().unwrap(),
+        ],
+    )
+    .unwrap();
+    let vault_h = desc.addr_hash().unwrap();
     let alice_h = alice.keys[0].addr_hash().unwrap();
     let merchant_h = merchant.keys[0].addr_hash().unwrap();
-    let merchant_pk = merchant.keys[0].pubkey_bytes().unwrap(); // public if merchant ever spent
+    let merchant_pk = merchant.keys[0].pubkey_bytes().unwrap();
     let burn_h = [0xeeu8; 32];
 
+    chain.mine_one_block(alice_h, &mut pow).unwrap();
     chain.mine_one_block(alice_h, &mut pow).unwrap();
     chain.mine_one_block(burn_h, &mut pow).unwrap();
     chain.mine_one_block(burn_h, &mut pow).unwrap();
     let utxos = sorted_utxos(&chain, alice_h);
 
+    // 1. Forged v1 SingleSig shrink proof (verify_single_auth failure path).
     let orig_tx = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 50_000_000, alice_h, 1_000);
     let orig_id = orig_tx.txid();
     chain.add_to_mempool(orig_tx).unwrap();
 
-    // Alice crafts a validly signed evil tx stealing Merchant's 50M payment, plus a dummy shrink
-    // proof using Merchant's public key and a zeroed garbage signature.
     let evil_tx = sign_v1_tx(
         &alice,
         &[utxos[0].clone()],
@@ -2409,14 +2436,42 @@ fn bug_rbf_forged_shrink_proof_with_known_pubkey_suppresses_dsproof() {
         ],
         tx: evil_tx,
     };
-
     assert!(chain.add_rbf_bump(forged_bump).is_err());
-
-    // EXPECTED: Because evil_tx is a validly signed double-spend stealing Merchant's output,
-    // a 0-conf DSProof must still be recorded for orig_id!
-    // ACTUAL: has_dsproof_for_tx(&orig_id) is FALSE!
     assert!(
         chain.has_dsproof_for_tx(&orig_id),
         "validly signed evil RBF tx with forged merchant shrink proof must still record a 0-conf DSProof"
+    );
+
+    // 2. Structurally invalid v2 Multisig shrink proof (validate_structure failure path).
+    let orig_ms = sign_v1_tx(
+        &alice,
+        &[utxos[1].clone()],
+        vec![
+            Output::new_v2(vault_h, 50_000_000),
+            Output::new_v1(alice_h, BLOCK_REWARD - 50_000_000 - 1_000),
+        ],
+    );
+    let orig_ms_id = orig_ms.txid();
+    chain.add_to_mempool(orig_ms).unwrap();
+
+    let evil_ms = sign_v1_tx(
+        &alice,
+        &[utxos[1].clone()],
+        vec![Output::new_v1(alice_h, BLOCK_REWARD - 10_000)],
+    );
+    let malformed_ms_bump = TxBump {
+        shrink_proofs: vec![
+            sign_v1_shrink_proof(&alice, alice_h, orig_ms_id, evil_ms.txid()),
+            RbfShrinkProof {
+                old_txid: orig_ms_id,
+                auth: TxAuth::multisig(2, desc.pubkeys, vec![(0, [0u8; SIG_LEN])]), // 1 sig != threshold 2
+            },
+        ],
+        tx: evil_ms,
+    };
+    assert!(chain.add_rbf_bump(malformed_ms_bump).is_err());
+    assert!(
+        chain.has_dsproof_for_tx(&orig_ms_id),
+        "validly signed evil RBF tx with structurally invalid multisig shrink proof must still record DSProof"
     );
 }

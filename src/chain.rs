@@ -48,6 +48,10 @@ const MAX_DSPROOFS: usize = 4_096;
 /// Upper bound on queued newly generated double-spend proofs waiting for P2P broadcast.
 const MAX_PENDING_DSPROOFS: usize = 1_024;
 
+/// Maximum number of legitimately superseded FSS-RBF ancestor txids tracked to prevent
+/// late-arriving pre-RBF transactions or stale DSProofs from falsely poisoning bumped txs.
+const MAX_RBF_SUPERSEDED: usize = 8_192;
+
 /// Storage and indexing configuration for opening a persistent `ChainState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChainConfig {
@@ -257,6 +261,14 @@ impl<'a> UtxoOverlay<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StoredDsProof {
+    proof: DoubleSpendProof,
+    /// Exact UTXOs (in `proof.conflicting_tx.inputs` order) verified when this proof was recorded,
+    /// ensuring reorg-safe invalidation when positional `OutPoint`s are reused on a competing fork.
+    spent_utxos: Vec<Utxo>,
+}
+
 /// Complete single-node chain state backed by pure-Rust `redb` ACID storage:
 /// bounded RAM (no full-chain or full-UTXO copy in RAM), instant restarts (no replay from genesis),
 /// fast undo-log reorgs, optional block pruning, headers-first sync, and DoS-hardened mempool.
@@ -275,9 +287,11 @@ pub struct ChainState {
     mempool_bytes: usize,
     max_mempool_bytes: usize,
     mempool_ttl: Duration,
-    dsproofs: HashMap<OutPoint, DoubleSpendProof>,
+    dsproofs: HashMap<OutPoint, StoredDsProof>,
     dsproof_order: VecDeque<OutPoint>,
     pending_dsproofs: Vec<DoubleSpendProof>,
+    rbf_superseded: HashSet<Hash32>,
+    rbf_superseded_order: VecDeque<Hash32>,
     clock_skew_warnings: u64,
     reorg_requeued_txs: Vec<Transaction>,
     newly_confirmed_txids: Vec<Hash32>,
@@ -430,6 +444,8 @@ impl ChainState {
             dsproofs: HashMap::new(),
             dsproof_order: VecDeque::new(),
             pending_dsproofs: Vec::new(),
+            rbf_superseded: HashSet::new(),
+            rbf_superseded_order: VecDeque::new(),
             clock_skew_warnings: 0,
             reorg_requeued_txs: Vec::new(),
             newly_confirmed_txids: Vec::new(),
@@ -889,7 +905,7 @@ impl ChainState {
 
     /// Return all active 0-conf double-spend proofs currently tracked for unspent outpoints.
     pub fn dsproofs(&self) -> Vec<DoubleSpendProof> {
-        self.dsproofs.values().cloned().collect()
+        self.dsproofs.values().map(|s| s.proof.clone()).collect()
     }
 
     /// Returns `true` if any active double-spend proof targets `txid` or any of its mempool inputs.
@@ -906,7 +922,7 @@ impl ChainState {
         }
         self.dsproofs
             .values()
-            .any(|p| p.original_txid == *txid || p.conflicting_tx.txid() == *txid)
+            .any(|s| s.proof.original_txid == *txid || s.proof.conflicting_tx.txid() == *txid)
     }
 
     /// Drain newly generated double-spend proofs waiting for P2P broadcast.
@@ -914,7 +930,26 @@ impl ChainState {
         std::mem::take(&mut self.pending_dsproofs)
     }
 
-    fn record_dsproof(&mut self, proof: DoubleSpendProof, queue_relay: bool) -> bool {
+    fn record_rbf_superseded(&mut self, txid: Hash32) {
+        if !self.rbf_superseded.insert(txid) {
+            return;
+        }
+        while self.rbf_superseded.len() > MAX_RBF_SUPERSEDED {
+            if let Some(oldest) = self.rbf_superseded_order.pop_front() {
+                self.rbf_superseded.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.rbf_superseded_order.push_back(txid);
+    }
+
+    fn record_dsproof(
+        &mut self,
+        proof: DoubleSpendProof,
+        spent_utxos: Vec<Utxo>,
+        queue_relay: bool,
+    ) -> bool {
         if self.dsproofs.contains_key(&proof.outpoint) {
             return false;
         }
@@ -926,7 +961,13 @@ impl ChainState {
             }
         }
         self.dsproof_order.push_back(proof.outpoint);
-        self.dsproofs.insert(proof.outpoint, proof.clone());
+        self.dsproofs.insert(
+            proof.outpoint,
+            StoredDsProof {
+                proof: proof.clone(),
+                spent_utxos,
+            },
+        );
         if queue_relay && self.pending_dsproofs.len() < MAX_PENDING_DSPROOFS {
             self.pending_dsproofs.push(proof);
         }
@@ -1642,26 +1683,35 @@ impl ChainState {
         Ok((total_in - total_out, spent_utxos))
     }
 
-    /// Cheap re-check of an already-admitted mempool entry against the current UTXO set:
-    /// every input must still resolve to the exact UTXO it was signed over (so the SQIsign
-    /// signatures remain valid without re-verification) and coinbase maturity must hold at
+    /// Cheap re-check that every input in `inputs` still resolves to the exact `Utxo` (same
+    /// `txid` and `Output`) it was validated against and that coinbase maturity still holds at
     /// `spend_height` (a reorg to a heavier-but-shorter chain can lower the height).
-    fn mempool_entry_still_valid(&self, entry: &MempoolEntry, spend_height: u64) -> bool {
-        if entry.spent_utxos.len() != entry.tx.inputs.len() {
+    fn tx_inputs_match_recorded(
+        &self,
+        inputs: &[OutPoint],
+        recorded: &[Utxo],
+        spend_height: u64,
+    ) -> bool {
+        if recorded.len() != inputs.len() {
             return false;
         }
-        for (op, recorded) in entry.tx.inputs.iter().zip(entry.spent_utxos.iter()) {
+        for (op, rec) in inputs.iter().zip(recorded.iter()) {
             match self.store.get_utxo(op) {
-                Ok(Some(cur)) if cur == *recorded => {}
+                Ok(Some(cur)) if cur == *rec => {}
                 _ => return false,
             }
-            if recorded.is_coinbase
+            if rec.is_coinbase
                 && spend_height < op.height.saturating_add(self.params.coinbase_maturity)
             {
                 return false;
             }
         }
         true
+    }
+
+    /// Cheap re-check of an already-admitted mempool entry against the current UTXO set.
+    fn mempool_entry_still_valid(&self, entry: &MempoolEntry, spend_height: u64) -> bool {
+        self.tx_inputs_match_recorded(&entry.tx.inputs, &entry.spent_utxos, spend_height)
     }
 
     /// Non-consensus mempool/relay anti-dust policy check (`DUST_FLOOR` = 5,000 grains).
@@ -1745,16 +1795,21 @@ impl ChainState {
         Err(ChainError::MempoolFull)
     }
 
-    /// If `conflicting_tx` is a validly signed unauthorized spend of `conflict_op` (already spent
-    /// by `original_txid` in mempool), record a 0-conf `DoubleSpendProof` for relay and RPC alerts.
-    fn maybe_record_conflict_dsproof(
+    /// If `conflicting_tx` is a validly signed unauthorized spend conflicting with one or more
+    /// mempool `(outpoint, original_txid)` pairs, verify `conflicting_tx` once and record a 0-conf
+    /// `DoubleSpendProof` for every unrecorded conflicting outpoint.
+    fn maybe_record_conflict_dsproofs(
         &mut self,
-        conflict_op: OutPoint,
-        original_txid: Hash32,
+        conflicts: &[(OutPoint, Hash32)],
         conflicting_tx: &Transaction,
         next_height: u64,
     ) {
-        if self.dsproofs.contains_key(&conflict_op) {
+        let missing: Vec<(OutPoint, Hash32)> = conflicts
+            .iter()
+            .copied()
+            .filter(|(op, _)| !self.dsproofs.contains_key(op))
+            .collect();
+        if missing.is_empty() {
             return;
         }
         if conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
@@ -1766,12 +1821,47 @@ impl ChainState {
             })
         {
             if Self::verify_tx_sigs(conflicting_tx, &spent).is_ok() {
+                for (conflict_op, original_txid) in missing {
+                    self.record_dsproof(
+                        DoubleSpendProof {
+                            outpoint: conflict_op,
+                            original_txid,
+                            conflicting_tx: conflicting_tx.clone(),
+                        },
+                        spent.clone(),
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Record 0-conf `DoubleSpendProof`s for all unrecorded `(outpoint, original_txid)` conflicts
+    /// when `conflicting_tx` has already passed `check_tx_without_sigs` with `spent_utxos` and
+    /// carries valid spend signatures.
+    fn maybe_record_checked_conflict_dsproofs(
+        &mut self,
+        conflicts: &[(OutPoint, Hash32)],
+        conflicting_tx: &Transaction,
+        spent_utxos: &[Utxo],
+    ) {
+        let missing: Vec<(OutPoint, Hash32)> = conflicts
+            .iter()
+            .copied()
+            .filter(|(op, _)| !self.dsproofs.contains_key(op))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        if Self::verify_tx_sigs(conflicting_tx, spent_utxos).is_ok() {
+            for (conflict_op, original_txid) in missing {
                 self.record_dsproof(
                     DoubleSpendProof {
                         outpoint: conflict_op,
                         original_txid,
                         conflicting_tx: conflicting_tx.clone(),
                     },
+                    spent_utxos.to_vec(),
                     true,
                 );
             }
@@ -1807,13 +1897,20 @@ impl ChainState {
         }
 
         let next_height = self.height() + 1;
-        for op in &tx.inputs {
-            if let Some(&orig_txid) = self.mempool_spent.get(op) {
-                self.maybe_record_conflict_dsproof(*op, orig_txid, &tx, next_height);
-                return Err(ChainError::InvalidTx(
-                    "double-spend conflict in mempool".into(),
-                ));
+        let conflicts: Vec<(OutPoint, Hash32)> = tx
+            .inputs
+            .iter()
+            .filter_map(|op| self.mempool_spent.get(op).map(|&orig| (*op, orig)))
+            .collect();
+        if !conflicts.is_empty() {
+            // Do not emit false DSProofs if `tx` is an older ancestor already legitimately
+            // superseded by an Ownership-Proven FSS-RBF fee bump.
+            if !self.rbf_superseded.contains(&txid) {
+                self.maybe_record_conflict_dsproofs(&conflicts, &tx, next_height);
             }
+            return Err(ChainError::InvalidTx(
+                "double-spend conflict in mempool".into(),
+            ));
         }
 
         let size = tx.to_bytes().len();
@@ -1821,13 +1918,14 @@ impl ChainState {
             return Err(ChainError::MempoolFull);
         }
 
-        // Cheap structural/UTXO/dust/fee checks first; expensive SQIsign verification runs only
-        // after the tx is known to pay the relay fee and fit in (or displace entries from) mempool.
-        Self::check_mempool_dust(&tx)?;
+        // Cheap consensus structural/UTXO checks first (so consensus-invalid 0-grain/malformed
+        // txs report consensus errors rather than benign dust-floor policy errors), then relay
+        // dust & fee checks; expensive SQIsign verification runs only after the tx fits in mempool.
         let (fee, spent_utxos) =
             Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })?;
+        Self::check_mempool_dust(&tx)?;
 
         // Enforce minimum relay fee rate (anti-spam / mempool DoS protection).
         let min_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
@@ -1909,15 +2007,13 @@ impl ChainState {
             return Ok((new_txid, existing.fee, Vec::new()));
         }
 
-        // Gather all conflicted mempool txids via `mempool_spent`.
+        // Gather all conflicted mempool `(outpoint, txid)` pairs via `mempool_spent`.
+        let mut conflicts: Vec<(OutPoint, Hash32)> = Vec::new();
         let mut conflicted_ids: Vec<Hash32> = Vec::new();
         let mut conflicted_set: HashSet<Hash32> = HashSet::new();
-        let mut first_conflict: Option<(OutPoint, Hash32)> = None;
         for op in &bump.tx.inputs {
             if let Some(&old_id) = self.mempool_spent.get(op) {
-                if first_conflict.is_none() {
-                    first_conflict = Some((*op, old_id));
-                }
+                conflicts.push((*op, old_id));
                 if conflicted_set.insert(old_id) {
                     conflicted_ids.push(old_id);
                 }
@@ -1936,11 +2032,11 @@ impl ChainState {
         }
 
         let next_height = self.height() + 1;
-        Self::check_mempool_dust(&bump.tx)?;
         let (fee, spent_utxos) =
             Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })?;
+        Self::check_mempool_dust(&bump.tx)?;
 
         let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
         if fee < min_relay_fee {
@@ -2010,35 +2106,58 @@ impl ChainState {
         // Match each required shrink authorization against provided proofs (structure checked first).
         let mut proofs_to_verify: Vec<(&RbfShrinkProof, Hash32)> =
             Vec::with_capacity(required_shrinks.len());
+        let mut first_shrink_err: Option<ChainError> = None;
+        let mut unauthorized_old_ids: HashSet<Hash32> = HashSet::new();
         for (old_id, ver, addr_hash) in &required_shrinks {
             let mut matched: Option<&RbfShrinkProof> = None;
+            let mut struct_err: Option<ChainError> = None;
             for p in &bump.shrink_proofs {
                 if p.old_txid == *old_id
                     && p.auth.addr_version() == *ver
                     && p.auth.addr_hash() == *addr_hash
                 {
-                    p.auth.validate_structure().map_err(ChainError::InvalidTx)?;
-                    matched = Some(p);
+                    match p.auth.validate_structure() {
+                        Ok(()) => matched = Some(p),
+                        Err(e) => struct_err = Some(ChainError::InvalidTx(e)),
+                    }
                     break;
                 }
             }
-            let Some(proof) = matched else {
-                // Unauthorized output modification attempt: record a 0-conf DSProof if the spend
-                // signatures on `bump.tx` are actually valid!
-                if let Some((conflict_op, orig_txid)) = first_conflict {
-                    self.maybe_record_conflict_dsproof(
-                        conflict_op,
-                        orig_txid,
-                        &bump.tx,
-                        next_height,
-                    );
+            if let Some(err) = struct_err {
+                unauthorized_old_ids.insert(*old_id);
+                if first_shrink_err.is_none() {
+                    first_shrink_err = Some(err);
                 }
-                return Err(ChainError::InvalidTx(
-                    "RBF bump modifies or removes a payment output without valid owner shrink proof"
-                        .into(),
-                ));
+                continue;
+            }
+            let Some(proof) = matched else {
+                unauthorized_old_ids.insert(*old_id);
+                if first_shrink_err.is_none() {
+                    first_shrink_err = Some(ChainError::InvalidTx(
+                        "RBF bump modifies or removes a payment output without valid owner shrink proof"
+                            .into(),
+                    ));
+                }
+                continue;
             };
             proofs_to_verify.push((proof, rbf_shrink_sighash(old_id, &new_txid)));
+        }
+        if let Some(err) = first_shrink_err {
+            // Unauthorized output modification attempt: record 0-conf DSProofs for ALL affected
+            // conflicted outpoints if the spend signatures on `bump.tx` are actually valid!
+            if !self.rbf_superseded.contains(&new_txid) {
+                let target_conflicts: Vec<(OutPoint, Hash32)> = conflicts
+                    .iter()
+                    .copied()
+                    .filter(|(_, orig)| unauthorized_old_ids.contains(orig))
+                    .collect();
+                self.maybe_record_checked_conflict_dsproofs(
+                    &target_conflicts,
+                    &bump.tx,
+                    &spent_utxos,
+                );
+            }
+            return Err(err);
         }
 
         // 3. Check mempool byte budget after removing conflicted txs (evicting lower-rate entries if full).
@@ -2047,8 +2166,32 @@ impl ChainState {
             self.plan_mempool_evictions(size, fee, bytes_after_conflicts, &conflicted_set)?;
 
         // 4. Run expensive SQIsign verifications (shrink proofs + replacement tx spend auth).
+        let mut first_sig_err: Option<ChainError> = None;
+        let mut failed_sig_old_ids: HashSet<Hash32> = HashSet::new();
         for (proof, digest) in proofs_to_verify {
-            Self::verify_single_auth(&proof.auth, &digest)?;
+            if let Err(e) = Self::verify_single_auth(&proof.auth, &digest) {
+                failed_sig_old_ids.insert(proof.old_txid);
+                if first_sig_err.is_none() {
+                    first_sig_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = first_sig_err {
+            // Forged/invalid shrink proof cannot suppress 0-conf DSProofs when `bump.tx` itself
+            // carries valid spend signatures attempting an unauthorized double-spend!
+            if !self.rbf_superseded.contains(&new_txid) {
+                let target_conflicts: Vec<(OutPoint, Hash32)> = conflicts
+                    .iter()
+                    .copied()
+                    .filter(|(_, orig)| failed_sig_old_ids.contains(orig))
+                    .collect();
+                self.maybe_record_checked_conflict_dsproofs(
+                    &target_conflicts,
+                    &bump.tx,
+                    &spent_utxos,
+                );
+            }
+            return Err(err);
         }
         Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
 
@@ -2059,6 +2202,7 @@ impl ChainState {
                 for op in &old.tx.inputs {
                     self.mempool_spent.remove(op);
                 }
+                self.record_rbf_superseded(*old_id);
             }
         }
         for vid in to_evict {
@@ -2110,11 +2254,19 @@ impl ChainState {
         if self.store.get_utxo(&proof.outpoint)?.is_none() {
             return Ok(false);
         }
-        // If we hold a mempool tx spending `outpoint`, verify `original_txid` matches (or ignore stale).
-        if let Some(&mem_txid) = self.mempool_spent.get(&proof.outpoint) {
-            if mem_txid == proof.conflicting_tx.txid() {
-                return Ok(false);
-            }
+        // Require a live mempool transaction spending `proof.outpoint` whose txid exactly matches
+        // `proof.original_txid`. Returning `Ok(false)` (not `Err`) avoids penalizing honest P2P
+        // peers for benign propagation races while blocking forged single-tx DSProofs.
+        let Some(&mem_txid) = self.mempool_spent.get(&proof.outpoint) else {
+            return Ok(false);
+        };
+        let conflicting_txid = proof.conflicting_tx.txid();
+        if mem_txid != proof.original_txid || mem_txid == conflicting_txid {
+            return Ok(false);
+        }
+        // Ignore stale pre-RBF ancestors that were legitimately superseded by an FSS-RBF fee bump.
+        if self.rbf_superseded.contains(&conflicting_txid) {
+            return Ok(false);
         }
         let next_height = self.height() + 1;
         let (_fee, spent) =
@@ -2122,7 +2274,7 @@ impl ChainState {
                 Ok(self.store.get_utxo(op)?)
             })?;
         Self::verify_tx_sigs(&proof.conflicting_tx, &spent)?;
-        Ok(self.record_dsproof(proof, false))
+        Ok(self.record_dsproof(proof, spent, false))
     }
 
     // -----------------------------------------------------------------------
@@ -2606,13 +2758,23 @@ impl ChainState {
             self.reorg_requeued_txs
                 .retain(|tx| mempool.contains_key(&tx.txid()));
         }
-        // Drop any 0-conf double-spend proofs whose outpoints are no longer live in the UTXO set.
+        // Drop any 0-conf double-spend proofs whose conflicting_tx inputs no longer resolve to the
+        // exact verified UTXOs (txid + output + coinbase maturity) — reorg-safe for positional OutPoints.
         if !self.dsproofs.is_empty() {
-            let store = &self.store;
-            self.dsproofs
-                .retain(|op, _| store.get_utxo(op).ok().flatten().is_some());
-            let proofs = &self.dsproofs;
-            self.dsproof_order.retain(|op| proofs.contains_key(op));
+            let keep_ops: HashSet<OutPoint> = self
+                .dsproofs
+                .iter()
+                .filter(|(_, stored)| {
+                    self.tx_inputs_match_recorded(
+                        &stored.proof.conflicting_tx.inputs,
+                        &stored.spent_utxos,
+                        next_height,
+                    )
+                })
+                .map(|(op, _)| *op)
+                .collect();
+            self.dsproofs.retain(|op, _| keep_ops.contains(op));
+            self.dsproof_order.retain(|op| keep_ops.contains(op));
         }
     }
 
