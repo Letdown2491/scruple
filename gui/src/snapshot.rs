@@ -153,7 +153,8 @@ pub fn summarize_mempool_for_wallet(
                 .iter()
                 .map(|o| o.amount)
                 .fold(0u64, u64::saturating_add);
-            summary.unconfirmed_in_grains = summary.unconfirmed_in_grains.saturating_add(my_out_sum);
+            summary.unconfirmed_in_grains =
+                summary.unconfirmed_in_grains.saturating_add(my_out_sum);
             if is_outgoing_ours {
                 summary.unconfirmed_change_grains =
                     summary.unconfirmed_change_grains.saturating_add(my_out_sum);
@@ -161,8 +162,9 @@ pub fn summarize_mempool_for_wallet(
                     summary.mempool_spent_outpoints.insert(inp.outpoint);
                 }
             } else {
-                summary.unconfirmed_received_grains =
-                    summary.unconfirmed_received_grains.saturating_add(my_out_sum);
+                summary.unconfirmed_received_grains = summary
+                    .unconfirmed_received_grains
+                    .saturating_add(my_out_sum);
             }
             summary.rows.push(row);
         }

@@ -31,7 +31,6 @@ partial*.json
 .env
 .env.*
 
-# Local scratch / internal notes & OS files
-REVIEW.md
+# OS files
 .DS_Store
 Thumbs.db

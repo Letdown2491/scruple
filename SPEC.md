@@ -357,7 +357,7 @@ Each network (`mainnet`, `testnet`, `devnet`) derives a deterministic, hardcoded
 
 ### 7.1 Genesis Commitment & Epoch-0 Seed Derivation
 
-Let `genesis_seed` be the ASCII network seed (`"scruple-mainnet-genesis-v1"` for Mainnet, `"scruple-testnet-genesis-v1"` for Testnet, `"scruple-devnet-genesis-v1"` for Devnet) and `genesis_timestamp` be the `u64` Unix timestamp (little-endian; `1796256000`):
+Let `genesis_seed` be the ASCII network seed (`"scruple-mainnet-genesis-v1"` for Mainnet, `"scruple-testnet-genesis-v1"` for Testnet, `"scruple-devnet-genesis-v1"` for Devnet) and `genesis_timestamp` be the `u64` Unix timestamp (little-endian; `1796421600` for Mainnet — `2026-12-04 22:00:00 UTC` / `2026-12-04 17:00:00 EST` — and `1796256000` for Testnet and Devnet):
 
 ```text
 genesis_preimage     = genesis_seed || genesis_timestamp (u64_le)

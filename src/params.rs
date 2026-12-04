@@ -129,7 +129,7 @@ impl NetworkParams {
                 // Compact target: 0x1e0fffff (~1,048,577 expected RandomX hashes, ~2^20)
                 initial_target_bits: 0x1e0f_ffff,
                 max_target_bits: 0x1f7f_ffff,
-                genesis_timestamp: 1_796_256_000, // 2026-12-03 00:00:00 UTC
+                genesis_timestamp: 1_796_421_600, // 2026-12-04 22:00:00 UTC (2026-12-04 17:00:00 EST)
                 genesis_seed: b"scruple-mainnet-genesis-v1",
                 p2p_magic: P2P_MAGIC,
                 default_p2p_port: 18333,
@@ -214,7 +214,9 @@ mod tests {
         );
         assert!(dev.default_dns_seeds.is_empty());
 
-        // Testnet consensus parameters.
+        // Mainnet & Testnet consensus genesis parameters.
+        assert_eq!(main.genesis_timestamp, 1_796_421_600);
+        assert_eq!(main.genesis_seed, b"scruple-mainnet-genesis-v1");
         assert_eq!(test.target_block_time_secs, 300);
         assert_eq!(test.coinbase_maturity, 6);
         assert_eq!(test.initial_target_bits, 0x1f0f_ffff);
