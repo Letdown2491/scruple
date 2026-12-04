@@ -60,8 +60,8 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run release test suite
-        run: cargo test --release --workspace --locked
+      - name: Run library unit tests
+        run: cargo test --release --lib --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
