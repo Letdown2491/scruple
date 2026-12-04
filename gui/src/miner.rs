@@ -96,8 +96,9 @@ pub fn prepare_mining_payout(
     let aw = guard
         .as_mut()
         .ok_or_else(|| "Open or unlock a wallet before mining.".to_string())?;
-    let (rec, derived) =
-        resolve_unused_mining_address(&mut aw.wallet, |h| is_addr_used_on_node(ctx, known_used, h))?;
+    let (rec, derived) = resolve_unused_mining_address(&mut aw.wallet, |h| {
+        is_addr_used_on_node(ctx, known_used, h)
+    })?;
     if derived {
         aw.save_locked()?;
     }
@@ -120,12 +121,10 @@ pub fn on_mined_block_accepted(
     let aw = guard
         .as_mut()
         .ok_or_else(|| "Wallet closed while rotating mining payout address.".to_string())?;
-    let next_rec = rotate_mining_address_after_block(
-        &mut aw.wallet,
-        mined_addr,
-        mined_height,
-        |h| is_addr_used_on_node(ctx, known_used, h),
-    )?;
+    let next_rec =
+        rotate_mining_address_after_block(&mut aw.wallet, mined_addr, mined_height, |h| {
+            is_addr_used_on_node(ctx, known_used, h)
+        })?;
     aw.save_locked()?;
     let next_hash = next_rec.addr_hash().map_err(|e| e.to_string())?;
     Ok((next_rec.index, next_rec.address.clone(), next_hash))
@@ -284,7 +283,9 @@ pub fn spawn_continuous_miner(
                             wallet_dirty.store(true, Ordering::Release);
                             miner_ctrl.push_event(
                                 true,
-                                format!("Mined block #{accepted_h}, but payout rotation failed: {e}"),
+                                format!(
+                                    "Mined block #{accepted_h}, but payout rotation failed: {e}"
+                                ),
                             );
                             miner_ctrl.running.store(false, Ordering::SeqCst);
                             break;
@@ -424,7 +425,9 @@ pub fn spawn_single_block_miner(
                         Err(e) => {
                             miner_ctrl.push_event(
                                 true,
-                                format!("Mined block #{accepted_h}, but payout rotation failed: {e}"),
+                                format!(
+                                    "Mined block #{accepted_h}, but payout rotation failed: {e}"
+                                ),
                             );
                         }
                     }
@@ -525,7 +528,11 @@ mod tests {
 
         assert_eq!(expected_payouts[0], addr0);
         let uniq: HashSet<&String> = expected_payouts.iter().collect();
-        assert_eq!(uniq.len(), 3, "every mined block must use a distinct receive address");
+        assert_eq!(
+            uniq.len(),
+            3,
+            "every mined block must use a distinct receive address"
+        );
 
         // Verify on-chain coinbase outputs match indices 0, 2, 4.
         {
@@ -565,9 +572,18 @@ mod tests {
         // Verify persistence on disk: drop ActiveWallet, reopen from disk, verify labels & index 6.
         *active_wallet.lock().unwrap() = None;
         let (reloaded, _, lock2) = open_wallet_locked(&path, None).unwrap();
-        assert_eq!(reloaded.get_label(&expected_payouts[0]), Some("Mined block #1"));
-        assert_eq!(reloaded.get_label(&expected_payouts[1]), Some("Mined block #2"));
-        assert_eq!(reloaded.get_label(&expected_payouts[2]), Some("Mined block #3"));
+        assert_eq!(
+            reloaded.get_label(&expected_payouts[0]),
+            Some("Mined block #1")
+        );
+        assert_eq!(
+            reloaded.get_label(&expected_payouts[1]),
+            Some("Mined block #2")
+        );
+        assert_eq!(
+            reloaded.get_label(&expected_payouts[2]),
+            Some("Mined block #3")
+        );
         assert!(reloaded.keys.iter().any(|k| k.index == Some(6)));
         drop(lock2);
 

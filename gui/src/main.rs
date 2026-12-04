@@ -115,7 +115,9 @@ pub(crate) fn fmt_xsl(grains: u64) -> String {
     if frac == 0 {
         format!("{whole}.00")
     } else {
-        format!("{whole}.{frac:08}").trim_end_matches('0').to_string()
+        format!("{whole}.{frac:08}")
+            .trim_end_matches('0')
+            .to_string()
     }
 }
 
@@ -156,7 +158,10 @@ pub(crate) fn parse_scruples(input: &str) -> Result<u64, String> {
     };
     let mut frac: u64 = 0;
     for i in 0..8 {
-        let digit = frac_part.as_bytes().get(i).map_or(0, |b| u64::from(b - b'0'));
+        let digit = frac_part
+            .as_bytes()
+            .get(i)
+            .map_or(0, |b| u64::from(b - b'0'));
         frac = frac * 10 + digit;
     }
     whole
@@ -194,7 +199,11 @@ pub(crate) fn fmt_time(secs: u64) -> String {
     use chrono::{Local, TimeZone, Utc};
     Utc.timestamp_opt(secs as i64, 0)
         .single()
-        .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
         .unwrap_or_else(|| "—".into())
 }
 
@@ -208,7 +217,12 @@ fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("failed to replace RPC cookie {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "failed to replace RPC cookie {}: {e}",
+                path.display()
+            ))
+        }
     }
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -631,8 +645,10 @@ impl ScrupleApp {
         }
         self.stop_and_join_miners();
         self.save_active_wallet();
-        match wallet_store::open_wallet_locked(&info.path, passphrase.as_deref().map(String::as_str))
-        {
+        match wallet_store::open_wallet_locked(
+            &info.path,
+            passphrase.as_deref().map(String::as_str),
+        ) {
             Ok((wallet, encrypted, lock)) => {
                 self.set_active_wallet(ActiveWallet {
                     name: info.name.clone(),
@@ -1023,9 +1039,9 @@ impl ScrupleApp {
                             Err(e) => Err(e),
                         }
                     }
-                    Err(_) => Err(
-                        "Node is busy validating blocks; try sending again in a moment.".into(),
-                    ),
+                    Err(_) => {
+                        Err("Node is busy validating blocks; try sending again in a moment.".into())
+                    }
                 },
                 None => Err("Open or unlock a wallet before sending.".into()),
             }
@@ -1165,7 +1181,8 @@ impl ScrupleApp {
             if self.hashrate_history.len() >= HASHRATE_HISTORY_CAP {
                 self.hashrate_history.pop_front();
             }
-            self.hashrate_history.push_back(if active { hps } else { 0 });
+            self.hashrate_history
+                .push_back(if active { hps } else { 0 });
         }
     }
 }
@@ -1633,10 +1650,8 @@ mod tests {
                 peers_file: None,
             },
         );
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "scruple_gui_unified_send_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple_gui_unified_send_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let tmp_wallet = tmp_dir.join("test.json");
         let lock = WalletFileLock::acquire(&tmp_wallet).expect("acquire test lock");
@@ -1720,10 +1735,8 @@ mod tests {
                 peers_file: None,
             },
         );
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "scruple_gui_recv_prev_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple_gui_recv_prev_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let (mut wallet, _, path, lock) =
             wallet_store::create_wallet_locked(&tmp_dir, "hd", None).unwrap();

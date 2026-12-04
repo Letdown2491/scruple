@@ -995,7 +995,10 @@ fn multisig_cli_end_to_end_smoke_test() {
         String::from_utf8_lossy(&sign1.stderr)
     );
     let sign1_stdout = String::from_utf8_lossy(&sign1.stdout);
-    assert!(sign1_stdout.contains("1 new signature(s)"), "{sign1_stdout}");
+    assert!(
+        sign1_stdout.contains("1 new signature(s)"),
+        "{sign1_stdout}"
+    );
     assert!(sign1_stdout.contains("1/2"), "{sign1_stdout}");
 
     // Finalizing with only 1-of-2 signatures MUST fail.
@@ -1020,7 +1023,10 @@ fn multisig_cli_end_to_end_smoke_test() {
         String::from_utf8_lossy(&sign2.stderr)
     );
     let sign2_stdout = String::from_utf8_lossy(&sign2.stdout);
-    assert!(sign2_stdout.contains("1 new signature(s)"), "{sign2_stdout}");
+    assert!(
+        sign2_stdout.contains("1 new signature(s)"),
+        "{sign2_stdout}"
+    );
     assert!(sign2_stdout.contains("2/2"), "{sign2_stdout}");
 
     // 8. Finalize & broadcast via `scruple multisig finalize --broadcast`.
@@ -1053,7 +1059,9 @@ fn multisig_cli_end_to_end_smoke_test() {
         .lock()
         .unwrap()
         .utxos_for_addresses(&[recipient_hash]);
-    assert!(recip_utxos.iter().any(|(_, u)| u.output.amount == 40_000_000));
+    assert!(recip_utxos
+        .iter()
+        .any(|(_, u)| u.output.amount == 40_000_000));
 
     let vault_utxos_after = ctx.chain.lock().unwrap().utxos_for_addresses(&[vault_hash]);
     // Block 1 coinbase spent (59,900,000 change back to vault) + untouched Block 2 & Block 3 coinbases!

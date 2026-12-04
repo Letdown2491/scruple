@@ -206,11 +206,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Minimal std-only RFC 4648 base64 decoder for HTTP Basic Auth headers.
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if clean.len() % 4 != 0 {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -226,7 +223,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
     let total_chunks = clean.len() / 4;
     let mut out = Vec::with_capacity(total_chunks * 3);
-    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == total_chunks;
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
@@ -582,7 +579,9 @@ fn parse_http_headers<R: BufRead>(
 ) -> Result<(Option<String>, Option<String>, usize), HttpParseError> {
     let request_line = read_line_bounded(reader, MAX_RPC_HEADER_LINE_LEN, deadline)?;
     if request_line.is_empty() || !request_line.ends_with('\n') {
-        return Err(HttpParseError::BadRequest("malformed or incomplete HTTP request line"));
+        return Err(HttpParseError::BadRequest(
+            "malformed or incomplete HTTP request line",
+        ));
     }
     let mut parts = request_line.split_whitespace();
     let method = parts
@@ -623,7 +622,9 @@ fn parse_http_headers<R: BufRead>(
         let val = v.trim();
         if key.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
-                return Err(HttpParseError::BadRequest("duplicate Content-Length header"));
+                return Err(HttpParseError::BadRequest(
+                    "duplicate Content-Length header",
+                ));
             }
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(HttpParseError::BadRequest("invalid Content-Length"));
@@ -780,7 +781,11 @@ fn build_address_history(
     }
 
     if mempool_entries.len() >= target_len {
-        return Ok(mempool_entries.into_iter().skip(offset).take(limit).collect());
+        return Ok(mempool_entries
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect());
     }
 
     // 2. Scan confirmed blocks newest-to-oldest using BlockUndo prevouts, verifying tip_hash
@@ -803,7 +808,8 @@ fn build_address_history(
                 .saturating_sub(ADDRESS_HISTORY_LOCK_BATCH - 1)
                 .max(min_h);
 
-            let batch: Option<Vec<(u64, Block, HashMap<OutPoint, Output>)>> = {
+            type HistoryBlockBatch = Vec<(u64, Block, HashMap<OutPoint, Output>)>;
+            let batch: Option<HistoryBlockBatch> = {
                 let c = ctx.chain.lock().unwrap();
                 if c.tip_hash() != tip_hash {
                     None
@@ -973,8 +979,7 @@ fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash3
         let s = item
             .as_str()
             .ok_or_else(|| "'addr_hashes' entries must be hex strings".to_string())?;
-        let raw = hex::decode(s)
-            .map_err(|e| format!("invalid hex in 'addr_hashes': {e}"))?;
+        let raw = hex::decode(s).map_err(|e| format!("invalid hex in 'addr_hashes': {e}"))?;
         let hash: Hash32 = raw
             .try_into()
             .map_err(|_| "'addr_hashes' entries must be 32 bytes (64 hex chars)".to_string())?;
@@ -1091,10 +1096,7 @@ fn dispatch_rpc(
             let ban_count = ctx.ban_count();
             let c = ctx.chain.lock().unwrap();
             let bits = c.next_target_bits();
-            let genesis_hash = c
-                .hash_at_height(0)
-                .map(hex::encode)
-                .unwrap_or_default();
+            let genesis_hash = c.hash_at_height(0).map(hex::encode).unwrap_or_default();
             let info = ChainInfo {
                 height: c.height(),
                 header_height: c.header_height(),
@@ -1380,10 +1382,7 @@ fn dispatch_rpc(
                 };
                 match c.get_block(&hash) {
                     Some(b) => {
-                        let bh = b
-                            .transactions
-                            .first()
-                            .and_then(|t| t.coinbase_height);
+                        let bh = b.transactions.first().and_then(|t| t.coinbase_height);
                         (b, bh)
                     }
                     None => return err_resp(format!("block not found for hash {hhex}")),
@@ -1509,9 +1508,7 @@ fn dispatch_rpc(
                 },
             };
             if tx_hex.len() > MAX_TX_SIZE * 2 {
-                return err_resp(format!(
-                    "tx_hex exceeds MAX_TX_SIZE ({MAX_TX_SIZE} bytes)"
-                ));
+                return err_resp(format!("tx_hex exceeds MAX_TX_SIZE ({MAX_TX_SIZE} bytes)"));
             }
             let raw = match hex::decode(tx_hex) {
                 Ok(b) => b,
@@ -1789,8 +1786,7 @@ pub fn call_rpc_with_timeout(
         TcpStream::connect_timeout(&sock, Duration::from_secs(5))
             .map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
     } else {
-        TcpStream::connect(addr)
-            .map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+        TcpStream::connect(addr).map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
     };
 
     stream
@@ -1820,9 +1816,7 @@ pub fn call_rpc_with_timeout(
     stream.flush().map_err(|e| e.to_string())?;
 
     let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| e.to_string())?;
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
     let (headers, json_body) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response".to_string())?;
@@ -2167,9 +2161,7 @@ where
                                     break;
                                 }
                                 if next_addr != current_reward_address {
-                                    eprintln!(
-                                        "[miner] rotated next payout address -> {next_addr}"
-                                    );
+                                    eprintln!("[miner] rotated next payout address -> {next_addr}");
                                 }
                                 current_reward_address = next_addr;
                             }
@@ -2297,8 +2289,7 @@ mod tests {
         assert!(err.contains("unauthorized"), "unexpected error: {err}");
 
         // Valid X-Scruple-Cookie -> accepted!
-        let info_val =
-            call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap();
+        let info_val = call_rpc(&addr_str, "info", serde_json::json!({}), Some(&cookie)).unwrap();
         let info: ChainInfo = serde_json::from_value(info_val).unwrap();
         assert_eq!(info.height, 0);
         assert_eq!(info.ban_count, 0);
@@ -2519,8 +2510,8 @@ mod tests {
         assert_eq!(empty.as_array().unwrap().len(), 0);
 
         // Omitting addr_hashes (or passing null) must error instead of dumping the full UTXO set (M-4).
-        let missing_err = call_rpc(&addr_str, "utxos", serde_json::json!({}), Some(&cookie))
-            .unwrap_err();
+        let missing_err =
+            call_rpc(&addr_str, "utxos", serde_json::json!({}), Some(&cookie)).unwrap_err();
         assert!(missing_err.contains("addr_hashes"), "err={missing_err}");
         let null_err = call_rpc(
             &addr_str,
@@ -2597,7 +2588,8 @@ mod tests {
         for _ in 0..3 {
             chain.mine_one_block(alice_hash, &mut pow).unwrap();
         }
-        let b1_cb_txid_hex = hex::encode(chain.get_block_by_height(1).unwrap().transactions[0].txid());
+        let b1_cb_txid_hex =
+            hex::encode(chain.get_block_by_height(1).unwrap().transactions[0].txid());
 
         let mut utxos = chain.utxos_for_addresses(&[alice_hash]);
         utxos.sort_by_key(|(op, _)| *op);

@@ -25,12 +25,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use scruple::chain::ChainState;
 use scruple::crypto::{format_address, format_address_bech32m, sign_message};
 use scruple::p2p::{
-    decode_headers, decode_peers, encode_get_headers, encode_headers, encode_hello,
-    encode_peers, read_frame_with_magic, start_p2p_with_addr, write_frame_with_magic,
-    DandelionConfig, NodeContext, BAN_THRESHOLD, MAX_DSPROOF_LEN, MAX_HEADERS_PER_MSG,
-    MAX_LOCATOR_HASHES, MAX_PEERS_PER_MSG, MAX_TX_BUMP_LEN, MSG_BLOCK, MSG_DSPROOF, MSG_GET_BLOCK,
-    MSG_GET_HEADERS, MSG_GET_PEERS, MSG_HEADERS, MSG_HELLO, MSG_PEERS, MSG_PING, MSG_PONG,
-    MSG_TX_BUMP, MSG_TX_FLUFF, MSG_TX_STEM, SCORE_MALFORMED_PAYLOAD, SCORE_PRE_HELLO_MSG,
+    decode_headers, decode_peers, encode_get_headers, encode_headers, encode_hello, encode_peers,
+    read_frame_with_magic, start_p2p_with_addr, write_frame_with_magic, DandelionConfig,
+    NodeContext, BAN_THRESHOLD, MAX_DSPROOF_LEN, MAX_HEADERS_PER_MSG, MAX_LOCATOR_HASHES,
+    MAX_PEERS_PER_MSG, MAX_TX_BUMP_LEN, MSG_BLOCK, MSG_DSPROOF, MSG_GET_BLOCK, MSG_GET_HEADERS,
+    MSG_GET_PEERS, MSG_HEADERS, MSG_HELLO, MSG_PEERS, MSG_PING, MSG_PONG, MSG_TX_BUMP,
+    MSG_TX_FLUFF, MSG_TX_STEM, SCORE_MALFORMED_PAYLOAD, SCORE_PRE_HELLO_MSG,
 };
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
@@ -90,8 +90,7 @@ fn sorted_utxos(chain: &ChainState, addr: [u8; 32]) -> Vec<(OutPoint, Utxo)> {
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -127,8 +126,13 @@ fn connect_and_handshake(
     s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
     let (k, _) = read_frame_with_magic(&mut s, magic).expect("server HELLO");
     assert_eq!(k, MSG_HELLO);
-    write_frame_with_magic(&mut s, magic, MSG_HELLO, &encode_hello(height, tip, advertised))
-        .expect("send client HELLO");
+    write_frame_with_magic(
+        &mut s,
+        magic,
+        MSG_HELLO,
+        &encode_hello(height, tip, advertised),
+    )
+    .expect("send client HELLO");
     s
 }
 
@@ -190,12 +194,24 @@ fn btc_p2p_invalid_messages_unknown_kinds_and_malformed_payloads() {
             MSG_GET_HEADERS,
             ((MAX_LOCATOR_HASHES + 1) as u16).to_le_bytes().to_vec(),
         ),
-        ("GET_HEADERS trailing byte", MSG_GET_HEADERS, vec![0, 0, 0xaa]),
+        (
+            "GET_HEADERS trailing byte",
+            MSG_GET_HEADERS,
+            vec![0, 0, 0xaa],
+        ),
         ("GET_BLOCK 31 bytes", MSG_GET_BLOCK, vec![0u8; 31]),
         ("GET_BLOCK 33 bytes", MSG_GET_BLOCK, vec![0u8; 33]),
-        ("BLOCK garbage bytes", MSG_BLOCK, vec![0xde, 0xad, 0xbe, 0xef]),
+        (
+            "BLOCK garbage bytes",
+            MSG_BLOCK,
+            vec![0xde, 0xad, 0xbe, 0xef],
+        ),
         ("TX_FLUFF garbage bytes", MSG_TX_FLUFF, vec![0xff, 0xfe]),
-        ("TX_STEM > MAX_TX_SIZE", MSG_TX_STEM, vec![0u8; MAX_TX_SIZE + 1]),
+        (
+            "TX_STEM > MAX_TX_SIZE",
+            MSG_TX_STEM,
+            vec![0u8; MAX_TX_SIZE + 1],
+        ),
         ("TX_BUMP garbage bytes", MSG_TX_BUMP, vec![0x01, 0x02]),
         (
             "TX_BUMP > MAX_TX_BUMP_LEN",
@@ -231,7 +247,10 @@ fn btc_p2p_invalid_messages_unknown_kinds_and_malformed_payloads() {
             "case '{label}' expected score {}",
             SCORE_MALFORMED_PAYLOAD
         );
-        assert!(!ctx.is_banned(lo), "case '{label}' must not ban on 1st 50-pt offense");
+        assert!(
+            !ctx.is_banned(lo),
+            "case '{label}' must not ban on 1st 50-pt offense"
+        );
 
         // Second offense pushes score to 100 -> instant ban.
         write_frame_with_magic(&mut s, magic, kind, &payload).unwrap();
@@ -376,7 +395,10 @@ fn btc_p2p_handshake_edge_cases_duplicate_hello_bad_hello_and_mid_session_bad_ma
         let _ = ping_fence(&mut s, magic, 2);
 
         let infos2 = ctx.peer_infos();
-        assert_eq!(infos2[0].best_height, 5, "duplicate HELLO must not overwrite best_height");
+        assert_eq!(
+            infos2[0].best_height, 5,
+            "duplicate HELLO must not overwrite best_height"
+        );
         assert_eq!(
             infos2[0].advertised_addr.as_deref(),
             Some("127.0.0.1:28901"),
@@ -632,7 +654,7 @@ fn btc_p2p_invalid_block_and_header_consensus_variants_ban_or_warn() {
             header: BlockHeader {
                 version: BLOCK_VERSION,
                 prev_hash: gen,
-                merkle_root: Block::compute_merkle_root(&[cb.clone()]),
+                merkle_root: Block::compute_merkle_root(std::slice::from_ref(&cb)),
                 timestamp: now_unix_secs() + MAX_FUTURE_BLOCK_TIME + 300,
                 target_bits: bits,
                 nonce: 0,
@@ -690,7 +712,7 @@ fn btc_p2p_unsolicited_orphan_block_flood_bounded_and_triggers_headers_sync() {
             header: BlockHeader {
                 version: BLOCK_VERSION,
                 prev_hash: fake_prev,
-                merkle_root: Block::compute_merkle_root(&[cb.clone()]),
+                merkle_root: Block::compute_merkle_root(std::slice::from_ref(&cb)),
                 timestamp: now_unix_secs(),
                 target_bits: params.initial_target_bits,
                 nonce: i,
@@ -718,7 +740,8 @@ fn btc_p2p_pending_blocks_fifo_cap_bounded_during_out_of_order_flood() {
     let mut params = NetworkParams::for_network(Network::Devnet);
     params.initial_target_bits = 0x207f_ffff;
     params.max_target_bits = 0x207f_ffff;
-    params.genesis_timestamp = now_unix_secs().saturating_sub(68 * params.target_block_time_secs + 600);
+    params.genesis_timestamp =
+        now_unix_secs().saturating_sub(68 * params.target_block_time_secs + 600);
     let magic = params.p2p_magic;
     let mut pow = RandomXEngine::new();
 
@@ -809,10 +832,7 @@ fn btc_p2p_get_peers_get_headers_rate_limits_and_per_session_gossip_cap() {
     let _ = ping_fence(&mut s, magic, 601);
 
     let known = ctx.peer_list();
-    let learned_from_gossip = known
-        .iter()
-        .filter(|a| a.starts_with("198.51."))
-        .count();
+    let learned_from_gossip = known.iter().filter(|a| a.starts_with("198.51.")).count();
     assert_eq!(
         learned_from_gossip,
         MAX_PEERS_PER_MSG * 2,
@@ -871,7 +891,12 @@ fn btc_p2p_tx_relay_benign_rejections_vs_malicious_consensus_violations() {
     let immature_utxo = u[2].clone();
 
     let valid_tx = alice
-        .build_and_sign_tx(&[mature_utxo.clone()], bob_hash, 40_000_000, 100_000)
+        .build_and_sign_tx(
+            std::slice::from_ref(&mature_utxo),
+            bob_hash,
+            40_000_000,
+            100_000,
+        )
         .unwrap();
 
     // Benign #1: immature coinbase spend (validly signed).
@@ -1064,7 +1089,10 @@ fn btc_p2p_ibd_stalled_peer_disconnect_failover_to_healthy_peer() {
             Err(_) => break,
         }
     }
-    assert_eq!(requested, 5, "B should have 5 in-flight blocks requested from stalled peer");
+    assert_eq!(
+        requested, 5,
+        "B should have 5 in-flight blocks requested from stalled peer"
+    );
     assert_eq!(ctx_b.chain.lock().unwrap().header_height(), 5);
     assert_eq!(ctx_b.chain.lock().unwrap().height(), 0);
 
@@ -1142,7 +1170,12 @@ fn btc_p2p_three_node_live_reorg_propagation_and_tx_resurrection() {
     }));
 
     // Node A puts tx_keep in mempool, mines block 4A, and broadcasts live -> B and C accept 4A.
-    ctx_a.chain.lock().unwrap().add_to_mempool(tx_keep.clone()).unwrap();
+    ctx_a
+        .chain
+        .lock()
+        .unwrap()
+        .add_to_mempool(tx_keep.clone())
+        .unwrap();
     let blk_4a = {
         let (mut tpl, seed, _) = ctx_a
             .chain
@@ -1239,7 +1272,7 @@ fn btc_p2p_live_fss_rbf_bump_and_legitimate_dsproof_relay() {
 
     // 1. Legitimate DSProof relay: submit honest tx1 via fast_fluff on A -> reaches B.
     let tx1 = alice
-        .build_and_sign_tx(&[u0.clone()], bob_hash, 40_000_000, 100_000)
+        .build_and_sign_tx(std::slice::from_ref(&u0), bob_hash, 40_000_000, 100_000)
         .unwrap();
     let tx1_id = tx1.txid();
     let tx1_hex_id = hex::encode(tx1_id);
@@ -1280,14 +1313,19 @@ fn btc_p2p_live_fss_rbf_bump_and_legitimate_dsproof_relay() {
     )
     .unwrap();
     assert_eq!(gt_b["double_spend_detected"], true);
-    let dsp_b = call_rpc(&rpc_b.to_string(), "dsproofs", serde_json::json!({}), Some(&cookie_b))
-        .unwrap();
+    let dsp_b = call_rpc(
+        &rpc_b.to_string(),
+        "dsproofs",
+        serde_json::json!({}),
+        Some(&cookie_b),
+    )
+    .unwrap();
     assert_eq!(dsp_b.as_array().unwrap().len(), 1);
 
     // 2. Ownership-Proven FSS-RBF (`bump_tx` RPC -> `MSG_TX_BUMP` relay to B):
     //    Spend u1 to Bob (40M) + change to Alice (59.9M), fee=100k.
     let tx2 = alice
-        .build_and_sign_tx(&[u1.clone()], bob_hash, 40_000_000, 100_000)
+        .build_and_sign_tx(std::slice::from_ref(&u1), bob_hash, 40_000_000, 100_000)
         .unwrap();
     let tx2_id = tx2.txid();
     // Identify Alice's change key from tx2's outputs.
@@ -1475,8 +1513,14 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
     //    raw cookie Basic (200), user:cookie Basic (200), valid X-Scruple-Cookie + bad Basic (200).
     let body = r#"{"method":"ban_list","params":{}}"#;
     let auth_cases = vec![
-        (format!("Authorization: Bearer {cookie}\r\n"), "HTTP/1.1 401"),
-        ("Authorization: Basic !!!not-base64!!!\r\n".to_string(), "HTTP/1.1 401"),
+        (
+            format!("Authorization: Bearer {cookie}\r\n"),
+            "HTTP/1.1 401",
+        ),
+        (
+            "Authorization: Basic !!!not-base64!!!\r\n".to_string(),
+            "HTTP/1.1 401",
+        ),
         (
             format!(
                 "Authorization: Basic {}\r\n",
@@ -1485,7 +1529,10 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
             "HTTP/1.1 401",
         ),
         (
-            format!("Authorization: Basic {}\r\n", encode_base64(cookie.as_bytes())),
+            format!(
+                "Authorization: Basic {}\r\n",
+                encode_base64(cookie.as_bytes())
+            ),
             "HTTP/1.1 200 OK",
         ),
         (
@@ -1513,9 +1560,8 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
     }
 
     // 10. Invalid JSON body, non-object params, and unknown RPC method -> ok:false.
-    let bad_json_req = format!(
-        "POST / HTTP/1.1\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 5\r\n\r\n{{bad!"
-    );
+    let bad_json_req =
+        format!("POST / HTTP/1.1\r\nX-Scruple-Cookie: {cookie}\r\nContent-Length: 5\r\n\r\n{{bad!");
     let bad_json_resp = send_raw_http(rpc_addr, bad_json_req.as_bytes());
     assert!(bad_json_resp.contains("\"ok\":false") && bad_json_resp.contains("invalid RPC JSON"));
 
@@ -1527,8 +1573,13 @@ fn btc_rpc_http_framing_adversarial_and_auth_variants() {
         let err = call_rpc(&addr_str, "info", bad_params, Some(&cookie)).unwrap_err();
         assert!(err.contains("JSON object"), "err={err}");
     }
-    let unk = call_rpc(&addr_str, "nonexistent_method", serde_json::json!({}), Some(&cookie))
-        .unwrap_err();
+    let unk = call_rpc(
+        &addr_str,
+        "nonexistent_method",
+        serde_json::json!({}),
+        Some(&cookie),
+    )
+    .unwrap_err();
     assert!(unk.contains("unknown RPC method"), "err={unk}");
 
     ctx.shutdown();
@@ -1575,9 +1626,9 @@ fn btc_rpc_rawtransaction_blockchain_and_net_adversarial_params() {
     for bad in [
         serde_json::json!({}),
         serde_json::json!({ "tx_hex": 123 }),
-        serde_json::json!({ "tx_hex": "abc" }),               // odd hex length
-        serde_json::json!({ "tx_hex": "zzzz" }),              // non-hex
-        serde_json::json!({ "tx_hex": "deadbeef" }),          // garbage tx bytes
+        serde_json::json!({ "tx_hex": "abc" }), // odd hex length
+        serde_json::json!({ "tx_hex": "zzzz" }), // non-hex
+        serde_json::json!({ "tx_hex": "deadbeef" }), // garbage tx bytes
         serde_json::json!({ "tx_hex": hex::encode(&trailing_tx) }), // trailing byte
         serde_json::json!({ "tx_hex": "aa".repeat(MAX_TX_SIZE + 1) }), // oversized
         serde_json::json!({ "tx_hex": hex::encode(&valid_tx_bytes), "fast_fluff": "yes" }),
@@ -1639,7 +1690,13 @@ fn btc_rpc_rawtransaction_blockchain_and_net_adversarial_params() {
     assert!(pruned_err.contains("pruned"), "err={pruned_err}");
 
     // 4. seen_addresses adversarial & valid cases.
-    assert!(call_rpc(&addr_str, "seen_addresses", serde_json::json!({}), Some(&cookie)).is_err());
+    assert!(call_rpc(
+        &addr_str,
+        "seen_addresses",
+        serde_json::json!({}),
+        Some(&cookie)
+    )
+    .is_err());
     assert!(call_rpc(
         &addr_str,
         "seen_addresses",
@@ -1731,7 +1788,8 @@ fn btc_rpc_getblocktemplate_submitblock_side_branch_and_mine_edge_cases() {
     )
     .unwrap();
     let ms_hash = ms_desc.addr_hash().unwrap();
-    let dev_bech32m_v1 = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x42; 32]);
+    let dev_bech32m_v1 =
+        format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x42; 32]);
     let legacy_v2 = format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &ms_hash);
 
     let ctx = NodeContext::new(
@@ -1771,8 +1829,12 @@ fn btc_rpc_getblocktemplate_submitblock_side_branch_and_mine_edge_cases() {
         Some(&cookie),
     )
     .unwrap();
-    let blk_v1 = Block::from_bytes(&hex::decode(tpl_v1["block_hex"].as_str().unwrap()).unwrap()).unwrap();
-    assert_eq!(blk_v1.transactions[0].outputs[0].addr_version, ADDR_VERSION_SQISIGN_L1);
+    let blk_v1 =
+        Block::from_bytes(&hex::decode(tpl_v1["block_hex"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        blk_v1.transactions[0].outputs[0].addr_version,
+        ADDR_VERSION_SQISIGN_L1
+    );
     assert_eq!(blk_v1.transactions[0].outputs[0].addr_hash, [0x42; 32]);
 
     let tpl_v2 = call_rpc(
@@ -1782,7 +1844,8 @@ fn btc_rpc_getblocktemplate_submitblock_side_branch_and_mine_edge_cases() {
         Some(&cookie),
     )
     .unwrap();
-    let blk_v2 = Block::from_bytes(&hex::decode(tpl_v2["block_hex"].as_str().unwrap()).unwrap()).unwrap();
+    let blk_v2 =
+        Block::from_bytes(&hex::decode(tpl_v2["block_hex"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(
         blk_v2.transactions[0].outputs[0].addr_version,
         ADDR_VERSION_MULTISIG_SQISIGN_L1
@@ -1944,8 +2007,13 @@ fn btc_rpc_concurrent_requests_and_connection_cap_503() {
                     assert_eq!(h["tip_height"], 3);
                 }
                 2 => {
-                    let b = call_rpc(&a, "get_block", serde_json::json!({ "height": 2 }), Some(&c))
-                        .unwrap();
+                    let b = call_rpc(
+                        &a,
+                        "get_block",
+                        serde_json::json!({ "height": 2 }),
+                        Some(&c),
+                    )
+                    .unwrap();
                     assert_eq!(b["height"], 2);
                 }
                 _ => {
@@ -1986,7 +2054,10 @@ fn btc_rpc_concurrent_requests_and_connection_cap_503() {
         }
         thread::sleep(Duration::from_millis(30));
     }
-    assert!(saw_503, "expected HTTP 503 when MAX_CONCURRENT_RPC_CONNS is reached");
+    assert!(
+        saw_503,
+        "expected HTTP 503 when MAX_CONCURRENT_RPC_CONNS is reached"
+    );
 
     // Release all 64 holders -> RPC recovers immediately to 200 OK!
     drop(holders);
@@ -2047,9 +2118,9 @@ fn bug_repro_forged_dsproof_spoofs_double_spend_on_unrelated_victim_tx() {
         .build_and_sign_tx(&[mallory_u[0].clone()], [0xee; 32], 30_000_000, 100_000)
         .unwrap();
     let forged_proof = DoubleSpendProof {
-        outpoint: mallory_u[0].0,     // Mallory's outpoint (NOT even in mempool!)
-        original_txid: victim_txid,   // Completely unrelated victim txid!
-        conflicting_tx: mallory_tx,   // Validly signed tx spending Mallory's UTXO
+        outpoint: mallory_u[0].0,   // Mallory's outpoint (NOT even in mempool!)
+        original_txid: victim_txid, // Completely unrelated victim txid!
+        conflicting_tx: mallory_tx, // Validly signed tx spending Mallory's UTXO
     };
 
     let ctx_a = NodeContext::new(chain_a, "127.0.0.1:0".into(), vec![]);
@@ -2116,11 +2187,7 @@ fn bug_repro_ipv4_mapped_ipv6_bypasses_ban_enforcement() {
     let v4_lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let v6_mapped_lo = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
 
-    let ctx = NodeContext::new(
-        ChainState::new_in_memory(params),
-        "[::]:0".into(),
-        vec![],
-    );
+    let ctx = NodeContext::new(ChainState::new_in_memory(params), "[::]:0".into(), vec![]);
     ctx.record_misbehavior(v4_lo, BAN_THRESHOLD, "test ipv4 ban");
     assert!(ctx.is_banned(v4_lo));
 

@@ -67,9 +67,7 @@ impl FeeRatePresets {
         let p90 = percentile(&rates, 0.90);
 
         let normal = (p50.ceil() as u64).max(min);
-        let priority = (p90.ceil() as u64)
-            .max(normal.saturating_add(1))
-            .max(min);
+        let priority = (p90.ceil() as u64).max(normal.saturating_add(1)).max(min);
 
         Self {
             min,

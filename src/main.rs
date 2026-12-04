@@ -10,9 +10,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState};
-use scruple::crypto::{
-    format_address_bech32m, parse_address, parse_address_for_network, Hash32,
-};
+use scruple::crypto::{format_address_bech32m, parse_address, parse_address_for_network, Hash32};
 use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
@@ -488,7 +486,9 @@ fn parse_scruples(input: &str) -> Result<u64, String> {
     let s = input.trim();
     let (int_part, frac_part) = s.split_once('.').unwrap_or((s, ""));
     let all_digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
-    if (int_part.is_empty() && frac_part.is_empty()) || !all_digits(int_part) || !all_digits(frac_part)
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !all_digits(int_part)
+        || !all_digits(frac_part)
     {
         return Err(format!(
             "invalid amount {input:?}: expected a plain decimal XSL value like 0.5"
@@ -507,7 +507,10 @@ fn parse_scruples(input: &str) -> Result<u64, String> {
     };
     let mut frac: u64 = 0;
     for i in 0..8 {
-        let digit = frac_part.as_bytes().get(i).map_or(0, |b| u64::from(b - b'0'));
+        let digit = frac_part
+            .as_bytes()
+            .get(i)
+            .map_or(0, |b| u64::from(b - b'0'));
         frac = frac * 10 + digit;
     }
     whole
@@ -541,17 +544,15 @@ impl PendingMultisigStore {
         }
         let data = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        serde_json::from_str(&data)
-            .map_err(|e| format!("failed to parse {}: {e}", path.display()))
+        serde_json::from_str(&data).map_err(|e| format!("failed to parse {}: {e}", path.display()))
     }
 
     fn save(&self, data_dir: &Path) -> Result<(), String> {
         let path = data_dir.join(PENDING_MULTISIG_FILENAME);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!("failed to create directory {}: {e}", parent.display())
-                })?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
             }
         }
         let json = serde_json::to_vec_pretty(self)
@@ -616,10 +617,7 @@ impl PendingMultisigStore {
     }
 
     fn record_outpoints(&mut self, vault_hash_hex: &str, outpoints: &[OutPoint]) {
-        let entry = self
-            .by_vault
-            .entry(vault_hash_hex.to_string())
-            .or_default();
+        let entry = self.by_vault.entry(vault_hash_hex.to_string()).or_default();
         for op in outpoints {
             if !entry.contains(op) {
                 entry.push(*op);
@@ -702,7 +700,12 @@ fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("failed to replace RPC cookie {}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "failed to replace RPC cookie {}: {e}",
+                path.display()
+            ))
+        }
     }
     let mut opts = OpenOptions::new();
     opts.create_new(true).write(true);
@@ -740,7 +743,10 @@ fn resolve_client_rpc_addr(rpc: Option<String>, network: Option<Network>) -> Str
         return addr;
     }
     let net = network.unwrap_or(Network::Mainnet);
-    format!("127.0.0.1:{}", NetworkParams::for_network(net).default_rpc_port)
+    format!(
+        "127.0.0.1:{}",
+        NetworkParams::for_network(net).default_rpc_port
+    )
 }
 
 /// Fetch UTXOs across arbitrarily many wallet address hashes by chunking requests at
@@ -762,8 +768,7 @@ fn rpc_fetch_utxos_chunked(
             serde_json::json!({ "addr_hashes": chunk }),
             Some(cookie),
         )?;
-        let list: Vec<SpendableUtxo> =
-            serde_json::from_value(val).map_err(|e| e.to_string())?;
+        let list: Vec<SpendableUtxo> = serde_json::from_value(val).map_err(|e| e.to_string())?;
         for item in list {
             if seen_ops.insert(item.outpoint) {
                 out.push(item);
@@ -794,8 +799,7 @@ fn rpc_fetch_seen_addresses_chunked(
             Some(cookie),
         ) {
             Ok(val) => {
-                let list: Vec<String> =
-                    serde_json::from_value(val).map_err(|e| e.to_string())?;
+                let list: Vec<String> = serde_json::from_value(val).map_err(|e| e.to_string())?;
                 for h_hex in list {
                     if let Ok(raw) = hex::decode(&h_hex) {
                         if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
@@ -1170,9 +1174,8 @@ where
         }
     }
     let mined_hash = parse_address(mined_addr).ok().map(|(_, h)| h);
-    let (next_addr, _derived) = resolve_unused_mining_address(wallet, |h| {
-        mined_hash == Some(*h) || is_used(h)
-    })?;
+    let (next_addr, _derived) =
+        resolve_unused_mining_address(wallet, |h| mined_hash == Some(*h) || is_used(h))?;
     Ok(next_addr)
 }
 
@@ -1246,11 +1249,15 @@ fn run() -> Result<(), String> {
                     let (w, mnemonic, entropy_note) = if let Some(rolls) = entropy_dice.as_deref() {
                         let (cnt, bits) =
                             estimate_dice_entropy_bits(rolls).map_err(|e| e.to_string())?;
-                        let ent =
-                            entropy_from_dice_rolls(rolls, mix_os_rng).map_err(|e| e.to_string())?;
+                        let ent = entropy_from_dice_rolls(rolls, mix_os_rng)
+                            .map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
-                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure BYOE" };
+                        let mix_lbl = if mix_os_rng {
+                            "mixed with 32 B OS RNG"
+                        } else {
+                            "pure BYOE"
+                        };
                         (
                             w,
                             m,
@@ -1259,11 +1266,15 @@ fn run() -> Result<(), String> {
                     } else if let Some(flips) = entropy_coins.as_deref() {
                         let (cnt, bits) =
                             estimate_coin_entropy_bits(flips).map_err(|e| e.to_string())?;
-                        let ent =
-                            entropy_from_coin_flips(flips, mix_os_rng).map_err(|e| e.to_string())?;
+                        let ent = entropy_from_coin_flips(flips, mix_os_rng)
+                            .map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
-                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure BYOE" };
+                        let mix_lbl = if mix_os_rng {
+                            "mixed with 32 B OS RNG"
+                        } else {
+                            "pure BYOE"
+                        };
                         (
                             w,
                             m,
@@ -1273,13 +1284,21 @@ fn run() -> Result<(), String> {
                         let ent = entropy_from_hex(hx, mix_os_rng).map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
-                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure 256-bit hex" };
+                        let mix_lbl = if mix_os_rng {
+                            "mixed with 32 B OS RNG"
+                        } else {
+                            "pure 256-bit hex"
+                        };
                         (w, m, Some(format!("hex ({mix_lbl})")))
                     } else if let Some(txt) = entropy_text.as_deref() {
                         let ent = entropy_from_text(txt, mix_os_rng).map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
-                        let mix_lbl = if mix_os_rng { "mixed with 32 B OS RNG" } else { "pure BYOE" };
+                        let mix_lbl = if mix_os_rng {
+                            "mixed with 32 B OS RNG"
+                        } else {
+                            "pure BYOE"
+                        };
                         (w, m, Some(format!("text ({} bytes, {mix_lbl})", txt.len())))
                     } else {
                         let (w, m) = Wallet::create_new();
@@ -1523,8 +1542,8 @@ fn run() -> Result<(), String> {
                 threshold,
                 pubkeys,
             } => {
-                let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
-                    .map_err(|e| e.to_string())?;
+                let desc =
+                    MultisigDescriptor::from_hex(threshold, &pubkeys).map_err(|e| e.to_string())?;
                 if let Some(net) = network {
                     let hash = desc.addr_hash().map_err(|e| e.to_string())?;
                     println!(
@@ -1556,8 +1575,8 @@ fn run() -> Result<(), String> {
                 let rpc = resolve_client_rpc_addr(rpc, network);
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 let detected_net = network.or_else(|| rpc_detect_network(&rpc, &rpc_cookie));
-                let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
-                    .map_err(|e| e.to_string())?;
+                let desc =
+                    MultisigDescriptor::from_hex(threshold, &pubkeys).map_err(|e| e.to_string())?;
                 let ms_hash = desc.addr_hash().map_err(|e| e.to_string())?;
                 let ms_hash_hex = hex::encode(ms_hash);
                 let ms_addr = desc.address().map_err(|e| e.to_string())?;
@@ -1932,7 +1951,10 @@ fn run() -> Result<(), String> {
             println!("genesis_timestamp:    {}", params.genesis_timestamp);
             println!("initial_target_bits:  0x{:08x}", params.initial_target_bits);
             println!("genesis_commitment:   {}", hex::encode(commitment));
-            println!("genesis_merkle_root:  {}", hex::encode(gen.header.merkle_root));
+            println!(
+                "genesis_merkle_root:  {}",
+                hex::encode(gen.header.merkle_root)
+            );
             println!("genesis_hash:         {}", hex::encode(gen_hash));
             println!("randomx_epoch0_seed:  {}", hex::encode(rx_seed));
             println!("genesis_bytes:        {} bytes", raw.len());
@@ -1970,7 +1992,10 @@ fn run() -> Result<(), String> {
             );
             println!("banned_ips:      {}", info.ban_count);
             if info.dsproof_count > 0 {
-                println!("dsproofs:        {} (0-conf double-spend alerts)", info.dsproof_count);
+                println!(
+                    "dsproofs:        {} (0-conf double-spend alerts)",
+                    info.dsproof_count
+                );
             }
             if info.clock_skew_warnings > 0 {
                 eprintln!(
@@ -2013,8 +2038,7 @@ fn run() -> Result<(), String> {
                 let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
                 // Acquire exclusive wallet lock BEFORE reading the RPC cookie so concurrent
                 // access is always reported cleanly even if the node cookie is absent.
-                let wallet_lock =
-                    WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
+                let wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 if !path.exists() {
                     let save_pass = new_wallet_passphrase(passphrase, false)?;
@@ -2102,29 +2126,28 @@ fn run() -> Result<(), String> {
                     poll_interval: Duration::from_secs(2),
                     stats_interval: Duration::from_secs(5),
                 };
-                let res =
-                    run_continuous_miner_with_payout(&cfg, stop, |accepted_h, used_addr| {
-                        let Some(mw) = mining_wallet.as_mut() else {
-                            return Ok(None);
-                        };
-                        let _rotate_lock =
-                            acquire_wallet_lock_with_retry(&mw.path, Duration::from_secs(5))?;
-                        // Reload from disk so any concurrent sends/labels are preserved.
-                        if let Ok(fresh) = Wallet::load(&mw.path, pass_str(&mw.save_pass)) {
-                            mw.wallet = fresh;
-                        }
-                        let next_addr = rotate_mining_address_after_block_rpc(
-                            &mut mw.wallet,
-                            used_addr,
-                            accepted_h,
-                            &rpc_cb,
-                            &cookie_cb,
-                        )?;
-                        mw.wallet
-                            .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
-                            .map_err(|e| e.to_string())?;
-                        Ok(Some(next_addr))
-                    });
+                let res = run_continuous_miner_with_payout(&cfg, stop, |accepted_h, used_addr| {
+                    let Some(mw) = mining_wallet.as_mut() else {
+                        return Ok(None);
+                    };
+                    let _rotate_lock =
+                        acquire_wallet_lock_with_retry(&mw.path, Duration::from_secs(5))?;
+                    // Reload from disk so any concurrent sends/labels are preserved.
+                    if let Ok(fresh) = Wallet::load(&mw.path, pass_str(&mw.save_pass)) {
+                        mw.wallet = fresh;
+                    }
+                    let next_addr = rotate_mining_address_after_block_rpc(
+                        &mut mw.wallet,
+                        used_addr,
+                        accepted_h,
+                        &rpc_cb,
+                        &cookie_cb,
+                    )?;
+                    mw.wallet
+                        .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(next_addr))
+                });
                 bridge_done.store(true, Ordering::SeqCst);
                 let _ = stop_bridge.join();
                 let stats = res?;
@@ -2491,9 +2514,10 @@ fn run() -> Result<(), String> {
                 preview.send_amount,
                 preview.fee,
             );
-            w.save_with_passphrase(&wallet, pass_str(&save_pass)).map_err(|e| {
-                format!("failed to persist pending spend to wallet before broadcast: {e}")
-            })?;
+            w.save_with_passphrase(&wallet, pass_str(&save_pass))
+                .map_err(|e| {
+                    format!("failed to persist pending spend to wallet before broadcast: {e}")
+                })?;
 
             let raw = tx.to_bytes();
             let res = match call_rpc(
@@ -2618,9 +2642,10 @@ fn run() -> Result<(), String> {
                 preview.send_amount,
                 preview.fee,
             );
-            w.save_with_passphrase(&wallet, pass_str(&save_pass)).map_err(|e| {
-                format!("failed to persist RBF fee bump to wallet before broadcast: {e}")
-            })?;
+            w.save_with_passphrase(&wallet, pass_str(&save_pass))
+                .map_err(|e| {
+                    format!("failed to persist RBF fee bump to wallet before broadcast: {e}")
+                })?;
 
             let bump_raw = bump.to_bytes();
             let res = match call_rpc(
@@ -2885,10 +2910,7 @@ mod tests {
             resolve_client_rpc_addr(None, Some(Network::Testnet)),
             "127.0.0.1:28332"
         );
-        assert_eq!(
-            resolve_client_rpc_addr(None, None),
-            "127.0.0.1:18332"
-        );
+        assert_eq!(resolve_client_rpc_addr(None, None), "127.0.0.1:18332");
         let cli_bump = Cli::try_parse_from([
             "scruple",
             "bump-fee",
@@ -2937,10 +2959,7 @@ mod tests {
             Commands::Multisig {
                 action:
                     MultisigAction::Sign {
-                        input,
-                        wallet,
-                        out,
-                        ..
+                        input, wallet, out, ..
                     },
             } => {
                 assert_eq!(input, PathBuf::from("partial.json"));
@@ -3182,14 +3201,7 @@ mod tests {
 
         // Backward-compatible send with --amount and explicit --fee override
         let cli_legacy_send = Cli::try_parse_from([
-            "scruple",
-            "send",
-            "--to",
-            &recip,
-            "--amount",
-            "0.4",
-            "--fee",
-            "0.001",
+            "scruple", "send", "--to", &recip, "--amount", "0.4", "--fee", "0.001",
         ])
         .unwrap();
         match cli_legacy_send.command {
@@ -3219,10 +3231,12 @@ mod tests {
 
         // No block found yet: repeated resolves reuse addr0 without deriving extra keys.
         let mut used: HashSet<Hash32> = HashSet::new();
-        let (first, derived1) = resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
+        let (first, derived1) =
+            resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
         assert_eq!(first, addr0);
         assert!(!derived1);
-        let (again, derived2) = resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
+        let (again, derived2) =
+            resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
         assert_eq!(again, addr0);
         assert!(!derived2);
         assert_eq!(w.keys.len(), 1);
@@ -3276,8 +3290,16 @@ mod tests {
 
         let (mut miner, _) = Wallet::create_new();
         let addr0_hash = miner.keys[0].addr_hash().unwrap();
-        let addr2_hash = miner.try_next_receive_address().unwrap().addr_hash().unwrap();
-        let addr4_hash = miner.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let addr2_hash = miner
+            .try_next_receive_address()
+            .unwrap()
+            .addr_hash()
+            .unwrap();
+        let addr4_hash = miner
+            .try_next_receive_address()
+            .unwrap()
+            .addr_hash()
+            .unwrap();
         let (bob, _) = Wallet::create_new();
         let bob_hash = bob.keys[0].addr_hash().unwrap();
 
@@ -3324,7 +3346,15 @@ mod tests {
             resolve_unused_mining_address(&mut miner, |h| rpc_is_addr_used(&rpc_addr, &cookie, h))
                 .unwrap();
         assert!(!derived);
-        assert_eq!(picked, miner.keys.iter().find(|k| k.index == Some(4)).unwrap().address);
+        assert_eq!(
+            picked,
+            miner
+                .keys
+                .iter()
+                .find(|k| k.index == Some(4))
+                .unwrap()
+                .address
+        );
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);

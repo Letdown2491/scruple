@@ -141,8 +141,9 @@ fn dust_floor_5000_and_min_relay_fee_1_grain_per_byte_consensus_and_mempool() {
         outputs: dust_outputs,
         auth: Vec::new(),
     };
-    let dust_sig = scruple::crypto::sign_message(&sk0, &dust_tx.sighash(&[u0.clone()])).unwrap();
-    dust_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0.clone(), dust_sig)];
+    let dust_sig =
+        scruple::crypto::sign_message(&sk0, &dust_tx.sighash(std::slice::from_ref(&u0))).unwrap();
+    dust_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0, dust_sig)];
 
     assert!(matches!(
         chain.add_to_mempool(dust_tx),
@@ -160,8 +161,9 @@ fn dust_floor_5000_and_min_relay_fee_1_grain_per_byte_consensus_and_mempool() {
         outputs: zero_outputs,
         auth: Vec::new(),
     };
-    let zero_sig = scruple::crypto::sign_message(&sk0, &zero_tx.sighash(&[u0.clone()])).unwrap();
-    zero_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0.clone(), zero_sig)];
+    let zero_sig =
+        scruple::crypto::sign_message(&sk0, &zero_tx.sighash(std::slice::from_ref(&u0))).unwrap();
+    zero_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0, zero_sig)];
     let zero_tx_block = seal_block(
         &chain,
         &mut pow,
@@ -209,7 +211,8 @@ fn dust_floor_5000_and_min_relay_fee_1_grain_per_byte_consensus_and_mempool() {
         outputs: under_outputs,
         auth: Vec::new(),
     };
-    let under_sig = scruple::crypto::sign_message(&sk0, &under_tx.sighash(&[u1.clone()])).unwrap();
+    let under_sig =
+        scruple::crypto::sign_message(&sk0, &under_tx.sighash(std::slice::from_ref(&u1))).unwrap();
     under_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0, under_sig)];
     let under_size = under_tx.to_bytes().len() as u64;
     assert_eq!(
@@ -471,14 +474,21 @@ fn coin_control_freeze_labels_change_routing_subdust_absorption_and_send_max() {
 
     // Requesting > 1 XSL fails because op1 and op2 are frozen.
     let auto_err = alice
-        .build_and_sign_tx_checked(&all_utxos, ADDR_VERSION_SQISIGN_L1, bob, 150_000_000, 1_000, |_| false)
+        .build_and_sign_tx_checked(
+            &all_utxos,
+            ADDR_VERSION_SQISIGN_L1,
+            bob,
+            150_000_000,
+            1_000,
+            |_| false,
+        )
         .unwrap_err();
     assert!(auto_err.to_string().contains("frozen"));
 
     // Explicit coin control rejects frozen op1 with clear error until unfrozen.
     let cc_frozen_err = alice
         .build_and_sign_tx_coin_control(
-            &[u1.clone()],
+            std::slice::from_ref(&u1),
             ADDR_VERSION_SQISIGN_L1,
             bob,
             Some(10_000_000),
@@ -498,7 +508,7 @@ fn coin_control_freeze_labels_change_routing_subdust_absorption_and_send_max() {
     let chg3_hash = alice.derive_key_at(3).unwrap().addr_hash().unwrap();
     let (tx_cc, prev_cc) = alice
         .build_and_sign_tx_coin_control(
-            &[u3.clone()],
+            std::slice::from_ref(&u3),
             ADDR_VERSION_SQISIGN_L1,
             bob,
             Some(40_000_000),
@@ -534,7 +544,7 @@ fn coin_control_freeze_labels_change_routing_subdust_absorption_and_send_max() {
     // remainder after 2-output fee (~341 gr) is 4,659 < 5,000 -> collapses to 1 output, fee = 5,000!
     let (tx_subdust, prev_subdust) = alice
         .build_and_sign_tx_coin_control(
-            &[u1.clone()],
+            std::slice::from_ref(&u1),
             ADDR_VERSION_SQISIGN_L1,
             bob,
             Some(BLOCK_REWARD - DUST_FLOOR),
@@ -730,8 +740,16 @@ fn cli_end_to_end_byoe_dice_wallet_and_coin_control_send_max() {
         let (blk, _, _) = c.mine_one_block(burn_hash, &mut pow).unwrap();
         assert_eq!(blk.transactions.len(), 2);
         let tx = &blk.transactions[1];
-        assert_eq!(tx.inputs, vec![op1], "must spend ONLY explicitly selected --coin 1:0:0");
-        assert_eq!(tx.outputs.len(), 1, "Send Max must produce exactly 1 output (zero change)");
+        assert_eq!(
+            tx.inputs,
+            vec![op1],
+            "must spend ONLY explicitly selected --coin 1:0:0"
+        );
+        assert_eq!(
+            tx.outputs.len(),
+            1,
+            "Send Max must produce exactly 1 output (zero change)"
+        );
         let exact_bytes = tx.to_bytes().len() as u64;
         assert_eq!(tx.outputs[0].addr_hash, bob_hash);
         assert_eq!(tx.outputs[0].amount, BLOCK_REWARD - exact_bytes);
@@ -740,7 +758,10 @@ fn cli_end_to_end_byoe_dice_wallet_and_coin_control_send_max() {
             BLOCK_REWARD + exact_bytes
         );
         assert!(!c.utxos().contains_key(&op1), "1:0:0 must be spent");
-        assert!(c.utxos().contains_key(&op2), "unselected 2:0:0 must remain unspent");
+        assert!(
+            c.utxos().contains_key(&op2),
+            "unselected 2:0:0 must remain unspent"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);

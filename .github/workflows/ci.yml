@@ -46,17 +46,14 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
       - name: Check workspace compilation (all targets)
         run: cargo check --workspace --all-targets --locked
 
-      - name: Run Clippy (deny correctness lints)
-        # Note: tighten to `-D warnings` once existing stylistic warnings are cleaned up.
-        run: cargo clippy --workspace --all-targets --locked -- -D clippy::correctness
-
-      - name: Check Rust formatting (advisory)
-        # Note: remove continue-on-error once initial `cargo fmt --all` pass is landed.
-        continue-on-error: true
-        run: cargo fmt --all -- --check
+      - name: Run Clippy (deny all warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
     name: Workspace Test Suite (Release)

@@ -92,7 +92,7 @@ impl Palette {
         text_muted: Color32::from_rgb(104, 118, 110),
         text_on_accent: Color32::from_rgb(12, 18, 13),
 
-        accent: Color32::from_rgb(120, 164, 123),       // #78A47B (brand SVG)
+        accent: Color32::from_rgb(120, 164, 123), // #78A47B (brand SVG)
         accent_hover: Color32::from_rgb(139, 184, 142), // #8BB88E
         accent_active: Color32::from_rgb(102, 144, 105),
         accent_tint: Color32::from_rgba_premultiplied(18, 28, 20, 255),
@@ -237,9 +237,10 @@ pub fn install_modern_fonts(ctx: &egui::Context) {
 
     let mut installed_sans = false;
     if let Some(bytes) = load_first(&sans_regular_candidates) {
-        fonts
-            .font_data
-            .insert("ui_sans".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "ui_sans".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
         fonts
             .families
             .entry(FontFamily::Proportional)
@@ -271,9 +272,10 @@ pub fn install_modern_fonts(ctx: &egui::Context) {
     }
 
     if let Some(bytes) = load_first(&mono_candidates) {
-        fonts
-            .font_data
-            .insert("ui_mono".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "ui_mono".into(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
         fonts
             .families
             .entry(FontFamily::Monospace)
@@ -342,7 +344,10 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
             FontId::new(12.5, FontFamily::Monospace),
         ),
         (TextStyle::Button, FontId::new(13.0, font_semibold())),
-        (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+        (
+            TextStyle::Small,
+            FontId::new(11.5, FontFamily::Proportional),
+        ),
     ]
     .into();
 

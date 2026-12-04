@@ -239,8 +239,8 @@ where
             first_my_addr.unwrap_or_default(),
         )
     } else if external_out > 0 {
-        let net = (my_out as i128 - wallet_in_sum as i128)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let net = (my_out as i128 - wallet_in_sum as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+            as i64;
         (
             HistoryKind::Sent,
             external_out,
@@ -248,8 +248,8 @@ where
             first_external_addr.unwrap_or_default(),
         )
     } else {
-        let net = (my_out as i128 - wallet_in_sum as i128)
-            .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let net = (my_out as i128 - wallet_in_sum as i128).clamp(i64::MIN as i128, i64::MAX as i128)
+            as i64;
         (
             HistoryKind::SelfTransfer,
             my_out,
@@ -573,8 +573,7 @@ pub fn spawn_snapshot_worker(
                                     if is_frozen {
                                         frozen_cnt += 1;
                                         if is_mature && !is_pending {
-                                            frozen_bal =
-                                                frozen_bal.saturating_add(u.output.amount);
+                                            frozen_bal = frozen_bal.saturating_add(u.output.amount);
                                         }
                                     }
                                     if is_pending {
@@ -587,8 +586,7 @@ pub fn spawn_snapshot_worker(
                                             mature_utxos.push((*op, u.clone()));
                                         }
                                     } else {
-                                        bal.immature =
-                                            bal.immature.saturating_add(u.output.amount);
+                                        bal.immature = bal.immature.saturating_add(u.output.amount);
                                     }
                                 }
                                 next_snap.wallet_path = Some(w_path.clone());
@@ -691,11 +689,7 @@ pub fn spawn_snapshot_worker(
                                                     HashMap::new()
                                                 };
                                                 let found = scan_block_for_wallet(
-                                                    &block,
-                                                    h,
-                                                    height,
-                                                    &prevouts,
-                                                    &owned_set,
+                                                    &block, h, height, &prevouts, &owned_set,
                                                 );
                                                 for row in found {
                                                     history_state.record_used_from_row(&row);
@@ -827,7 +821,11 @@ mod tests {
         let (mut alice, phrase) = Wallet::create_new();
         let (bob, _) = Wallet::create_new();
         let alice_0 = alice.keys[0].addr_hash().unwrap();
-        let alice_2 = alice.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let alice_2 = alice
+            .try_next_receive_address()
+            .unwrap()
+            .addr_hash()
+            .unwrap();
         let bob_0 = bob.keys[0].addr_hash().unwrap();
 
         let (b1, h1, _) = chain.mine_one_block(alice_0, &mut pow).unwrap();
@@ -862,7 +860,13 @@ mod tests {
         let bob_owned: HashSet<Hash32> = bob.address_hashes().unwrap().into_iter().collect();
         let tip_h = chain.height();
 
-        let r1 = scan_block_for_wallet(&b1, h1, tip_h, &chain.resolve_block_prevouts(&b1), &alice_owned);
+        let r1 = scan_block_for_wallet(
+            &b1,
+            h1,
+            tip_h,
+            &chain.resolve_block_prevouts(&b1),
+            &alice_owned,
+        );
         assert_eq!(r1.len(), 1);
         assert_eq!(r1[0].kind, HistoryKind::Mined);
         assert_eq!(r1[0].amount, BLOCK_REWARD);
@@ -870,11 +874,23 @@ mod tests {
         assert!(!r1[0].wtxid_hex.is_empty());
         assert!(!r1[0].raw_hex.is_empty());
 
-        let r2 = scan_block_for_wallet(&b2, h2, tip_h, &chain.resolve_block_prevouts(&b2), &alice_owned);
+        let r2 = scan_block_for_wallet(
+            &b2,
+            h2,
+            tip_h,
+            &chain.resolve_block_prevouts(&b2),
+            &alice_owned,
+        );
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].kind, HistoryKind::Mined);
 
-        let r4_alice = scan_block_for_wallet(&b4, h4, tip_h, &chain.resolve_block_prevouts(&b4), &alice_owned);
+        let r4_alice = scan_block_for_wallet(
+            &b4,
+            h4,
+            tip_h,
+            &chain.resolve_block_prevouts(&b4),
+            &alice_owned,
+        );
         assert_eq!(r4_alice.len(), 1);
         assert_eq!(r4_alice[0].kind, HistoryKind::Sent);
         assert_eq!(r4_alice[0].amount, 40_000_000);
@@ -883,13 +899,25 @@ mod tests {
         assert_eq!(r4_alice[0].wallet_inputs.len(), 1);
         assert_eq!(r4_alice[0].external_outputs.len(), 1);
 
-        let r4_bob = scan_block_for_wallet(&b4, h4, tip_h, &chain.resolve_block_prevouts(&b4), &bob_owned);
+        let r4_bob = scan_block_for_wallet(
+            &b4,
+            h4,
+            tip_h,
+            &chain.resolve_block_prevouts(&b4),
+            &bob_owned,
+        );
         assert_eq!(r4_bob.len(), 2);
         assert_eq!(r4_bob[0].kind, HistoryKind::Mined);
         assert_eq!(r4_bob[1].kind, HistoryKind::Received);
         assert_eq!(r4_bob[1].amount, 40_000_000);
 
-        let r5_alice = scan_block_for_wallet(&b5, h5, tip_h, &chain.resolve_block_prevouts(&b5), &alice_owned);
+        let r5_alice = scan_block_for_wallet(
+            &b5,
+            h5,
+            tip_h,
+            &chain.resolve_block_prevouts(&b5),
+            &alice_owned,
+        );
         assert_eq!(r5_alice.len(), 1);
         assert_eq!(r5_alice[0].kind, HistoryKind::SelfTransfer);
         assert_eq!(r5_alice[0].amount, BLOCK_REWARD - 100_000);

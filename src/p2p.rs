@@ -355,7 +355,11 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|v4| v4.is_loopback())
+                    .unwrap_or(false)
         }
     }
 }
@@ -425,7 +429,8 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
             || o[0] == 0
             || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
             || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking 198.18.0.0/15
-            || o[0] >= 240 // Reserved 240.0.0.0/4
+            || o[0] >= 240
+        // Reserved 240.0.0.0/4
         {
             return false;
         }
@@ -506,10 +511,7 @@ pub fn resolve_dns_seed(seed: &str) -> Result<Vec<SocketAddr>, String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for sa in iter {
-        if sa.port() != 0
-            && !sa.ip().is_unspecified()
-            && !sa.ip().is_multicast()
-            && seen.insert(sa)
+        if sa.port() != 0 && !sa.ip().is_unspecified() && !sa.ip().is_multicast() && seen.insert(sa)
         {
             out.push(sa);
         }
@@ -531,8 +533,8 @@ enum PersistedPeersFile {
 }
 
 fn load_peers_file(path: &Path) -> Result<Vec<String>, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let parsed: PersistedPeersFile = serde_json::from_str(&raw)
         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     let list = match parsed {
@@ -563,8 +565,7 @@ fn save_peers_file(path: &Path, peers: &[String]) -> std::io::Result<()> {
         version: 1,
         peers: peers.iter().take(MAX_PERSISTED_PEERS).cloned().collect(),
     };
-    let json = serde_json::to_vec_pretty(&payload)
-        .map_err(|e| std::io::Error::new(ErrorKind::Other, e))?;
+    let json = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
 
     let mut suffix = [0u8; 8];
     OsRng.fill_bytes(&mut suffix);
@@ -664,12 +665,12 @@ impl PeerSession {
         if is_control {
             self.queued_bytes.fetch_add(len, Ordering::AcqRel);
         } else {
-            let reserved = self
-                .queued_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    let next = cur.checked_add(len)?;
-                    (next <= MAX_PEER_QUEUED_BYTES).then_some(next)
-                });
+            let reserved =
+                self.queued_bytes
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let next = cur.checked_add(len)?;
+                        (next <= MAX_PEER_QUEUED_BYTES).then_some(next)
+                    });
             if reserved.is_err() {
                 return Err(TrySendError::Full((kind, payload)));
             }
@@ -860,10 +861,7 @@ impl DandelionState {
     }
 }
 
-fn pick_random_peer(
-    sessions: &HashMap<u64, PeerSession>,
-    exclude: Option<u64>,
-) -> Option<u64> {
+fn pick_random_peer(sessions: &HashMap<u64, PeerSession>, exclude: Option<u64>) -> Option<u64> {
     // Prefer outbound peers for stem relay (harder for an attacker to influence);
     // fall back to any connected peer if no outbound peer is available.
     let mut outbound: Vec<u64> = sessions
@@ -963,8 +961,7 @@ impl P2pState {
                 .sessions
                 .values()
                 .filter(|s| {
-                    s.direction == PeerDirection::Inbound
-                        && canonical_ip(s.remote_addr.ip()) == ip
+                    s.direction == PeerDirection::Inbound && canonical_ip(s.remote_addr.ip()) == ip
                 })
                 .count();
             if per_ip >= MAX_INBOUND_PER_IP {
@@ -982,7 +979,8 @@ impl P2pState {
 
     fn is_explicit_peer(&self, addr: Option<&str>, ip: IpAddr) -> bool {
         let ip = canonical_ip(ip);
-        addr.map(|a| self.explicit_peers.contains(a)).unwrap_or(false)
+        addr.map(|a| self.explicit_peers.contains(a))
+            .unwrap_or(false)
             || self.explicit_peer_ips.contains(&ip)
     }
 
@@ -1049,7 +1047,10 @@ impl P2pState {
         // 1. Currently connected peers' routable addresses (advertised HELLO addr or dial addr).
         let mut active_addrs: Vec<String> = Vec::new();
         for sess in self.sessions.values() {
-            if self.banned_ips.contains_key(&canonical_ip(sess.remote_addr.ip())) {
+            if self
+                .banned_ips
+                .contains_key(&canonical_ip(sess.remote_addr.ip()))
+            {
                 continue;
             }
             if let Some(ref adv) = sess.advertised_addr {
@@ -1325,10 +1326,7 @@ impl NodeContext {
                             }
                         }
                         if added > 0 {
-                            eprintln!(
-                                "[p2p] loaded {added} saved peer(s) from {}",
-                                path.display()
-                            );
+                            eprintln!("[p2p] loaded {added} saved peer(s) from {}", path.display());
                         }
                     }
                     Err(e) => {
@@ -2380,7 +2378,11 @@ fn maintain_peers(ctx: &Arc<NodeContext>) {
                 })
                 .map(|(a, info)| (!info.is_seed, info.failures, info.last_added, a.clone()))
                 .collect();
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
             for (_, _, _, addr) in candidates.into_iter().take(deficit) {
                 to_dial.push(addr);
             }
@@ -2505,8 +2507,7 @@ fn register_session(
             PeerDirection::Outbound => {
                 if !st.can_add_outbound(dial_addr.as_deref(), remote_addr.ip()) {
                     let _ = shutdown_stream.shutdown(Shutdown::Both);
-                    return Err(std::io::Error::new(
-                        ErrorKind::Other,
+                    return Err(std::io::Error::other(
                         "outbound slot or /16 subnet limit reached",
                     ));
                 }
@@ -2514,10 +2515,7 @@ fn register_session(
             PeerDirection::Inbound => {
                 if !st.can_accept_inbound(remote_addr.ip()) {
                     let _ = shutdown_stream.shutdown(Shutdown::Both);
-                    return Err(std::io::Error::new(
-                        ErrorKind::Other,
-                        "inbound slot limit reached",
-                    ));
+                    return Err(std::io::Error::other("inbound slot limit reached"));
                 }
             }
         }
@@ -2950,11 +2948,7 @@ fn handle_frame(
 
         MSG_GET_HEADERS => {
             let Some(locator) = decode_get_headers(&payload) else {
-                ctx.record_misbehavior(
-                    remote_ip,
-                    SCORE_MALFORMED_PAYLOAD,
-                    "malformed GET_HEADERS",
-                );
+                ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed GET_HEADERS");
                 return;
             };
             // Check per-peer rate limit and send-queue backpressure BEFORE acquiring chain lock.
@@ -3123,14 +3117,7 @@ fn handle_frame(
             match ctx.add_block_raw(block.clone()) {
                 Ok((h, became_tip, confirmed, requeued)) => {
                     accept_block_and_drain(
-                        ctx,
-                        session_id,
-                        &block,
-                        block_hash,
-                        h,
-                        became_tip,
-                        &confirmed,
-                        &requeued,
+                        ctx, session_id, &block, block_hash, h, became_tip, &confirmed, &requeued,
                     );
                     // Pipeline the next batch of missing blocks if still syncing.
                     ctx.request_missing_blocks_from_session(session_id);
@@ -3274,7 +3261,8 @@ fn handle_frame(
                                 let raw = tx.to_bytes();
                                 let st = ctx.state.lock().unwrap();
                                 for sess in st.sessions.values() {
-                                    if sess.id != session_id && sess.has_send_capacity_for(raw.len())
+                                    if sess.id != session_id
+                                        && sess.has_send_capacity_for(raw.len())
                                     {
                                         let _ = sess.send(MSG_TX_FLUFF, raw.clone());
                                     }
@@ -3473,7 +3461,11 @@ fn accept_block_and_drain(
     queue.push_back(first_hash);
 
     while let Some(parent_hash) = queue.pop_front() {
-        let children = ctx.state.lock().unwrap().take_pending_children(&parent_hash);
+        let children = ctx
+            .state
+            .lock()
+            .unwrap()
+            .take_pending_children(&parent_hash);
         for (child_hash, entry) in children {
             match ctx.add_block_raw(entry.block.clone()) {
                 Ok((h, became_tip, confirmed, requeued)) => {
@@ -3608,10 +3600,7 @@ mod tests {
             Some((203, 0))
         );
         // Loopback exempted for local testing.
-        assert_eq!(
-            ipv4_subnet_key(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            None
-        );
+        assert_eq!(ipv4_subnet_key(IpAddr::V4(Ipv4Addr::LOCALHOST)), None);
 
         let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
         let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
@@ -3750,7 +3739,7 @@ mod tests {
         // Exactly ONE peer receives MSG_TX_STEM; the other receives nothing yet!
         let m1 = rx1.try_recv().ok();
         let m2 = rx2.try_recv().ok();
-        assert_eq!(m1.is_some() ^ m2.is_some(), true);
+        assert!(m1.is_some() ^ m2.is_some());
         let (kind, _) = m1.or(m2).unwrap();
         assert_eq!(kind, MSG_TX_STEM);
         assert_eq!(ctx.dandelion_stem_pool_len(), 1);
@@ -3797,7 +3786,9 @@ mod tests {
         let dev_magic = ctx.p2p_magic();
         assert_eq!(dev_magic, crate::params::DEVNET_P2P_MAGIC);
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let (hello_kind, _hello_payload) = read_frame_with_magic(&mut stream, dev_magic).unwrap();
         assert_eq!(hello_kind, MSG_HELLO);
 
@@ -3865,7 +3856,9 @@ mod tests {
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let (hello_kind, _) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
         assert_eq!(hello_kind, MSG_HELLO);
         write_frame_with_magic(
@@ -3908,7 +3901,10 @@ mod tests {
             .unwrap();
 
         // 1) Idle timeout with 0 bytes read returns Ok(None) and keeps stream synchronized.
-        assert!(matches!(read_frame_session(&mut reader, P2P_MAGIC), Ok(None)));
+        assert!(matches!(
+            read_frame_session(&mut reader, P2P_MAGIC),
+            Ok(None)
+        ));
         write_frame(&mut writer, MSG_PING, &7u64.to_le_bytes()).unwrap();
         let frame = read_frame_session(&mut reader, P2P_MAGIC).unwrap().unwrap();
         assert_eq!(frame.0, MSG_PING);
@@ -3933,8 +3929,15 @@ mod tests {
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame_with_magic(&mut stream, params.p2p_magic).unwrap().0, MSG_HELLO);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
         write_frame_with_magic(
             &mut stream,
             params.p2p_magic,
@@ -3957,7 +3960,7 @@ mod tests {
                 &mut stream,
                 params.p2p_magic,
                 MSG_HEADERS,
-                &encode_headers(&[orphan_hdr.clone()]),
+                &encode_headers(std::slice::from_ref(&orphan_hdr)),
             )
             .unwrap();
         }
@@ -3979,8 +3982,13 @@ mod tests {
         )
         .unwrap();
 
-        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_PING, &99u64.to_le_bytes())
-            .unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_PING,
+            &99u64.to_le_bytes(),
+        )
+        .unwrap();
         let (kind, payload) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
         assert_eq!(kind, MSG_PONG);
         assert_eq!(payload, 99u64.to_le_bytes());
@@ -4006,8 +4014,15 @@ mod tests {
         let addr_b = start_p2p_with_addr(Arc::clone(&ctx_b)).unwrap();
 
         let mut stream = TcpStream::connect(addr_b).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        assert_eq!(read_frame_with_magic(&mut stream, params.p2p_magic).unwrap().0, MSG_HELLO);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut stream, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
         write_frame_with_magic(
             &mut stream,
             params.p2p_magic,
@@ -4027,12 +4042,27 @@ mod tests {
         .unwrap();
 
         // Deliver blocks in reverse order: 3, 2, then 1!
-        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_BLOCK, &blocks[2].to_bytes())
-            .unwrap();
-        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_BLOCK, &blocks[1].to_bytes())
-            .unwrap();
-        write_frame_with_magic(&mut stream, params.p2p_magic, MSG_BLOCK, &blocks[0].to_bytes())
-            .unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_BLOCK,
+            &blocks[2].to_bytes(),
+        )
+        .unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_BLOCK,
+            &blocks[1].to_bytes(),
+        )
+        .unwrap();
+        write_frame_with_magic(
+            &mut stream,
+            params.p2p_magic,
+            MSG_BLOCK,
+            &blocks[0].to_bytes(),
+        )
+        .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && ctx_b.chain.lock().unwrap().height() < 3 {
@@ -4146,7 +4176,11 @@ mod tests {
             );
         }
         assert!(!ctx.state.lock().unwrap().can_accept_inbound(ext_ip));
-        assert!(ctx.state.lock().unwrap().can_accept_inbound(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(ctx
+            .state
+            .lock()
+            .unwrap()
+            .can_accept_inbound(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
 
     #[test]
@@ -4173,7 +4207,10 @@ mod tests {
                 id,
                 PeerSession {
                     id,
-                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 19000 + id as u16),
+                    remote_addr: SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        19000 + id as u16,
+                    ),
                     dial_addr: None,
                     advertised_addr: None,
                     hello_received: false,
@@ -4360,7 +4397,9 @@ mod tests {
         // Live TCP: inbound peer receives `external_addr` in MSG_HELLO, not `127.0.0.1:<ephemeral>`.
         let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
         let mut stream = TcpStream::connect(bound).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let (kind, payload) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
         assert_eq!(kind, MSG_HELLO);
         let (_h, _tip, advertised) = decode_hello(&payload).unwrap();
@@ -4578,18 +4617,21 @@ mod tests {
 
         // Localhost / literal resolution works cleanly via ToSocketAddrs.
         let resolved_lit = resolve_dns_seed("127.0.0.1:28339").unwrap();
-        assert_eq!(resolved_lit, vec!["127.0.0.1:28339".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            resolved_lit,
+            vec!["127.0.0.1:28339".parse::<SocketAddr>().unwrap()]
+        );
 
         // Multi-record IPv4 + IPv6 expansion skips self, unspecified, port 0, duplicates, and banned.
         ctx.record_misbehavior(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)), 100, "banned");
         let multi_records: Vec<SocketAddr> = vec![
-            "198.51.100.1:28333".parse().unwrap(),  // self external_addr -> skip
-            "0.0.0.0:28333".parse().unwrap(),       // unspecified -> skip
-            "198.51.100.2:0".parse().unwrap(),      // port 0 -> skip
-            "203.0.113.55:28333".parse().unwrap(),  // banned -> skip
-            "198.51.100.2:28333".parse().unwrap(),  // valid IPv4 #1
-            "198.51.100.2:28333".parse().unwrap(),  // duplicate -> skip
-            "203.0.113.10:28333".parse().unwrap(),  // valid IPv4 #2
+            "198.51.100.1:28333".parse().unwrap(), // self external_addr -> skip
+            "0.0.0.0:28333".parse().unwrap(),      // unspecified -> skip
+            "198.51.100.2:0".parse().unwrap(),     // port 0 -> skip
+            "203.0.113.55:28333".parse().unwrap(), // banned -> skip
+            "198.51.100.2:28333".parse().unwrap(), // valid IPv4 #1
+            "198.51.100.2:28333".parse().unwrap(), // duplicate -> skip
+            "203.0.113.10:28333".parse().unwrap(), // valid IPv4 #2
             "[2001:db8::10]:28333".parse().unwrap(), // valid IPv6 #1
         ];
         let added = ctx.enqueue_resolved_dns_addrs(&multi_records);
@@ -4652,7 +4694,9 @@ mod tests {
         // Local peers.json persistence still accepts explicit LAN / hostname peers.
         assert!(is_valid_persisted_peer_addr("192.168.1.10:28333"));
         assert!(is_valid_persisted_peer_addr("127.0.0.1:28333"));
-        assert!(is_valid_persisted_peer_addr("seed1.testnet.scruple.money:28333"));
+        assert!(is_valid_persisted_peer_addr(
+            "seed1.testnet.scruple.money:28333"
+        ));
     }
 
     #[test]
@@ -4730,7 +4774,9 @@ mod tests {
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         assert_eq!(
             read_frame_with_magic(&mut stream, params.p2p_magic)
                 .unwrap()

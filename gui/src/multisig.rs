@@ -86,7 +86,8 @@ impl MultisigState {
             self.derive_error = Some(msg.clone());
             return Err(msg);
         }
-        let desc = MultisigDescriptor::from_hex(self.threshold, &keys).map_err(|e| e.to_string())?;
+        let desc =
+            MultisigDescriptor::from_hex(self.threshold, &keys).map_err(|e| e.to_string())?;
         let addr = desc.address().map_err(|e| e.to_string())?;
         self.derived_descriptor = Some(desc.clone());
         self.derived_address = Some(addr.clone());
@@ -117,7 +118,8 @@ impl MultisigState {
         let partial: PartialTx = serde_json::from_str(json_str.trim())
             .map_err(|e| format!("invalid PartialTx JSON: {e}"))?;
         partial.validate().map_err(|e| e.to_string())?;
-        let pretty = serde_json::to_string_pretty(&partial).unwrap_or_else(|_| json_str.to_string());
+        let pretty =
+            serde_json::to_string_pretty(&partial).unwrap_or_else(|_| json_str.to_string());
         self.partial_json_input = pretty;
         self.partial_tx = Some(partial);
         self.partial_error = None;
@@ -140,7 +142,9 @@ impl MultisigState {
             .partial_tx
             .as_mut()
             .ok_or_else(|| "Load a PartialTx first".to_string())?;
-        let added = partial.sign_with_wallet(wallet).map_err(|e| e.to_string())?;
+        let added = partial
+            .sign_with_wallet(wallet)
+            .map_err(|e| e.to_string())?;
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
@@ -157,7 +161,9 @@ impl MultisigState {
             .partial_tx
             .as_mut()
             .ok_or_else(|| "Load a base PartialTx first".to_string())?;
-        let added = partial.merge_signatures(&other).map_err(|e| e.to_string())?;
+        let added = partial
+            .merge_signatures(&other)
+            .map_err(|e| e.to_string())?;
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
@@ -172,7 +178,9 @@ impl MultisigState {
             .partial_tx
             .as_mut()
             .ok_or_else(|| "Load a base PartialTx first".to_string())?;
-        let added = partial.merge_signatures(&other).map_err(|e| e.to_string())?;
+        let added = partial
+            .merge_signatures(&other)
+            .map_err(|e| e.to_string())?;
         if let Ok(pretty) = serde_json::to_string_pretty(partial) {
             self.partial_json_input = pretty;
         }
@@ -200,11 +208,15 @@ impl MultisigState {
             .map(|s| (s.outpoint, s.utxo.clone()))
             .collect();
         if mature.is_empty() {
-            return Err("No mature UTXOs fetched for this vault (click Refresh Vault UTXOs)".into());
+            return Err(
+                "No mature UTXOs fetched for this vault (click Refresh Vault UTXOs)".into(),
+            );
         }
         let rate = fee_rate.max(MIN_RELAY_FEE_PER_BYTE);
         let est_bytes = 16 + mature.len() * 12 + 2 * 43 + desc.auth_encoded_len();
-        let fee = (est_bytes as u64).saturating_mul(rate).max(est_bytes as u64);
+        let fee = (est_bytes as u64)
+            .saturating_mul(rate)
+            .max(est_bytes as u64);
         let partial = PartialTx::propose(
             desc,
             &mature,
@@ -281,8 +293,10 @@ mod tests {
         let (w2, _) = Wallet::create_new();
         let (w3, _) = Wallet::create_new();
 
-        let mut ms = MultisigState::default();
-        ms.threshold = 2;
+        let mut ms = MultisigState {
+            threshold: 2,
+            ..Default::default()
+        };
         assert!(ms.append_pubkey_hex(&w1.keys[0].pubkey_hex));
         assert!(!ms.append_pubkey_hex(&w1.keys[0].pubkey_hex));
         assert!(ms.append_pubkey_hex(&w2.keys[0].pubkey_hex));
@@ -337,7 +351,12 @@ mod tests {
         assert_eq!(sum2.progress[0].2, 2);
 
         // Finalize produces valid transaction
-        let tx = ms.partial_tx.as_ref().unwrap().finalize().expect("finalize");
+        let tx = ms
+            .partial_tx
+            .as_ref()
+            .unwrap()
+            .finalize()
+            .expect("finalize");
         assert_eq!(tx.inputs.len(), 1);
         assert_eq!(tx.auth.len(), 1);
     }

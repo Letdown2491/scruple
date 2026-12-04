@@ -54,9 +54,9 @@ impl U256 {
 
     pub fn from_be_bytes(bytes: &[u8; 32]) -> Self {
         let mut limbs = [0u64; 4];
-        for i in 0..4 {
+        for (i, limb) in limbs.iter_mut().enumerate() {
             let offset = (3 - i) * 8;
-            limbs[i] = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            *limb = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
         }
         Self(limbs)
     }
@@ -73,9 +73,9 @@ impl U256 {
     pub fn saturating_add(self, rhs: Self) -> Self {
         let mut out = [0u64; 4];
         let mut carry = 0u128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let sum = self.0[i] as u128 + rhs.0[i] as u128 + carry;
-            out[i] = sum as u64;
+            *slot = sum as u64;
             carry = sum >> 64;
         }
         if carry > 0 {
@@ -88,9 +88,9 @@ impl U256 {
     pub fn saturating_mul_u64(self, rhs: u64) -> Self {
         let mut out = [0u64; 4];
         let mut carry = 0u128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let prod = self.0[i] as u128 * rhs as u128 + carry;
-            out[i] = prod as u64;
+            *slot = prod as u64;
             carry = prod >> 64;
         }
         if carry > 0 {
@@ -119,9 +119,9 @@ impl U256 {
         assert!(div != 0);
         let mut prod = [0u64; 5];
         let mut carry = 0u128;
-        for i in 0..4 {
+        for (i, slot) in prod.iter_mut().enumerate().take(4) {
             let p = (self.0[i] as u128) * (mul as u128) + carry;
-            prod[i] = p as u64;
+            *slot = p as u64;
             carry = p >> 64;
         }
         prod[4] = carry as u64;
@@ -143,8 +143,8 @@ impl U256 {
     pub fn shl1(self) -> Self {
         let mut out = [0u64; 4];
         let mut carry = 0u64;
-        for i in 0..4 {
-            out[i] = (self.0[i] << 1) | carry;
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = (self.0[i] << 1) | carry;
             carry = self.0[i] >> 63;
         }
         Self(out)
@@ -161,13 +161,13 @@ impl U256 {
     pub fn sub_checked(self, rhs: Self) -> Option<Self> {
         let mut out = [0u64; 4];
         let mut borrow = 0i128;
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let diff = self.0[i] as i128 - rhs.0[i] as i128 - borrow;
             if diff < 0 {
-                out[i] = (diff + (1i128 << 64)) as u64;
+                *slot = (diff + (1i128 << 64)) as u64;
                 borrow = 1;
             } else {
-                out[i] = diff as u64;
+                *slot = diff as u64;
                 borrow = 0;
             }
         }
@@ -310,12 +310,12 @@ pub fn next_target_bits(params: &NetworkParams, recent_headers: &[BlockHeader]) 
     // Zawy LWMA-1 monotonic `previous_ts` rule: prevents miners from collapsing difficulty
     // by alternating max-future timestamps (`now + 600`) with backdated `MTP + 1` timestamps.
     let mut previous_ts = slice[0].timestamp;
-    for k in 1..slice.len() {
-        let this_ts = slice[k].timestamp.max(previous_ts.saturating_add(1));
+    for (k, hdr) in slice.iter().enumerate().skip(1) {
+        let this_ts = hdr.timestamp.max(previous_ts.saturating_add(1));
         let dt = (this_ts - previous_ts).clamp(1, max_dt);
         previous_ts = this_ts;
         weighted_solvetimes = weighted_solvetimes.saturating_add((k as u64).saturating_mul(dt));
-        let w = work_from_bits(slice[k].target_bits).unwrap_or(U256::ONE);
+        let w = work_from_bits(hdr.target_bits).unwrap_or(U256::ONE);
         sum_work = sum_work.saturating_add(w);
     }
 
@@ -407,8 +407,8 @@ impl RandomXEngine {
             return Ok(&self.vms[0].1);
         }
 
-        let cache = RandomXCache::new(self.flags, &seed)
-            .map_err(|e| PowError::RandomX(e.to_string()))?;
+        let cache =
+            RandomXCache::new(self.flags, &seed).map_err(|e| PowError::RandomX(e.to_string()))?;
 
         if self.vms.len() < MAX_CACHED_RANDOMX_VMS {
             let vm = RandomXVM::new(self.flags, Some(cache), None)
@@ -722,7 +722,13 @@ mod tests {
 
     #[test]
     fn compact_target_roundtrip_and_zero_rejection() {
-        for &bits in &[0x200f_ffffu32, 0x1f7f_ffff, 0x1e0f_ffff, 0x1d00_ffff, 0x0101_0000] {
+        for &bits in &[
+            0x200f_ffffu32,
+            0x1f7f_ffff,
+            0x1e0f_ffff,
+            0x1d00_ffff,
+            0x0101_0000,
+        ] {
             let target = bits_to_target(bits).unwrap();
             assert_eq!(target_to_bits(target), bits);
         }
@@ -732,7 +738,10 @@ mod tests {
         assert!(bits_to_target(0x1e80_0000).is_err());
         assert!(bits_to_target(0x2100_0001).is_err());
         // Encoding zero produces smallest valid non-zero target (U256::ONE).
-        assert_eq!(bits_to_target(target_to_bits(U256::ZERO)).unwrap(), U256::ONE);
+        assert_eq!(
+            bits_to_target(target_to_bits(U256::ZERO)).unwrap(),
+            U256::ONE
+        );
     }
 
     #[test]
@@ -865,7 +874,13 @@ mod tests {
         let hashes = Arc::new(AtomicU64::new(0));
         let mut miner = RandomXMiner::new(RandomXMode::Light);
         let found = miner
-            .mine_header(seed, template.clone(), 2, Arc::clone(&cancel), Arc::clone(&hashes))
+            .mine_header(
+                seed,
+                template.clone(),
+                2,
+                Arc::clone(&cancel),
+                Arc::clone(&hashes),
+            )
             .expect("mine")
             .expect("should find easy devnet block");
 
@@ -955,11 +970,7 @@ mod tests {
             times.sort_unstable();
             let mtp = times[times.len() / 2];
 
-            let ts = if h % 2 == 1 {
-                real_now + 600
-            } else {
-                mtp + 1
-            };
+            let ts = if h % 2 == 1 { real_now + 600 } else { mtp + 1 };
             headers.push(make_hdr(ts, bits));
         }
 

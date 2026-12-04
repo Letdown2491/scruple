@@ -60,7 +60,12 @@ fn get_tx_mempool_to_confirmed_multi_input_and_error_paths() {
     let fee: u64 = 250_000;
     let send_amount: u64 = BLOCK_REWARD + 40_000_000;
     let tx = alice
-        .build_and_sign_tx(&[utxos[0].clone(), utxos[1].clone()], bob_hash, send_amount, fee)
+        .build_and_sign_tx(
+            &[utxos[0].clone(), utxos[1].clone()],
+            bob_hash,
+            send_amount,
+            fee,
+        )
         .unwrap();
     assert_eq!(tx.inputs.len(), 2);
     let tx_bytes = tx.to_bytes();
@@ -333,7 +338,7 @@ fn txindex_persistence_backfill_staleness_and_reorg_handling() {
             .build_and_sign_tx(&[u2], bob_hash, 35_000_000, 120_000)
             .unwrap();
         let tx_conflicted = alice
-            .build_and_sign_tx(&[u3.clone()], bob_hash, 40_000_000, 110_000)
+            .build_and_sign_tx(std::slice::from_ref(&u3), bob_hash, 40_000_000, 110_000)
             .unwrap();
         let tx_fork_winner = alice
             .build_and_sign_tx(&[u3], carol_hash, 45_000_000, 150_000)
@@ -421,7 +426,9 @@ fn txindex_persistence_backfill_staleness_and_reorg_handling() {
         assert_eq!(req_res.confirmations, 0);
 
         // (d) Relocated tx updated atomically from height 5 (A5) -> height 6 (B6)!
-        let reloc_res = chain_a.get_tx(&tx_relocated.txid()).expect("relocated in B6");
+        let reloc_res = chain_a
+            .get_tx(&tx_relocated.txid())
+            .expect("relocated in B6");
         assert!(!reloc_res.in_mempool);
         assert_eq!(reloc_res.block_height, Some(6));
         assert_eq!(reloc_res.block_hash, Some(b6_hash));
@@ -429,7 +436,9 @@ fn txindex_persistence_backfill_staleness_and_reorg_handling() {
         assert_eq!(reloc_res.fee, Some(120_000));
 
         // (e) Fork B's exclusive tx and coinbase indexed cleanly.
-        let win_res = chain_a.get_tx(&tx_fork_winner.txid()).expect("indexed in B5");
+        let win_res = chain_a
+            .get_tx(&tx_fork_winner.txid())
+            .expect("indexed in B5");
         assert_eq!(win_res.block_height, Some(5));
         assert_eq!(win_res.block_hash, Some(b5_hash));
         assert_eq!(win_res.confirmations, 3);
@@ -453,7 +462,10 @@ fn txindex_persistence_backfill_staleness_and_reorg_handling() {
         assert_eq!(chain_a.get_tx_location(&a5_cb), None);
         assert_eq!(chain_a.get_tx_location(&tx_conflicted.txid()), None);
         assert_eq!(chain_a.get_tx_location(&tx_relocated.txid()), Some((6, 1)));
-        assert_eq!(chain_a.get_tx_location(&tx_fork_winner.txid()), Some((5, 1)));
+        assert_eq!(
+            chain_a.get_tx_location(&tx_fork_winner.txid()),
+            Some((5, 1))
+        );
         assert_eq!(chain_a.get_tx_location(&b7_cb), Some((7, 0)));
     }
 
@@ -479,7 +491,10 @@ fn txindex_persistence_backfill_staleness_and_reorg_handling() {
         .unwrap();
         assert_eq!(chain_a.height(), 8);
         assert_eq!(chain_a.get_tx_location(&b8_cb), Some((8, 0)));
-        assert_eq!(chain_a.get_tx_location(&tx_fork_winner.txid()), Some((5, 1)));
+        assert_eq!(
+            chain_a.get_tx_location(&tx_fork_winner.txid()),
+            Some((5, 1))
+        );
     }
 
     let _ = fs::remove_dir_all(&dir_a);
@@ -679,7 +694,13 @@ fn get_block_verbose_compat_side_branch_and_get_headers_edges() {
     assert_eq!(recent[1]["hash"], hex::encode(b5.header.block_hash()));
 
     // Omitted both from_height and count -> defaults to recent 100 (all 6 headers 0..=5).
-    let h_default = call_rpc(&addr_str, "get_headers", serde_json::json!({}), Some(&cookie)).unwrap();
+    let h_default = call_rpc(
+        &addr_str,
+        "get_headers",
+        serde_json::json!({}),
+        Some(&cookie),
+    )
+    .unwrap();
     assert_eq!(h_default["headers"].as_array().unwrap().len(), 6);
     assert_eq!(h_default["headers"][0]["height"], 0);
     assert_eq!(h_default["headers"][5]["height"], 5);
@@ -789,13 +810,13 @@ fn get_headers_on_pruned_db_and_txindex_prune_mutual_exclusion() {
         assert_eq!(hdrs.len(), 6);
         assert_eq!(hdrs[0]["tx_count"], 1); // genesis always retained
         assert!(hdrs[0]["bytes"].as_u64().unwrap() > 85);
-        for h in 1..=3 {
-            assert!(hdrs[h]["tx_count"].is_null(), "height {h} should be pruned");
-            assert!(hdrs[h]["bytes"].is_null(), "height {h} should be pruned");
+        for (h, hdr) in hdrs.iter().enumerate().take(4).skip(1) {
+            assert!(hdr["tx_count"].is_null(), "height {h} should be pruned");
+            assert!(hdr["bytes"].is_null(), "height {h} should be pruned");
         }
-        for h in 4..=5 {
-            assert_eq!(hdrs[h]["tx_count"], 1);
-            assert!(hdrs[h]["bytes"].as_u64().unwrap() > 85);
+        for hdr in hdrs.iter().take(6).skip(4) {
+            assert_eq!(hdr["tx_count"], 1);
+            assert!(hdr["bytes"].as_u64().unwrap() > 85);
         }
         ctx.shutdown();
         // Wait for the RPC accept thread to release its Arc<NodeContext> and redb lock.

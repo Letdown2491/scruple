@@ -573,12 +573,7 @@ impl ScrupleApp {
                 }
 
                 if snap.mempool_len > 0 {
-                    pill_badge(
-                        ui,
-                        p,
-                        &format!("Mempool: {}", snap.mempool_len),
-                        p.info,
-                    );
+                    pill_badge(ui, p, &format!("Mempool: {}", snap.mempool_len), p.info);
                 }
             });
         });
@@ -1130,9 +1125,11 @@ impl ScrupleApp {
                                 .color(p.text_secondary),
                         );
                         ui.label(
-                            RichText::new("Receive XSL or mine a block to see wallet activity here.")
-                                .font(FontId::new(11.5, FontFamily::Proportional))
-                                .color(p.text_muted),
+                            RichText::new(
+                                "Receive XSL or mine a block to see wallet activity here.",
+                            )
+                            .font(FontId::new(11.5, FontFamily::Proportional))
+                            .color(p.text_muted),
                         );
                         ui.add_space(10.0);
                     });
@@ -1314,7 +1311,11 @@ impl ScrupleApp {
 
     pub(crate) fn tab_activity(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         if !self.is_wallet_open() {
-            self.render_wallet_required_empty(ui, p, "Open a wallet to inspect transaction activity.");
+            self.render_wallet_required_empty(
+                ui,
+                p,
+                "Open a wallet to inspect transaction activity.",
+            );
             return;
         }
         let local_hist = self
@@ -1421,7 +1422,15 @@ impl ScrupleApp {
                         .spacing([14.0, 10.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            for hdr in ["Type", "Status", "Date", "Net Amount", "Fee", "TxID", "Block"] {
+                            for hdr in [
+                                "Type",
+                                "Status",
+                                "Date",
+                                "Net Amount",
+                                "Fee",
+                                "TxID",
+                                "Block",
+                            ] {
                                 card_eyebrow(ui, p, hdr);
                             }
                             ui.end_row();
@@ -1489,9 +1498,7 @@ impl ScrupleApp {
                                     None if row.confirmed => {
                                         ui.label(RichText::new("pruned").color(p.text_muted))
                                     }
-                                    None => {
-                                        ui.label(RichText::new("mempool").color(p.warning))
-                                    }
+                                    None => ui.label(RichText::new("mempool").color(p.warning)),
                                 };
                                 ui.end_row();
                             }
@@ -1518,7 +1525,11 @@ impl ScrupleApp {
             })
         };
         let Some((keys, labels, recv_count, chg_count)) = keys_snapshot else {
-            self.render_wallet_required_empty(ui, p, "Open a wallet to browse and label HD addresses.");
+            self.render_wallet_required_empty(
+                ui,
+                p,
+                "Open a wallet to browse and label HD addresses.",
+            );
             return;
         };
 
@@ -1621,7 +1632,9 @@ impl ScrupleApp {
                         .spacing([12.0, 9.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            for hdr in ["Index", "Chain", "Address", "Label", "Balance", "State", "Actions"] {
+                            for hdr in [
+                                "Index", "Chain", "Address", "Label", "Balance", "State", "Actions",
+                            ] {
                                 card_eyebrow(ui, p, hdr);
                             }
                             ui.end_row();
@@ -1781,14 +1794,25 @@ impl ScrupleApp {
             pill_badge(
                 ui,
                 p,
-                &format!("{selected_count} selected · {}", fmt_xsl_sym(selected_total)),
-                if selected_count > 0 { p.success } else { p.text_muted },
+                &format!(
+                    "{selected_count} selected · {}",
+                    fmt_xsl_sym(selected_total)
+                ),
+                if selected_count > 0 {
+                    p.success
+                } else {
+                    p.text_muted
+                },
             );
             if snap.frozen_count > 0 {
                 pill_badge(
                     ui,
                     p,
-                    &format!("{} frozen · {}", snap.frozen_count, fmt_xsl_sym(snap.frozen_balance)),
+                    &format!(
+                        "{} frozen · {}",
+                        snap.frozen_count,
+                        fmt_xsl_sym(snap.frozen_balance)
+                    ),
                     p.cyan,
                 );
             }
@@ -1824,9 +1848,11 @@ impl ScrupleApp {
                             .color(p.text_secondary),
                     );
                     ui.label(
-                        RichText::new("Receive funds or solo mine a block to create spendable UTXOs.")
-                            .font(FontId::new(12.5, FontFamily::Proportional))
-                            .color(p.text_muted),
+                        RichText::new(
+                            "Receive funds or solo mine a block to create spendable UTXOs.",
+                        )
+                        .font(FontId::new(12.5, FontFamily::Proportional))
+                        .color(p.text_muted),
                     );
                     ui.add_space(22.0);
                 });
@@ -1859,7 +1885,9 @@ impl ScrupleApp {
                         .spacing([12.0, 9.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            for hdr in ["", "Outpoint", "Label", "Address", "Amount", "Status", "Control"] {
+                            for hdr in [
+                                "", "Outpoint", "Label", "Address", "Amount", "Status", "Control",
+                            ] {
                                 card_eyebrow(ui, p, hdr);
                             }
                             ui.end_row();
@@ -1909,7 +1937,11 @@ impl ScrupleApp {
                                 ui.label(
                                     RichText::new(short(&addr_str, 8))
                                         .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(if frozen { p.text_muted } else { p.text_secondary }),
+                                        .color(if frozen {
+                                            p.text_muted
+                                        } else {
+                                            p.text_secondary
+                                        }),
                                 );
 
                                 let amt_col = if frozen {
@@ -1993,7 +2025,11 @@ impl ScrupleApp {
 
     pub(crate) fn tab_send(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         if !self.is_wallet_open() {
-            self.render_wallet_required_empty(ui, p, "Open a wallet to construct and broadcast transactions.");
+            self.render_wallet_required_empty(
+                ui,
+                p,
+                "Open a wallet to construct and broadcast transactions.",
+            );
             return;
         }
         let presets = snap.fee_presets;
@@ -2076,8 +2112,9 @@ impl ScrupleApp {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
                     card_eyebrow(ui, p, "Recipient Address");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        match parsed_recipient {
+                    ui.with_layout(
+                        Layout::right_to_left(Align::Center),
+                        |ui| match parsed_recipient {
                             Ok((v, _)) if *v == ADDR_VERSION_SQISIGN_L1 => {
                                 pill_badge(ui, p, "xsl1 · Single-Sig", p.success);
                             }
@@ -2089,8 +2126,8 @@ impl ScrupleApp {
                                 pill_badge(ui, p, "Invalid Address", p.danger);
                             }
                             Err(_) => {}
-                        }
-                    });
+                        },
+                    );
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.view.send_to)
@@ -2247,11 +2284,8 @@ impl ScrupleApp {
                         .clamp(MIN_RELAY_FEE_PER_BYTE, slider_max);
                     if ui
                         .add(
-                            egui::Slider::new(
-                                &mut slider_val,
-                                MIN_RELAY_FEE_PER_BYTE..=slider_max,
-                            )
-                            .suffix(" gr/B"),
+                            egui::Slider::new(&mut slider_val, MIN_RELAY_FEE_PER_BYTE..=slider_max)
+                                .suffix(" gr/B"),
                         )
                         .changed()
                     {
@@ -2345,27 +2379,38 @@ impl ScrupleApp {
                 Ok((_chosen, preview)) => {
                     inset_well(ui, p, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
-                        let kv = |ui: &mut Ui, label: &str, value: String, col: Color32, bold: bool| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(label)
-                                        .font(FontId::new(12.5, FontFamily::Proportional))
-                                        .color(p.text_secondary),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let kv =
+                            |ui: &mut Ui, label: &str, value: String, col: Color32, bold: bool| {
+                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(value)
-                                            .font(FontId::new(
-                                                if bold { 13.5 } else { 12.5 },
-                                                if bold { font_bold() } else { FontFamily::Monospace },
-                                            ))
-                                            .color(col),
+                                        RichText::new(label)
+                                            .font(FontId::new(12.5, FontFamily::Proportional))
+                                            .color(p.text_secondary),
                                     );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(value)
+                                                .font(FontId::new(
+                                                    if bold { 13.5 } else { 12.5 },
+                                                    if bold {
+                                                        font_bold()
+                                                    } else {
+                                                        FontFamily::Monospace
+                                                    },
+                                                ))
+                                                .color(col),
+                                        );
+                                    });
                                 });
-                            });
-                        };
+                            };
 
-                        kv(ui, "Send Amount", fmt_xsl_sym(preview.send_amount), p.success, true);
+                        kv(
+                            ui,
+                            "Send Amount",
+                            fmt_xsl_sym(preview.send_amount),
+                            p.success,
+                            true,
+                        );
                         hairline(ui, p);
                         kv(
                             ui,
@@ -2479,7 +2524,11 @@ impl ScrupleApp {
 
     pub(crate) fn tab_receive(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         if !self.is_wallet_open() {
-            self.render_wallet_required_empty(ui, p, "Open a wallet to generate receiving addresses.");
+            self.render_wallet_required_empty(
+                ui,
+                p,
+                "Open a wallet to generate receiving addresses.",
+            );
             return;
         }
         let preview = self.next_unused_receive_preview(snap);
@@ -2717,7 +2766,14 @@ impl ScrupleApp {
                     aw.wallet
                         .keys
                         .iter()
-                        .map(|k| (k.index, k.is_change(), k.address.clone(), k.pubkey_hex.clone()))
+                        .map(|k| {
+                            (
+                                k.index,
+                                k.is_change(),
+                                k.address.clone(),
+                                k.pubkey_hex.clone(),
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default()

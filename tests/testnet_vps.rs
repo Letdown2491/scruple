@@ -19,8 +19,7 @@ use scruple::p2p::{
     MSG_GET_PEERS, MSG_HELLO, MSG_PEERS, MSG_PING, MSG_PONG, PEERS_FILENAME,
 };
 use scruple::params::{
-    Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, DEVNET_P2P_MAGIC, P2P_MAGIC,
-    TESTNET_P2P_MAGIC,
+    Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, DEVNET_P2P_MAGIC, P2P_MAGIC, TESTNET_P2P_MAGIC,
 };
 use scruple::pow::genesis_randomx_seed;
 use scruple::rpc::{
@@ -260,7 +259,10 @@ fn external_addr_hello_advertisement_and_self_dial_rejection() {
         !ctx.peer_list().contains(&ext),
         "external_addr must not appear in peer_list"
     );
-    assert!(ctx.add_peer(&ext).is_err(), "add_peer(external_addr) must fail");
+    assert!(
+        ctx.add_peer(&ext).is_err(),
+        "add_peer(external_addr) must fail"
+    );
     assert!(
         ctx.add_peer(&bound.to_string()).is_err(),
         "add_peer(bound_addr) must fail"
@@ -268,7 +270,9 @@ fn external_addr_hello_advertisement_and_self_dial_rejection() {
 
     // Live TCP: inbound peer receives external_addr in MSG_HELLO (not 127.0.0.1:<ephemeral>).
     let mut stream = TcpStream::connect(bound).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let (kind, payload) = read_frame_with_magic(&mut stream, params.p2p_magic).unwrap();
     assert_eq!(kind, MSG_HELLO);
     let (h, _tip, advertised) = decode_hello(&payload).unwrap();
@@ -383,7 +387,9 @@ fn peers_json_persistence_and_automatic_reconnect_without_peer_flag() {
                 peers_file: Some(peers_path.clone()),
             },
         );
-        addr_a1_str = start_p2p_with_addr(Arc::clone(&ctx_a1)).unwrap().to_string();
+        addr_a1_str = start_p2p_with_addr(Arc::clone(&ctx_a1))
+            .unwrap()
+            .to_string();
 
         assert!(
             wait_until(Duration::from_secs(5), || {
@@ -477,7 +483,9 @@ fn explicit_lan_peer_slash16_bypass_vs_untrusted_gossip_enforcement() {
         Some((192, 168))
     );
     assert_eq!(
-        ipv4_subnet_key(IpAddr::V6("::ffff:192.168.1.99".parse::<Ipv6Addr>().unwrap())),
+        ipv4_subnet_key(IpAddr::V6(
+            "::ffff:192.168.1.99".parse::<Ipv6Addr>().unwrap()
+        )),
         Some((192, 168))
     );
     assert_eq!(ipv4_subnet_key(IpAddr::V4(Ipv4Addr::LOCALHOST)), None);
@@ -500,8 +508,12 @@ fn explicit_lan_peer_slash16_bypass_vs_untrusted_gossip_enforcement() {
             "expected non-routable: {private_ip}"
         );
     }
-    assert!(is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))));
-    assert!(is_globally_routable_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+    assert!(is_globally_routable_ip(IpAddr::V4(Ipv4Addr::new(
+        198, 51, 100, 10
+    ))));
+    assert!(is_globally_routable_ip(IpAddr::V6(
+        "2001:db8::1".parse().unwrap()
+    )));
 
     // DNS seed resolution safety: failing lookup returns Err without panicking or banning.
     assert!(resolve_dns_seed("nonexistent.invalid.scruple.test:28333").is_err());
@@ -570,8 +582,12 @@ fn explicit_lan_peer_slash16_bypass_vs_untrusted_gossip_enforcement() {
         );
 
         let o = lan_ip.octets();
-        let same_slash16_neighbor =
-            IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2].wrapping_add(1), o[3].wrapping_add(1).max(1)));
+        let same_slash16_neighbor = IpAddr::V4(Ipv4Addr::new(
+            o[0],
+            o[1],
+            o[2].wrapping_add(1),
+            o[3].wrapping_add(1).max(1),
+        ));
         let mapped_same_slash16 =
             IpAddr::V6(Ipv4Addr::new(o[0], o[1], o[2].wrapping_add(2), 99).to_ipv6_mapped());
         let diff_slash16 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
@@ -652,7 +668,10 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
     let rpc_str = rpc_addr.to_string();
 
     let (wallet, _) = Wallet::create_new();
-    let reward_addr = format_address(ADDR_VERSION_SQISIGN_L1, &wallet.keys[0].addr_hash().unwrap());
+    let reward_addr = format_address(
+        ADDR_VERSION_SQISIGN_L1,
+        &wallet.keys[0].addr_hash().unwrap(),
+    );
 
     // 5a. Library helper `run_continuous_miner` mines 1 block via get_block_template + submit_block
     //     and exits cleanly.
@@ -725,7 +744,8 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
     assert_eq!(info2.height, 2);
 
     // 5d. Also verify M-4 (`utxos` without `addr_hashes`) & L-7 (`addr_hashes` cap) over live RPC.
-    let missing_err = call_rpc(&rpc_str, "utxos", serde_json::json!({}), Some(&cookie)).unwrap_err();
+    let missing_err =
+        call_rpc(&rpc_str, "utxos", serde_json::json!({}), Some(&cookie)).unwrap_err();
     assert!(missing_err.contains("addr_hashes"), "err={missing_err}");
     let oversized: Vec<String> = (0..=MAX_ADDR_HASH_FILTER)
         .map(|_| "11".repeat(32))
@@ -766,8 +786,14 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
         String::from_utf8_lossy(&gen_out.stderr)
     );
     let gen_stdout = String::from_utf8_lossy(&gen_out.stdout);
-    assert!(gen_stdout.contains("network:              Testnet"), "{gen_stdout}");
-    assert!(gen_stdout.contains("initial_target_bits:  0x1f0fffff"), "{gen_stdout}");
+    assert!(
+        gen_stdout.contains("network:              Testnet"),
+        "{gen_stdout}"
+    );
+    assert!(
+        gen_stdout.contains("initial_target_bits:  0x1f0fffff"),
+        "{gen_stdout}"
+    );
     assert!(gen_stdout.contains(&expected_gen_hash), "{gen_stdout}");
     assert!(gen_stdout.contains(&expected_rx_seed), "{gen_stdout}");
 
@@ -782,8 +808,14 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
         String::from_utf8_lossy(&main_gen_out.stderr)
     );
     let main_stdout = String::from_utf8_lossy(&main_gen_out.stdout);
-    assert!(main_stdout.contains("network:              Mainnet"), "{main_stdout}");
-    assert!(main_stdout.contains("initial_target_bits:  0x1e0fffff"), "{main_stdout}");
+    assert!(
+        main_stdout.contains("network:              Mainnet"),
+        "{main_stdout}"
+    );
+    assert!(
+        main_stdout.contains("initial_target_bits:  0x1e0fffff"),
+        "{main_stdout}"
+    );
 
     // 6c. Live `scruple node --network testnet` WITHOUT `--p2p` or `--rpc` binds default
     //     ports 28333 (P2P, magic XSLT) and 28332 (RPC), serves Testnet genesis, and writes
@@ -860,7 +892,10 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
         let status = guard
             .wait_exit(Duration::from_secs(5))
             .expect("scruple node did not exit cleanly after SIGTERM");
-        assert!(status.success(), "expected clean exit on SIGTERM, got {status}");
+        assert!(
+            status.success(),
+            "expected clean exit on SIGTERM, got {status}"
+        );
         let peers_path = dir.join(PEERS_FILENAME);
         assert!(
             peers_path.exists(),

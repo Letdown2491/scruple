@@ -18,5 +18,5 @@ Closes #
 - [ ] Consensus rules in [`SPEC.md`](SPEC.md) remain unchanged, **or** `SPEC.md` has been updated and reviewed alongside this change.
 - [ ] No private keys, seeds, passphrases, or `.cookie` tokens are logged or persisted with insecure permissions.
 - [ ] Added or updated unit/integration/regression tests covering the change and relevant edge cases.
-- [ ] Verified locally with `cargo test --release --workspace` and `cargo clippy --workspace --all-targets -- -D clippy::correctness`.
+- [ ] Verified locally with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --release --workspace`.
 - [ ] Updated `README.md` / `CHANGELOG.md` if user-facing behavior changed.

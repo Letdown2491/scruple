@@ -180,14 +180,8 @@ impl ScrupleApp {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             ui.label(RichText::new("Tap roll:").color(p.text_muted));
                             for face in '1'..='6' {
-                                if small_pill_button(
-                                    ui,
-                                    p,
-                                    &face.to_string(),
-                                    None,
-                                    Some(p.accent),
-                                )
-                                .clicked()
+                                if small_pill_button(ui, p, &face.to_string(), None, Some(p.accent))
+                                    .clicked()
                                 {
                                     byoe.input.push(face);
                                 }

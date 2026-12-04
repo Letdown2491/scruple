@@ -28,11 +28,8 @@ fn temp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "scruple_it_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("scruple_it_{tag}_{}_{}", std::process::id(), nanos));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -95,7 +92,11 @@ fn multi_node_tcp_headers_first_sync_and_live_propagation() {
     assert_eq!(bob_utxos_b[0].1.output.amount, 40_000_000);
 
     // Node C connects to Node B dynamically via `add_peer` -> syncs to height 4.
-    let ctx_c = NodeContext::new(ChainState::new_in_memory(params), "127.0.0.1:0".into(), vec![]);
+    let ctx_c = NodeContext::new(
+        ChainState::new_in_memory(params),
+        "127.0.0.1:0".into(),
+        vec![],
+    );
     let _addr_c = start_p2p_with_addr(Arc::clone(&ctx_c)).unwrap();
     ctx_c.add_peer(&addr_b.to_string()).unwrap();
 
@@ -146,7 +147,9 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         assert_eq!(
             read_frame_with_magic(&mut stream, params.p2p_magic)
                 .unwrap()
@@ -188,7 +191,9 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
 
         // Subsequent TCP connection from the banned IP must be immediately closed without HELLO.
         let mut stream2 = TcpStream::connect(addr).unwrap();
-        stream2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         assert!(read_frame_with_magic(&mut stream2, params.p2p_magic).is_err());
 
         ctx.shutdown();
@@ -204,7 +209,9 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         assert_eq!(
             read_frame_with_magic(&mut stream, params.p2p_magic)
                 .unwrap()
@@ -241,7 +248,9 @@ fn peer_ban_scoring_on_invalid_pow_malformed_frames_and_bad_sqisign() {
         let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         assert_eq!(
             read_frame_with_magic(&mut stream, params.p2p_magic)
                 .unwrap()
@@ -363,7 +372,12 @@ fn live_tcp_dandelion_stem_and_embargo_fluff_propagation() {
     );
 
     // Originate tx in Dandelion++ stem phase.
-    ctx_origin.chain.lock().unwrap().add_to_mempool(tx.clone()).unwrap();
+    ctx_origin
+        .chain
+        .lock()
+        .unwrap()
+        .add_to_mempool(tx.clone())
+        .unwrap();
     ctx_origin.relay_tx(&tx, true);
 
     // Initially it enters stem_pool (not yet fluffed) and reaches ONLY the single stem peer.
@@ -391,7 +405,11 @@ fn live_tcp_dandelion_stem_and_embargo_fluff_propagation() {
 fn rpc_cookie_authentication_and_full_endpoint_suite() {
     let dir = temp_dir("rpc_suite");
     let params = NetworkParams::for_network(Network::Devnet);
-    let ctx = NodeContext::new(ChainState::new_in_memory(params), "127.0.0.1:0".into(), vec![]);
+    let ctx = NodeContext::new(
+        ChainState::new_in_memory(params),
+        "127.0.0.1:0".into(),
+        vec![],
+    );
     let (rpc_addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
     let addr_str = rpc_addr.to_string();
 
@@ -512,7 +530,8 @@ fn rpc_cookie_authentication_and_full_endpoint_suite() {
         .unwrap()
         .try_into()
         .unwrap();
-    let mut block = Block::from_bytes(&hex::decode(tpl["block_hex"].as_str().unwrap()).unwrap()).unwrap();
+    let mut block =
+        Block::from_bytes(&hex::decode(tpl["block_hex"].as_str().unwrap()).unwrap()).unwrap();
     let mut miner = RandomXMiner::new(RandomXMode::Light);
     let cancel = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(AtomicU64::new(0));
@@ -558,7 +577,13 @@ fn multithreaded_randomx_mining_and_cancellation() {
     let cancel = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(AtomicU64::new(0));
     let (blk, h) = chain
-        .mine_one_block_mt([0x12; 32], 4, false, Arc::clone(&cancel), Arc::clone(&counter))
+        .mine_one_block_mt(
+            [0x12; 32],
+            4,
+            false,
+            Arc::clone(&cancel),
+            Arc::clone(&counter),
+        )
         .unwrap()
         .expect("4-thread light mining should find devnet block");
     assert_eq!(h, 1);

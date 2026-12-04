@@ -241,10 +241,10 @@ fn cve_2012_2459_subtree_duplication_and_non_malleable_duplicate_invalidation() 
     assert!(u.len() >= 5);
 
     let mut txs = Vec::new();
-    for i in 0..5 {
+    for utxo in u.iter().take(5) {
         txs.push(
             alice
-                .build_and_sign_tx(&[u[i].clone()], bob, 10_000_000, 10_000)
+                .build_and_sign_tx(std::slice::from_ref(utxo), bob, 10_000_000, 10_000)
                 .unwrap(),
         );
     }
@@ -549,7 +549,7 @@ fn consensus_subdust_zero_fee_duplicate_outputs_auth_dedup_and_parallel_sig_veri
         vec![Output::new_v1(bob_hash, BLOCK_REWARD - 2_000)],
         &[(&alice_pk, &alice_sk)],
     );
-    let total_fees = 0 + 20_000_000 + 1_000 + 2_000;
+    let total_fees = 20_000_000 + 1_000 + 2_000;
     let cb = Transaction::new_coinbase(spend_h, alice_hash, BLOCK_REWARD + total_fees);
 
     // 4a. Corrupt 1 bit in the 4th tx's signature: parallel verifier MUST reject and mark invalid!
@@ -583,7 +583,10 @@ fn consensus_subdust_zero_fee_duplicate_outputs_auth_dedup_and_parallel_sig_veri
         vec![cb, subdust_zero_fee_tx, dup_out_tx, tx3, tx4],
         None,
     );
-    assert_eq!(chain.add_block(valid_parallel_blk, &mut pow).unwrap(), (7, true));
+    assert_eq!(
+        chain.add_block(valid_parallel_blk, &mut pow).unwrap(),
+        (7, true)
+    );
 
     // Verify Bob received the 1-grain UTXO and BOTH identical 40M outputs as distinct OutPoints.
     let bob_utxos = sorted_utxos(&chain, bob_hash);
@@ -626,10 +629,21 @@ fn consensus_subdust_zero_fee_duplicate_outputs_auth_dedup_and_parallel_sig_veri
         &[(&alice_pk, &alice_sk), (&bob_pk, &bob_sk)],
     );
     assert_eq!(multi_signer_tx.auth.len(), 2);
-    ChainState::validate_tx(&params, &multi_signer_tx, &chain.utxos(), chain.height() + 1).unwrap();
+    ChainState::validate_tx(
+        &params,
+        &multi_signer_tx,
+        &chain.utxos(),
+        chain.height() + 1,
+    )
+    .unwrap();
     multi_signer_tx.auth.swap(0, 1);
     assert!(matches!(
-        ChainState::validate_tx(&params, &multi_signer_tx, &chain.utxos(), chain.height() + 1),
+        ChainState::validate_tx(
+            &params,
+            &multi_signer_tx,
+            &chain.utxos(),
+            chain.height() + 1
+        ),
         Err(ChainError::InvalidTx(_))
     ));
 }
@@ -845,7 +859,10 @@ fn amount_overflow_guards_and_coinbase_payout_and_structure_boundaries() {
         &[(&alice_pk, &alice_sk)],
     );
     let err = ChainState::validate_tx(&params, &out_overflow_tx, &big_utxos, 10).unwrap_err();
-    assert!(err.to_string().contains("output sum overflow"), "got: {err}");
+    assert!(
+        err.to_string().contains("output sum overflow"),
+        "got: {err}"
+    );
 
     // 2. Input sum u64 overflow in normal tx (`(u64::MAX - 10) + 11`).
     let in_overflow_tx = build_exact_v1_tx(
@@ -1015,7 +1032,11 @@ fn header_validation_mtp11_future_drift_version_target_bits_and_pow() {
 
     // Helper: compute expected MTP-11 of the current active chain (last <= 11 headers, index len/2).
     let expected_mtp = |c: &ChainState| -> u64 {
-        let mut ts: Vec<u64> = c.recent_headers(11).into_iter().map(|h| h.timestamp).collect();
+        let mut ts: Vec<u64> = c
+            .recent_headers(11)
+            .into_iter()
+            .map(|h| h.timestamp)
+            .collect();
         ts.sort_unstable();
         ts[ts.len() / 2]
     };
@@ -1250,10 +1271,7 @@ fn lwma_exact_fixed_point_window_truncation_dt_clamp_and_randomx_epoch_boundarie
     }
     let tail_start = long_headers.len();
     for i in 0..=(LWMA_WINDOW as u64) {
-        long_headers.push(make_hdr(
-            2_000_000 + i * 250,
-            main.initial_target_bits,
-        ));
+        long_headers.push(make_hdr(2_000_000 + i * 250, main.initial_target_bits));
     }
     assert_eq!(
         next_target_bits(&main, &long_headers),
@@ -1264,7 +1282,10 @@ fn lwma_exact_fixed_point_window_truncation_dt_clamp_and_randomx_epoch_boundarie
     // 3. Upper solve-time clamp at 6 * T = 1800s: a 1800s gap must yield identical bits to 100,000s.
     let gap_1800 = vec![
         make_hdr(1_000_000, main.initial_target_bits),
-        make_hdr(1_000_000 + 6 * main.target_block_time_secs, main.initial_target_bits),
+        make_hdr(
+            1_000_000 + 6 * main.target_block_time_secs,
+            main.initial_target_bits,
+        ),
     ];
     let gap_huge = vec![
         make_hdr(1_000_000, main.initial_target_bits),
@@ -1555,7 +1576,8 @@ fn pruning_exact_reorg_boundary_txindex_toggle_corrupt_db_and_legacy_migration()
     let dir_prune = temp_dir("prune_exact_boundary");
     let mut chain_blocks = Vec::new();
     {
-        let mut chain = ChainState::open_with_options(params, &dir_prune, Some(3), &mut pow).unwrap();
+        let mut chain =
+            ChainState::open_with_options(params, &dir_prune, Some(3), &mut pow).unwrap();
         for _ in 0..6 {
             let (b, _, _) = chain.mine_one_block(miner_a, &mut pow).unwrap();
             chain_blocks.push(b);
@@ -1656,7 +1678,11 @@ fn pruning_exact_reorg_boundary_txindex_toggle_corrupt_db_and_legacy_migration()
 
     // 3. Corrupted `chain.redb` file fails cleanly with Storage error (never panics).
     let dir_corrupt = temp_dir("corrupt_redb");
-    fs::write(dir_corrupt.join("chain.redb"), b"not-a-valid-redb-file-header").unwrap();
+    fs::write(
+        dir_corrupt.join("chain.redb"),
+        b"not-a-valid-redb-file-header",
+    )
+    .unwrap();
     assert!(matches!(
         ChainState::open(params, &dir_corrupt, &mut pow),
         Err(ChainError::Storage(StorageError::Database(_)))
@@ -1931,14 +1957,12 @@ fn witness_malleability_domain_separation_and_bech32m_strictness() {
     assert!(verify_signature(&alice_pk, &spend_digest, &rbf_sig).is_err());
 
     // 1-of-1 v2 multisig address hash is domain-separated from v1 single-sig address hash.
-    assert_ne!(
-        multisig_address_hash(1, &[alice_pk]).unwrap(),
-        alice_hash
-    );
+    assert_ne!(multisig_address_hash(1, &[alice_pk]).unwrap(), alice_hash);
 
     // 3. Bech32m strictness: BIP-173 Bech32 (constant = 1) checksum MUST be rejected (only BIP-350
     //    Bech32m is valid), and invalid characters / empty / wrong-length strings must be rejected.
-    let valid_bech32m = format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &alice_hash);
+    let valid_bech32m =
+        format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &alice_hash);
     assert_eq!(
         parse_address(&valid_bech32m).unwrap(),
         (ADDR_VERSION_SQISIGN_L1, alice_hash)
@@ -1999,8 +2023,10 @@ fn witness_malleability_domain_separation_and_bech32m_strictness() {
     assert!(parse_address("xsl1qqqqqqq").is_err());
 
     // Sanity check: confirm DUST_FLOOR > CONSENSUS_MIN_OUTPUT and MIN_RELAY_FEE_PER_BYTE >= 1.
-    assert!(DUST_FLOOR > CONSENSUS_MIN_OUTPUT);
-    assert!(MIN_RELAY_FEE_PER_BYTE >= 1);
+    const {
+        assert!(DUST_FLOOR > CONSENSUS_MIN_OUTPUT);
+        assert!(MIN_RELAY_FEE_PER_BYTE >= 1);
+    }
 
     // Non-zero trailing padding bits in Bech32m payload (valid BIP-350 checksum, but last 4 padding
     // bits of the 52nd 5-bit word are non-zero) MUST be rejected!
@@ -2122,11 +2148,17 @@ fn shorter_heavier_lwma_reorg_truncates_height_tables_and_persists_cleanly() {
         assert_eq!(node.get_tx_location(&slow_b4_cb), Some((4, 0)));
 
         // Fast block 1 (work 17 <= 31) stays side branch.
-        assert_eq!(node.add_block(fast_blocks[0].clone(), &mut pow).unwrap(), (1, false));
+        assert_eq!(
+            node.add_block(fast_blocks[0].clone(), &mut pow).unwrap(),
+            (1, false)
+        );
         assert_eq!(node.height(), 4);
 
         // Fast block 2 (work 49 > 31) triggers shorter-but-heavier reorg from height 4 -> height 2!
-        assert_eq!(node.add_block(fast_blocks[1].clone(), &mut pow).unwrap(), (2, true));
+        assert_eq!(
+            node.add_block(fast_blocks[1].clone(), &mut pow).unwrap(),
+            (2, true)
+        );
         assert_eq!(node.height(), 2);
         assert_eq!(node.header_height(), 2);
         assert_eq!(node.tip_hash(), fast_blocks[1].header.block_hash());

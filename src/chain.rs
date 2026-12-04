@@ -108,11 +108,7 @@ pub enum ChainError {
     #[error("invalid transaction: {0}")]
     InvalidTx(String),
     #[error("transaction fee too low: {fee} grains < minimum {min_fee} grains for {size} B ({MIN_RELAY_FEE_PER_BYTE} grain/B)")]
-    FeeTooLow {
-        fee: u64,
-        min_fee: u64,
-        size: usize,
-    },
+    FeeTooLow { fee: u64, min_fee: u64, size: usize },
     #[error("mempool full: transaction fee rate too low to displace existing entries")]
     MempoolFull,
     #[error("cannot reorg to height {fork_height} below pruned height {pruned_below}")]
@@ -773,11 +769,7 @@ impl ChainState {
 
     /// Returns `true` iff a validated header for `hash` is known.
     pub fn has_header(&self, hash: &Hash32) -> bool {
-        self.store
-            .get_header_entry(hash)
-            .ok()
-            .flatten()
-            .is_some()
+        self.store.get_header_entry(hash).ok().flatten().is_some()
     }
 
     pub fn get_index_entry(&self, hash: &Hash32) -> Option<BlockIndexEntry> {
@@ -838,7 +830,8 @@ impl ChainState {
         } else {
             0
         };
-        let mut out = Vec::with_capacity(limit.min(tip_h.saturating_sub(min_h).saturating_add(1) as usize));
+        let mut out =
+            Vec::with_capacity(limit.min(tip_h.saturating_sub(min_h).saturating_add(1) as usize));
         let mut h = tip_h;
         loop {
             if let Some(b) = self.get_block_by_height(h) {
@@ -1097,7 +1090,11 @@ impl ChainState {
         let mut start_height: u64 = 1;
         for hash in locator {
             if let Ok(Some(entry)) = self.store.get_header_entry(hash) {
-                if self.store.get_best_header_hash_at(entry.height).ok().flatten()
+                if self
+                    .store
+                    .get_best_header_hash_at(entry.height)
+                    .ok()
+                    .flatten()
                     == Some(*hash)
                 {
                     start_height = entry.height.saturating_add(1);
@@ -1132,11 +1129,7 @@ impl ChainState {
         let best_h = self.header_height();
 
         // Fast path: active tip is on the best header chain (standard IBD / catch-up).
-        let start_h = if self
-            .store
-            .get_best_header_hash_at(tip_h)
-            .ok()
-            .flatten()
+        let start_h = if self.store.get_best_header_hash_at(tip_h).ok().flatten()
             == Some(self.tip_entry.hash)
         {
             tip_h + 1
@@ -1145,7 +1138,7 @@ impl ChainState {
             let mut lo = 0u64;
             let mut hi = tip_h.min(best_h);
             while lo < hi {
-                let mid = lo + (hi - lo + 1) / 2;
+                let mid = lo + (hi - lo).div_ceil(2);
                 let a = self.store.get_active_hash_at(mid).ok().flatten();
                 let b = self.store.get_best_header_hash_at(mid).ok().flatten();
                 if a.is_some() && a == b {
@@ -1471,10 +1464,9 @@ impl ChainState {
         let mut rollback = Vec::new();
         let mut h = self.height();
         while h > fork_height {
-            let hash = self
-                .store
-                .get_active_hash_at(h)?
-                .ok_or_else(|| StorageError::Corrupt(format!("missing active hash at height {h}")))?;
+            let hash = self.store.get_active_hash_at(h)?.ok_or_else(|| {
+                StorageError::Corrupt(format!("missing active hash at height {h}"))
+            })?;
             rollback.push(hash);
             h -= 1;
         }
@@ -1982,10 +1974,7 @@ impl ChainState {
     ///      drop, or redirect a merchant's payment output on honest nodes.
     ///
     /// Returns `(new_txid, new_fee, replaced_txids)`.
-    pub fn add_rbf_bump(
-        &mut self,
-        bump: TxBump,
-    ) -> Result<(Hash32, u64, Vec<Hash32>), ChainError> {
+    pub fn add_rbf_bump(&mut self, bump: TxBump) -> Result<(Hash32, u64, Vec<Hash32>), ChainError> {
         if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
             return Err(ChainError::InvalidTx(format!(
                 "too many RBF shrink proofs ({} > {MAX_RBF_SHRINK_PROOFS})",
@@ -2423,10 +2412,13 @@ impl ChainState {
 
             // Roll back active blocks from current tip down to fork_height + 1.
             for rb_hash in &rollback_hashes {
-                let undo = self.store.get_undo(rb_hash)?.ok_or(ChainError::PrunedReorg {
-                    fork_height,
-                    pruned_below: self.pruned_below_height,
-                })?;
+                let undo = self
+                    .store
+                    .get_undo(rb_hash)?
+                    .ok_or(ChainError::PrunedReorg {
+                        fork_height,
+                        pruned_below: self.pruned_below_height,
+                    })?;
                 overlay.rollback(&undo)?;
                 if became_tip {
                     if let Some(old_blk) = self.store.get_block(rb_hash)? {
@@ -2447,12 +2439,13 @@ impl ChainState {
             let mut undo_entries = Vec::with_capacity(side_hashes.len() + 1);
             for (idx, shash) in side_hashes.iter().enumerate() {
                 let sh = fork_height + 1 + idx as u64;
-                let sblk = self.store.get_block(shash)?.ok_or_else(|| {
-                    ChainError::PrunedReorg {
+                let sblk = self
+                    .store
+                    .get_block(shash)?
+                    .ok_or_else(|| ChainError::PrunedReorg {
                         fork_height,
                         pruned_below: self.pruned_below_height,
-                    }
-                })?;
+                    })?;
                 let su = Self::apply_block_txs_overlay(&self.params, &sblk, sh, &mut overlay)?;
                 if became_tip {
                     confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
@@ -2928,7 +2921,8 @@ impl ChainState {
     ) -> Result<(), ChainError> {
         let mtp = self.median_time_past(self.tip_hash());
         let min_ts = mtp.saturating_add(1);
-        let initial_wait = min_ts.saturating_sub(now_unix_secs().saturating_add(MAX_FUTURE_BLOCK_TIME));
+        let initial_wait =
+            min_ts.saturating_sub(now_unix_secs().saturating_add(MAX_FUTURE_BLOCK_TIME));
         if initial_wait == 0 {
             return Ok(());
         }
@@ -3086,8 +3080,7 @@ mod tests {
         let tip_hash;
         {
             // Prune keeping last 3 full blocks.
-            let mut chain =
-                ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
+            let mut chain = ChainState::open_with_options(params, &dir, Some(3), &mut pow).unwrap();
             for i in 1..=6 {
                 let addr = if i % 2 == 0 { miner_b } else { miner_a };
                 let (_b, h, _) = chain.mine_one_block(addr, &mut pow).unwrap();
@@ -3311,11 +3304,7 @@ mod tests {
     }
 
     /// Helper to solve PoW on a custom-built block against `chain`'s current tip.
-    fn solve_custom_block(
-        chain: &ChainState,
-        mut block: Block,
-        pow: &mut RandomXEngine,
-    ) -> Block {
+    fn solve_custom_block(chain: &ChainState, mut block: Block, pow: &mut RandomXEngine) -> Block {
         let next_h = chain.height() + 1;
         let seed = chain.randomx_seed_for(next_h, block.header.prev_hash);
         loop {
@@ -3473,7 +3462,11 @@ mod tests {
             .build_and_sign_tx(&[(intra_op, intra_utxo)], bob_hash, 10_000_000, 10_000)
             .unwrap();
         let cb_with_fees = Transaction::new_coinbase(4, alice_hash, BLOCK_REWARD + 20_000);
-        let blk_intra = make_block(&chain, vec![cb_with_fees, valid_tx.clone(), tx_intra], &mut pow);
+        let blk_intra = make_block(
+            &chain,
+            vec![cb_with_fees, valid_tx.clone(), tx_intra],
+            &mut pow,
+        );
         assert!(matches!(
             chain.add_block(blk_intra, &mut pow),
             Err(ChainError::InvalidTx(_))
@@ -3571,7 +3564,10 @@ mod tests {
             assert_eq!(mp_res.fee, Some(100_000));
             assert_eq!(mp_res.inputs.len(), 1);
             assert_eq!(
-                mp_res.inputs[0].prev_output.as_ref().map(|o| (o.addr_hash, o.amount)),
+                mp_res.inputs[0]
+                    .prev_output
+                    .as_ref()
+                    .map(|o| (o.addr_hash, o.amount)),
                 Some((alice_hash, BLOCK_REWARD))
             );
 
@@ -3590,7 +3586,10 @@ mod tests {
             assert_eq!(conf_res.confirmations, 1);
             assert_eq!(conf_res.fee, Some(100_000));
             assert_eq!(
-                conf_res.inputs[0].prev_output.as_ref().map(|o| (o.addr_hash, o.amount)),
+                conf_res.inputs[0]
+                    .prev_output
+                    .as_ref()
+                    .map(|o| (o.addr_hash, o.amount)),
                 Some((alice_hash, BLOCK_REWARD))
             );
 
@@ -3780,7 +3779,9 @@ mod tests {
 
         // 2h. Unsupported v3 output rejected.
         let mut bad_ver_tx = ms_tx.clone();
-        bad_ver_tx.outputs.push(Output::new(3, [0x99; 32], DUST_FLOOR));
+        bad_ver_tx
+            .outputs
+            .push(Output::new(3, [0x99; 32], DUST_FLOOR));
         bad_ver_tx.outputs.sort();
         assert!(ChainState::validate_tx(&params, &bad_ver_tx, &utxo_map, spend_h).is_err());
 

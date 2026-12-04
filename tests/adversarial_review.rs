@@ -60,7 +60,14 @@ fn sorted_utxos(chain: &ChainState, addr: [u8; 32]) -> Vec<(OutPoint, Utxo)> {
 
 /// Shared fixture: a devnet chain with 4 blocks mined to Alice (heights 1..=3 mature at height 5),
 /// plus a clone of the same 4 blocks so a second node can be brought to the same tip.
-fn fixture() -> (NetworkParams, RandomXEngine, ChainState, Vec<Block>, Wallet, [u8; 32]) {
+fn fixture() -> (
+    NetworkParams,
+    RandomXEngine,
+    ChainState,
+    Vec<Block>,
+    Wallet,
+    [u8; 32],
+) {
     let params = NetworkParams::for_network(Network::Devnet);
     let mut pow = RandomXEngine::new();
     let (alice, _) = Wallet::create_new();
@@ -99,7 +106,11 @@ fn merkle_duplication_mutation_does_not_poison_block_hash() {
         .unwrap();
     let height = chain.height() + 1;
     let cb = Transaction::new_coinbase(height, [0x11; 32], BLOCK_REWARD + 200_000);
-    let valid = seal(&chain, &mut pow, vec![cb.clone(), tx_a.clone(), tx_b.clone()]);
+    let valid = seal(
+        &chain,
+        &mut pow,
+        vec![cb.clone(), tx_a.clone(), tx_b.clone()],
+    );
 
     let mut mutated = valid.clone();
     mutated.transactions.push(tx_b.clone());

@@ -5,9 +5,7 @@ use rand_chacha::ChaCha20Rng;
 
 use scruple::chain::{genesis_block, ChainState};
 use scruple::codec::{CodecError, Decoder, Encoder};
-use scruple::p2p::{
-    decode_get_headers, decode_headers, decode_hello, decode_peers, read_frame,
-};
+use scruple::p2p::{decode_get_headers, decode_headers, decode_hello, decode_peers, read_frame};
 use scruple::params::{Network, NetworkParams};
 use scruple::pow::{bits_to_target, next_target_bits, target_to_bits, RandomXEngine, U256};
 use scruple::types::{Block, BlockHeader, OutPoint, Output, Transaction, TxAuth};
@@ -64,7 +62,9 @@ fn codec_varint_non_canonical_overflow_and_roundtrip() {
     let overflows: &[&[u8]] = &[
         &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
         &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02],
-        &[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+        &[
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+        ],
         &[0xff; 16],
     ];
     for case in overflows {
@@ -248,7 +248,10 @@ fn lwma_difficulty_clamping_and_monotonicity_properties() {
             ))
             .unwrap();
             let max_bound = bits_to_target(target_to_bits(
-                base_target.saturating_mul_u64(2).min(max_target).max(min_bound),
+                base_target
+                    .saturating_mul_u64(2)
+                    .min(max_target)
+                    .max(min_bound),
             ))
             .unwrap();
 

@@ -165,7 +165,11 @@ pub fn action_button(
     };
     let (rect, resp) = ui.allocate_exact_size(
         Vec2::new(desired_w, height),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let resp = if enabled {
         resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -179,7 +183,11 @@ pub fn action_button(
     let (fill, stroke, fg) = match tone {
         ButtonTone::Primary => {
             if !enabled {
-                (p.bg_elevated, Stroke::new(1.0, p.border_subtle), p.text_muted)
+                (
+                    p.bg_elevated,
+                    Stroke::new(1.0, p.border_subtle),
+                    p.text_muted,
+                )
             } else if active {
                 (p.accent_active, Stroke::NONE, p.text_on_accent)
             } else if hovered {
@@ -192,11 +200,23 @@ pub fn action_button(
             if !enabled {
                 (p.bg_inset, Stroke::new(1.0, p.border_subtle), p.text_muted)
             } else if active {
-                (p.bg_active, Stroke::new(1.0, p.border_strong), p.text_primary)
+                (
+                    p.bg_active,
+                    Stroke::new(1.0, p.border_strong),
+                    p.text_primary,
+                )
             } else if hovered {
-                (p.bg_hover, Stroke::new(1.0, p.border_strong), p.text_primary)
+                (
+                    p.bg_hover,
+                    Stroke::new(1.0, p.border_strong),
+                    p.text_primary,
+                )
             } else {
-                (p.bg_elevated, Stroke::new(1.0, p.border_default), p.text_primary)
+                (
+                    p.bg_elevated,
+                    Stroke::new(1.0, p.border_default),
+                    p.text_primary,
+                )
             }
         }
         ButtonTone::Danger => {
@@ -215,7 +235,11 @@ pub fn action_button(
                     p.danger,
                 )
             } else {
-                (p.tint(p.danger), Stroke::new(1.0, p.tint_border(p.danger)), p.danger)
+                (
+                    p.tint(p.danger),
+                    Stroke::new(1.0, p.tint_border(p.danger)),
+                    p.danger,
+                )
             }
         }
         ButtonTone::Subtle => {
@@ -232,12 +256,19 @@ pub fn action_button(
     };
 
     let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(8), fill, stroke, egui::StrokeKind::Inside);
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 
     let total_content_w = galley.size().x + icon_w;
     let mut x = rect.center().x - total_content_w * 0.5;
     if let Some(ic) = icon {
-        let ic_rect = Rect::from_center_size(Pos2::new(x + 7.5, rect.center().y), Vec2::splat(14.5));
+        let ic_rect =
+            Rect::from_center_size(Pos2::new(x + 7.5, rect.center().y), Vec2::splat(14.5));
         paint_icon(painter, ic_rect, ic, fg);
         x += icon_w;
     }
@@ -284,18 +315,36 @@ pub fn small_pill_button(
     } else {
         (
             if hovered { p.bg_hover } else { p.bg_elevated },
-            Stroke::new(1.0, if hovered { p.border_strong } else { p.border_default }),
-            if hovered { p.text_primary } else { p.text_secondary },
+            Stroke::new(
+                1.0,
+                if hovered {
+                    p.border_strong
+                } else {
+                    p.border_default
+                },
+            ),
+            if hovered {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
         )
     };
 
     let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(6), fill, stroke, egui::StrokeKind::Inside);
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 
     let total_w = galley.size().x + icon_w;
     let mut x = rect.center().x - total_w * 0.5;
     if let Some(ic) = icon {
-        let ic_rect = Rect::from_center_size(Pos2::new(x + 6.0, rect.center().y), Vec2::splat(12.0));
+        let ic_rect =
+            Rect::from_center_size(Pos2::new(x + 6.0, rect.center().y), Vec2::splat(12.0));
         paint_icon(painter, ic_rect, ic, fg);
         x += icon_w;
     }
@@ -330,7 +379,11 @@ pub fn icon_button(ui: &mut Ui, p: &Palette, icon: Icon, size: f32, tooltip: &st
     } else {
         Stroke::NONE
     };
-    let fg = if hovered { p.text_primary } else { p.text_secondary };
+    let fg = if hovered {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
 
     ui.painter().rect(
         rect,
@@ -373,7 +426,11 @@ pub fn nav_item(
         Stroke::NONE
     };
     let fg = if selected {
-        if p.dark { p.text_primary } else { p.accent_active }
+        if p.dark {
+            p.text_primary
+        } else {
+            p.accent_active
+        }
     } else if hovered {
         p.text_primary
     } else {
@@ -382,7 +439,13 @@ pub fn nav_item(
     let icon_col = if selected { p.accent } else { fg };
 
     let painter = ui.painter();
-    painter.rect(rect, CornerRadius::same(8), fill, stroke, egui::StrokeKind::Inside);
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 
     if selected {
         let bar = Rect::from_min_size(
@@ -402,7 +465,14 @@ pub fn nav_item(
         Pos2::new(rect.min.x + 36.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::new(13.0, if selected { font_semibold() } else { FontFamily::Proportional }),
+        FontId::new(
+            13.0,
+            if selected {
+                font_semibold()
+            } else {
+                FontFamily::Proportional
+            },
+        ),
         fg,
     );
 
@@ -423,8 +493,19 @@ pub fn nav_item(
         painter.rect(
             b_rect,
             CornerRadius::same(9),
-            if selected { p.tint(p.accent) } else { p.bg_elevated },
-            Stroke::new(1.0, if selected { p.accent_border } else { p.border_subtle }),
+            if selected {
+                p.tint(p.accent)
+            } else {
+                p.bg_elevated
+            },
+            Stroke::new(
+                1.0,
+                if selected {
+                    p.accent_border
+                } else {
+                    p.border_subtle
+                },
+            ),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -457,8 +538,19 @@ pub fn segmented_control<T: Copy + PartialEq>(
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (val, text) in options {
                     let selected = *current == *val;
-                    let font = FontId::new(12.0, if selected { font_semibold() } else { FontFamily::Proportional });
-                    let galley = ui.painter().layout_no_wrap((*text).to_owned(), font.clone(), Color32::WHITE);
+                    let font = FontId::new(
+                        12.0,
+                        if selected {
+                            font_semibold()
+                        } else {
+                            FontFamily::Proportional
+                        },
+                    );
+                    let galley = ui.painter().layout_no_wrap(
+                        (*text).to_owned(),
+                        font.clone(),
+                        Color32::WHITE,
+                    );
                     let w = galley.size().x + 18.0;
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -488,7 +580,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
                         stroke,
                         egui::StrokeKind::Inside,
                     );
-                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, *text, font, fg);
+                    ui.painter()
+                        .text(rect.center(), Align2::CENTER_CENTER, *text, font, fg);
 
                     if resp.clicked() && !selected {
                         *current = *val;
@@ -547,7 +640,8 @@ pub fn metric_tile(
 /// Circular directional icon badge for transactions (Received, Sent, Mined, Self).
 pub fn tx_direction_icon(ui: &mut Ui, p: &Palette, icon: Icon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 13.5, p.tint(color));
+    ui.painter()
+        .circle_filled(rect.center(), 13.5, p.tint(color));
     ui.painter()
         .circle_stroke(rect.center(), 13.5, Stroke::new(1.0, p.tint_border(color)));
     let ic = Rect::from_center_size(rect.center(), Vec2::splat(13.5));
@@ -577,7 +671,15 @@ pub fn sparkline_chart(ui: &mut Ui, p: &Palette, samples: &[u64], color: Color32
         let y = inner.min.y + inner.height() * frac;
         painter.line_segment(
             [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(p.border_subtle.r(), p.border_subtle.g(), p.border_subtle.b(), 140)),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(
+                    p.border_subtle.r(),
+                    p.border_subtle.g(),
+                    p.border_subtle.b(),
+                    140,
+                ),
+            ),
         );
     }
 
@@ -604,7 +706,12 @@ pub fn sparkline_chart(ui: &mut Ui, p: &Palette, samples: &[u64], color: Color32
     }
 
     // Soft tinted area polygon under the sparkline
-    let area_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if p.dark { 28 } else { 32 });
+    let area_fill = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if p.dark { 28 } else { 32 },
+    );
     let mut mesh = egui::Mesh::default();
     for i in 0..pts.len() - 1 {
         let a = pts[i];
@@ -654,10 +761,8 @@ pub fn qr_card(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
             let n = w + quiet * 2;
             let cell = size / n as f32;
             let outer_pad = 10.0;
-            let (outer_rect, _) = ui.allocate_exact_size(
-                Vec2::splat(size + outer_pad * 2.0),
-                Sense::hover(),
-            );
+            let (outer_rect, _) =
+                ui.allocate_exact_size(Vec2::splat(size + outer_pad * 2.0), Sense::hover());
             let painter = ui.painter();
             painter.rect(
                 outer_rect,
@@ -703,7 +808,8 @@ pub fn progress_bar(ui: &mut Ui, p: &Palette, frac: f32, fill_color: Color32, he
     let clamped = frac.clamp(0.0, 1.0);
     if clamped > 0.0 {
         let fill_w = (rect.width() * clamped).max(height);
-        let fill_rect = Rect::from_min_size(rect.min, Vec2::new(fill_w.min(rect.width()), rect.height()));
+        let fill_rect =
+            Rect::from_min_size(rect.min, Vec2::new(fill_w.min(rect.width()), rect.height()));
         ui.painter().rect_filled(fill_rect, radius, fill_color);
     }
 }
@@ -837,8 +943,10 @@ pub fn show_toast(ctx: &egui::Context, p: &Palette, is_err: bool, msg: &str) -> 
                     ui.set_max_width(520.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 9.0;
-                        let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                        ui.painter().circle_filled(badge_r.center(), 10.5, p.tint(accent));
+                        let (badge_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(badge_r.center(), 10.5, p.tint(accent));
                         paint_icon(
                             ui.painter(),
                             Rect::from_center_size(badge_r.center(), Vec2::splat(12.0)),

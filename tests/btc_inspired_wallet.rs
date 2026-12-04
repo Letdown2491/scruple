@@ -178,10 +178,7 @@ fn coin_selection_exact_match_changeless_spend_and_dust_boundary() {
     assert_eq!(prev_sub.output_count, 1);
     assert_eq!(prev_sub.change_amount, 0);
     assert!(prev_sub.change_absorbed_as_fee > 0);
-    assert_eq!(
-        prev_sub.send_amount + prev_sub.fee,
-        BLOCK_REWARD
-    );
+    assert_eq!(prev_sub.send_amount + prev_sub.fee, BLOCK_REWARD);
 
     // 2b. Remainder == DUST_FLOOR (exact 5,000 grains) -> MUST create a 2-output tx with exact 5,000-grain change!
     let amt_exact_dust = BLOCK_REWARD - exact_2out_fee - DUST_FLOOR;
@@ -340,7 +337,10 @@ fn coin_selection_fragmented_utxo_set_max_tx_io_and_batch_send_edges() {
     // 1. Fragmented UTXO set: 1,200 small UTXOs on the SAME address (> MAX_TX_IO = 1,024).
     let mut fragmented = Vec::with_capacity(1_200);
     for i in 0..1_200u64 {
-        fragmented.push((make_op(1 + i, 0, 0), make_utxo(addr0, 10_000, (i & 0xff) as u8)));
+        fragmented.push((
+            make_op(1 + i, 0, 0),
+            make_utxo(addr0, 10_000, (i & 0xff) as u8),
+        ));
     }
 
     // Standard Send Max over 1,200 UTXOs exceeds MAX_TX_IO cleanly.
@@ -381,9 +381,16 @@ fn coin_selection_fragmented_utxo_set_max_tx_io_and_batch_send_edges() {
         )
         .expect("sign 1,024-input same-address consolidation tx");
     assert_eq!(sweep_tx.inputs.len(), MAX_TX_IO);
-    assert_eq!(sweep_tx.auth.len(), 1, "1,024 same-address inputs need only 1 SQIsign sig");
+    assert_eq!(
+        sweep_tx.auth.len(),
+        1,
+        "1,024 same-address inputs need only 1 SQIsign sig"
+    );
     assert_eq!(sweep_tx.to_bytes().len(), built_prev.exact_bytes);
-    assert_eq!(Transaction::from_bytes(&sweep_tx.to_bytes()).unwrap(), sweep_tx);
+    assert_eq!(
+        Transaction::from_bytes(&sweep_tx.to_bytes()).unwrap(),
+        sweep_tx
+    );
 
     // 2. Multi-recipient batch edge cases:
     //    - Empty recipients rejected
@@ -393,7 +400,14 @@ fn coin_selection_fragmented_utxo_set_max_tx_io_and_batch_send_edges() {
     let big_op = make_op(5_000, 0, 0);
     let big_utxo = make_utxo(addr0, BLOCK_REWARD, 7);
     assert!(w
-        .build_and_sign_multi_recipient_tx(&[(big_op, big_utxo.clone())], None, &[], 1, None, |_| false)
+        .build_and_sign_multi_recipient_tx(
+            &[(big_op, big_utxo.clone())],
+            None,
+            &[],
+            1,
+            None,
+            |_| false
+        )
         .is_err());
 
     let too_many_recips: Vec<(u8, Hash32, u64)> = (0..=MAX_TX_IO)
@@ -471,7 +485,9 @@ fn regression_multi_recipient_max_tx_io_refuses_large_change_burn_but_allows_exa
         .collect();
 
     let err = w
-        .build_and_sign_multi_recipient_tx(&[(op, huge_utxo)], None, &recipients, 1, None, |_| false)
+        .build_and_sign_multi_recipient_tx(&[(op, huge_utxo)], None, &recipients, 1, None, |_| {
+            false
+        })
         .expect_err("must refuse to burn ~99.95 XSL as excess fee when MAX_TX_IO blocks change");
     assert!(
         err.to_string().contains("MAX_TX_IO") && err.to_string().contains("refusing to burn"),
@@ -496,7 +512,8 @@ fn regression_multi_recipient_max_tx_io_refuses_large_change_burn_but_allows_exa
 }
 
 #[test]
-fn regression_coin_control_near_max_tx_size_refuses_large_burn_but_allows_high_feerate_dust_absorption() {
+fn regression_coin_control_near_max_tx_size_refuses_large_burn_but_allows_high_feerate_dust_absorption(
+) {
     // Regression for Bug 1b (`src/wallet.rs`, `prepare_coin_control_plan`):
     // 1. When 2-output tx exceeds `MAX_TX_SIZE` while 1-output fits, refuse to burn >= DUST_FLOOR!
     let w = make_synthetic_key_wallet(390);
@@ -595,7 +612,11 @@ fn regression_multi_recipient_spends_economical_same_address_utxo_group() {
             |_| false,
         )
         .expect("multi-recipient auto-selection must spend economical same-address UTXO group");
-    assert_eq!(tx.auth.len(), 1, "all selected inputs share 1 deduplicated SQIsign sig");
+    assert_eq!(
+        tx.auth.len(),
+        1,
+        "all selected inputs share 1 deduplicated SQIsign sig"
+    );
     assert_eq!(prev.send_amount, 100_000);
     assert_eq!(tx.to_bytes().len(), prev.exact_bytes);
 }
@@ -674,7 +695,10 @@ fn wallet_reorg_and_double_spend_balance_utxo_recovery_and_sighash_safety() {
     // Fork A confirms tx_op2_bob in block 7.
     chain_a.add_to_mempool(tx_op2_bob.clone()).unwrap();
     chain_a.mine_one_block(miner_a, &mut pow).unwrap();
-    assert!(chain_a.utxos_for_addresses(&[bob_hash]).iter().any(|(_, u)| u.output.amount == 30_000_000));
+    assert!(chain_a
+        .utxos_for_addresses(&[bob_hash])
+        .iter()
+        .any(|(_, u)| u.output.amount == 30_000_000));
 
     // Fork B confirms conflicting tx_op2_carol in block 7' and extends with block 8'.
     chain_b.add_to_mempool(tx_op2_carol.clone()).unwrap();
@@ -686,7 +710,10 @@ fn wallet_reorg_and_double_spend_balance_utxo_recovery_and_sighash_safety() {
     assert!(is_best_8);
 
     // Carol holds 0.6 XSL, Bob holds 0, tx_op2_bob is NOT in mempool and rejected if re-submitted!
-    assert!(chain_a.utxos_for_addresses(&[carol_hash]).iter().any(|(_, u)| u.output.amount == 60_000_000));
+    assert!(chain_a
+        .utxos_for_addresses(&[carol_hash])
+        .iter()
+        .any(|(_, u)| u.output.amount == 60_000_000));
     assert!(!chain_a.mempool_contains(&tx_op2_bob.txid()));
     assert!(matches!(
         chain_a.add_to_mempool(tx_op2_bob),
@@ -802,7 +829,10 @@ fn coinbase_maturity_boundary_and_unconfirmed_change_spend_rejection() {
         .build_and_sign_tx(&[(guessed_op, guessed_utxo)], bob_hash, 10_000_000, 100_000)
         .unwrap();
     assert!(
-        matches!(chain.add_to_mempool(unconf_child), Err(ChainError::InvalidTx(_))),
+        matches!(
+            chain.add_to_mempool(unconf_child),
+            Err(ChainError::InvalidTx(_))
+        ),
         "spending unconfirmed change via guessed positional OutPoint must be rejected"
     );
 
@@ -874,7 +904,9 @@ fn rbf_bump_chained_replacements_change_drop_self_transfer_and_exclusions() {
         bprev1.send_amount,
         bprev1.fee,
     );
-    let (_, _, replaced1) = chain.add_rbf_bump(bump1.clone()).expect("mempool accept bump1");
+    let (_, _, replaced1) = chain
+        .add_rbf_bump(bump1.clone())
+        .expect("mempool accept bump1");
     assert_eq!(replaced1, vec![tx1.txid()]);
 
     let (bump2, bprev2) = alice
@@ -889,7 +921,9 @@ fn rbf_bump_chained_replacements_change_drop_self_transfer_and_exclusions() {
         bprev2.send_amount,
         bprev2.fee,
     );
-    let (_, _, replaced2) = chain.add_rbf_bump(bump2.clone()).expect("mempool accept bump2");
+    let (_, _, replaced2) = chain
+        .add_rbf_bump(bump2.clone())
+        .expect("mempool accept bump2");
     assert_eq!(replaced2, vec![bump1.tx.txid()]);
 
     // Mine block confirming bump2 -> reconcile must mark ONLY bump2 confirmed, NEVER tx1 or bump1!
@@ -910,15 +944,25 @@ fn rbf_bump_chained_replacements_change_drop_self_transfer_and_exclusions() {
         .iter()
         .find(|e| e.txid_hex == hex::encode(bump2.tx.txid()))
         .unwrap();
-    assert!(!h_tx1.confirmed, "superseded tx1 must never be marked confirmed");
-    assert!(!h_bump1.confirmed, "superseded bump1 must never be marked confirmed");
+    assert!(
+        !h_tx1.confirmed,
+        "superseded tx1 must never be marked confirmed"
+    );
+    assert!(
+        !h_bump1.confirmed,
+        "superseded bump1 must never be marked confirmed"
+    );
     assert!(h_bump2.confirmed, "final bump2 must be marked confirmed");
 
     // Attempting to fee-bump an already-confirmed tx or a coinbase tx fails cleanly!
     let live_utxos = chain.utxos_for_addresses(&alice.address_hashes().unwrap());
-    assert!(alice.build_fee_bump_tx(&bump2.tx, &live_utxos, 20, |_| false).is_err());
+    assert!(alice
+        .build_fee_bump_tx(&bump2.tx, &live_utxos, 20, |_| false)
+        .is_err());
     let fake_cb = Transaction::new_coinbase(99, alice_hash, BLOCK_REWARD);
-    assert!(alice.build_fee_bump_tx(&fake_cb, &live_utxos, 20, |_| false).is_err());
+    assert!(alice
+        .build_fee_bump_tx(&fake_cb, &live_utxos, 20, |_| false)
+        .is_err());
 
     // 2. Change-shrink collapsing to 1-output change-drop when remaining change < DUST_FLOOR!
     //    Send BLOCK_REWARD - 6,000 grains at 1 gr/B -> change = ~5,659 grains (>= 5,000).
@@ -996,7 +1040,11 @@ fn rbf_bump_chained_replacements_change_drop_self_transfer_and_exclusions() {
     alice.unfreeze_outpoint(&utxos[3].0);
 
     // 4. 1-output self-transfer (Send Max to own receive address) can be fee-bumped via Strategy 1!
-    let self_recv = alice.try_next_receive_address().unwrap().addr_hash().unwrap();
+    let self_recv = alice
+        .try_next_receive_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let (tx_self, _) = alice
         .build_and_sign_tx_coin_control(
             &[utxos[3].clone()],
@@ -1073,7 +1121,10 @@ fn regression_reconcile_unconfirms_reorged_out_tx_and_handles_reconfirmation() {
     chain_a.add_block(b4, &mut pow).unwrap();
     let (_, is_best) = chain_a.add_block(b5, &mut pow).unwrap();
     assert!(is_best);
-    assert!(chain_a.get_utxo(&op1).is_some(), "op1 is unspent again after reorg");
+    assert!(
+        chain_a.get_utxo(&op1).is_some(),
+        "op1 is unspent again after reorg"
+    );
 
     // Both `reconcile_with_utxos_and_check` AND `reconcile_with_owned_outpoints` must un-confirm tx1!
     alice.reconcile_with_utxos_and_check(&chain_a.utxos(), |_| Some(false));
@@ -1174,7 +1225,10 @@ fn regression_multi_input_conflicted_tx_unlocks_surviving_utxo() {
     alice_owned_view.reconcile_with_owned_outpoints(&live_owned);
     assert!(!alice_owned_view.pending_spent.contains(&op2));
     assert_eq!(
-        alice_owned_view.tx_statuses.get(&tx_2in_hex).map(String::as_str),
+        alice_owned_view
+            .tx_statuses
+            .get(&tx_2in_hex)
+            .map(String::as_str),
         Some("dropped_reorg")
     );
 }
@@ -1201,7 +1255,8 @@ fn wallet_encryption_passphrase_rotation_unicode_and_salt_freshness() {
     // 1. Encrypt with Unicode + whitespace-sensitive passphrase (must NOT trim spaces!).
     let pass_a = "  量子-scruple-🔑-pass  ";
     let pass_a_trimmed = pass_a.trim();
-    w.save_encrypted(&path, pass_a).expect("encrypt with pass_a");
+    w.save_encrypted(&path, pass_a)
+        .expect("encrypt with pass_a");
 
     let env1: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1294,8 +1349,7 @@ fn wallet_corrupted_truncated_and_adversarial_envelope_rejection() {
 
     // 3. Unsupported envelope versions (0, 2) for both plaintext and encrypted envelopes.
     for bad_ver in [0u32, 2u32, 99u32] {
-        let mut v_plain: serde_json::Value =
-            serde_json::from_slice(&plain_bytes).unwrap();
+        let mut v_plain: serde_json::Value = serde_json::from_slice(&plain_bytes).unwrap();
         v_plain["version"] = serde_json::json!(bad_ver);
         fs::write(&path, serde_json::to_vec(&v_plain).unwrap()).unwrap();
         assert!(Wallet::load(&path, None).is_err());
@@ -1318,7 +1372,7 @@ fn wallet_corrupted_truncated_and_adversarial_envelope_rejection() {
         ("salt_hex", serde_json::json!("aa".repeat(8))), // truncated 8-byte salt
         ("salt_hex", serde_json::json!("ff".repeat(16))), // tampered salt (AAD mismatch)
         ("nonce_hex", serde_json::json!("bb".repeat(8))), // truncated 8-byte nonce
-        ("ciphertext_hex", serde_json::json!("")), // empty ciphertext
+        ("ciphertext_hex", serde_json::json!("")),       // empty ciphertext
         ("ciphertext_hex", serde_json::json!("zz".repeat(32))), // invalid hex
     ];
     for (field, val) in mutations {
@@ -1399,13 +1453,18 @@ fn hd_deep_address_recovery_gap_limit_boundaries_and_mnemonic_validation() {
         utxos.insert(make_op(op_h, 0, 0), make_utxo(h, 10_000_000, op_h as u8));
         op_h += 1;
     }
-    let beyond_hash = orig.derive_key_at(even_beyond_gap).unwrap().addr_hash().unwrap();
+    let beyond_hash = orig
+        .derive_key_at(even_beyond_gap)
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     utxos.insert(make_op(op_h, 0, 0), make_utxo(beyond_hash, 50_000_000, 99));
 
     // Recover starting with `gap_limit = 0` initial keys, then rescan with `gap_limit = 6`:
     // MUST discover all 4 even indices (0,12,24,36) and all 3 odd indices (1,11,23) = 70,000,000,
     // and STOP right before index 50 (which sits behind 6 consecutive unused evens 38..=48)!
-    let mut rec_gap6 = Wallet::from_mnemonic(&phrase, 0).expect("from_mnemonic with 0 initial keys");
+    let mut rec_gap6 =
+        Wallet::from_mnemonic(&phrase, 0).expect("from_mnemonic with 0 initial keys");
     assert_eq!(rec_gap6.keys.len(), 0);
     let sum6 = rec_gap6.rescan_utxos(&utxos, 6).expect("rescan gap=6");
     assert_eq!(sum6.matched_utxos, 7);
@@ -1521,7 +1580,10 @@ fn multisig_threshold_boundaries_1of1_15of15_and_oversigned_partial_tx() {
     pks_15_rev.reverse();
     let desc_15of15 = MultisigDescriptor::new(MAX_MULTISIG_KEYS as u8, pks_15_rev)
         .expect("valid 15-of-15 multisig");
-    assert_eq!(desc_15of15.auth_encoded_len(), 4 + 15 * PK_LEN + 15 * (1 + SIG_LEN));
+    assert_eq!(
+        desc_15of15.auth_encoded_len(),
+        4 + 15 * PK_LEN + 15 * (1 + SIG_LEN)
+    );
     let h_15of15 = desc_15of15.addr_hash().unwrap();
 
     // 4. 2-of-3 multisig for over-signed (3-of-3 collected) determinism check.
@@ -1554,7 +1616,9 @@ fn multisig_threshold_boundaries_1of1_15of15_and_oversigned_partial_tx() {
     .unwrap();
     assert_eq!(p_1of1.sign_with_wallet(&wallets[0]).unwrap(), 1);
     let tx_1of1 = p_1of1.finalize().unwrap();
-    chain.add_to_mempool(tx_1of1).expect("mempool accept 1-of-1 multisig");
+    chain
+        .add_to_mempool(tx_1of1)
+        .expect("mempool accept 1-of-1 multisig");
 
     // Spend 15-of-15 vault on-chain: 14 signatures must fail finalize, 15th succeeds!
     let u_15of15 = chain.utxos_for_addresses(&[h_15of15]);
@@ -1576,7 +1640,10 @@ fn multisig_threshold_boundaries_1of1_15of15_and_oversigned_partial_tx() {
     assert_eq!(p_15of15.sign_with_wallet(&wallets[14]).unwrap(), 1);
     let tx_15of15 = p_15of15.finalize().expect("15-of-15 finalizes cleanly");
     assert_eq!(tx_15of15.to_bytes().len(), prev_15.exact_bytes);
-    assert_eq!(Transaction::from_bytes(&tx_15of15.to_bytes()).unwrap(), tx_15of15);
+    assert_eq!(
+        Transaction::from_bytes(&tx_15of15.to_bytes()).unwrap(),
+        tx_15of15
+    );
     chain
         .add_to_mempool(tx_15of15)
         .expect("mempool accept 15-of-15 multisig");
@@ -1596,7 +1663,9 @@ fn multisig_threshold_boundaries_1of1_15of15_and_oversigned_partial_tx() {
     for w in &wallets[..3] {
         assert_eq!(p_2of3.sign_with_wallet(w).unwrap(), 1);
     }
-    let tx_2of3 = p_2of3.finalize().expect("over-signed 2-of-3 finalizes to exactly 2 sigs");
+    let tx_2of3 = p_2of3
+        .finalize()
+        .expect("over-signed 2-of-3 finalizes to exactly 2 sigs");
     match &tx_2of3.auth[0] {
         TxAuth::Multisig {
             threshold, sigs, ..
@@ -1681,7 +1750,9 @@ fn multisig_two_distinct_vaults_partial_sig_reuse_and_reorg_sighash_binding() {
     assert_eq!(partial.sign_with_wallet(&w1).unwrap(), 2);
     let prog_after_w1 = partial.signature_progress().unwrap();
     assert_eq!(prog_after_w1.len(), 2);
-    assert!(prog_after_w1.iter().all(|(_, have, need)| *have == 1 && *need == 2));
+    assert!(prog_after_w1
+        .iter()
+        .all(|(_, have, need)| *have == 1 && *need == 2));
 
     assert_eq!(partial.sign_with_wallet(&w3).unwrap(), 1);
     assert!(partial.finalize().is_err(), "Vault B still needs w4");
@@ -1693,7 +1764,9 @@ fn multisig_two_distinct_vaults_partial_sig_reuse_and_reorg_sighash_binding() {
         final_tx.auth[0].addr_hash() < final_tx.auth[1].addr_hash(),
         "two v2 auth entries must be strictly ascending by addr_hash"
     );
-    chain.add_to_mempool(final_tx).expect("mempool accept two-vault multisig tx");
+    chain
+        .add_to_mempool(final_tx)
+        .expect("mempool accept two-vault multisig tx");
     chain.mine_one_block(burn, &mut pow).unwrap();
 
     // 3. Partial signature replay/reuse & reorg-safe sighash binding checks:
@@ -1703,7 +1776,7 @@ fn multisig_two_distinct_vaults_partial_sig_reuse_and_reorg_sighash_binding() {
     u_a_reorged.1.txid[0] ^= 0xff;
 
     let mut p_orig = PartialTx::new_custom(
-        &[u_a.clone()],
+        std::slice::from_ref(&u_a),
         vec![Output::new_v1(recipient, 99_900_000)],
         vec![desc_a.clone()],
     )
@@ -1739,7 +1812,7 @@ fn multisig_two_distinct_vaults_partial_sig_reuse_and_reorg_sighash_binding() {
 
     // Also test replaying a valid PartialSig into a tx with a slightly different recipient/amount.
     let mut p_diff_amt = PartialTx::new_custom(
-        &[u_a.clone()],
+        std::slice::from_ref(&u_a),
         vec![Output::new_v1(recipient, 99_800_000)],
         vec![desc_a.clone()],
     )
@@ -1864,7 +1937,10 @@ fn crypto_bech32m_bip350_vs_bip173_multisig_addresses_and_label_normalization() 
     w.set_label(&upper_b32, "Cold Multisig");
     assert_eq!(w.get_label(&valid_b32m), Some("Cold Multisig"));
     assert_eq!(w.get_label(&upper_b32), Some("Cold Multisig"));
-    assert_eq!(w.remove_label(&valid_b32m).as_deref(), Some("Cold Multisig"));
+    assert_eq!(
+        w.remove_label(&valid_b32m).as_deref(),
+        Some("Cold Multisig")
+    );
     assert_eq!(w.get_label(&upper_b32), None);
 
     // 4. Sign & verify sanity: wrong pubkey or empty secret key fails cleanly without panicking.

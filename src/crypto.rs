@@ -220,9 +220,10 @@ fn parse_bech32m_address(s: &str) -> Result<(Network, u8, Hash32), String> {
         return Err("Bech32m address contains invalid ASCII characters".into());
     }
     let lower = s.to_ascii_lowercase();
-    let sep = lower
-        .rfind('1')
-        .ok_or_else(|| "invalid address format (expected Bech32m xsl1.../txsl1.../dxsl1... or xsl1:<64-hex>)".to_string())?;
+    let sep = lower.rfind('1').ok_or_else(|| {
+        "invalid address format (expected Bech32m xsl1.../txsl1.../dxsl1... or xsl1:<64-hex>)"
+            .to_string()
+    })?;
     let hrp = &lower[..sep];
     let data_part = &lower[sep + 1..];
     let network = network_from_hrp(hrp).ok_or_else(|| {
@@ -301,10 +302,7 @@ pub fn parse_address_with_network(s: &str) -> Result<(Option<Network>, u8, Hash3
 
 /// Parse a Scruple address and verify that any network-scoped Bech32m prefix matches `expected`.
 /// Returns `(version, addr_hash, is_legacy_unchecksummed)`.
-pub fn parse_address_for_network(
-    s: &str,
-    expected: Network,
-) -> Result<(u8, Hash32, bool), String> {
+pub fn parse_address_for_network(s: &str, expected: Network) -> Result<(u8, Hash32, bool), String> {
     let (net_opt, ver, hash) = parse_address_with_network(s)?;
     match net_opt {
         Some(net) if net != expected => Err(format!(
@@ -334,7 +332,7 @@ pub fn merkle_root(leaves: &[Hash32]) -> Hash32 {
         .map(|leaf| blake3_domain(b"scruple-merkle-leaf", leaf))
         .collect();
     while level.len() > 1 {
-        let mut next = Vec::with_capacity((level.len() + 1) / 2);
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let left = pair[0];
             let right = if pair.len() == 2 { pair[1] } else { pair[0] };
@@ -395,9 +393,12 @@ pub fn derive_child_seed(master_seed: &[u8; 64], index: u32) -> [u8; 32] {
 
 /// Sign a message using a serialized SQIsign Level 1 secret key, returning a 176-byte compressed sig.
 pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> Result<[u8; SIG_LEN], CryptoError> {
-    let sk = SigningKey::<Level1>::from_bytes(sk_bytes).map_err(|_| CryptoError::InvalidSecretKey)?;
+    let sk =
+        SigningKey::<Level1>::from_bytes(sk_bytes).map_err(|_| CryptoError::InvalidSecretKey)?;
     let mut rng = OsRng;
-    let sig = sk.sign(msg, &mut rng).map_err(|_| CryptoError::SigningFailed)?;
+    let sig = sk
+        .sign(msg, &mut rng)
+        .map_err(|_| CryptoError::SigningFailed)?;
     let compressed = sig.compress();
     let bytes = compressed.to_bytes();
     let arr: [u8; SIG_LEN] = bytes
@@ -413,7 +414,8 @@ pub fn verify_signature(
     msg: &[u8],
     sig_bytes: &[u8; SIG_LEN],
 ) -> Result<(), CryptoError> {
-    let pk = PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
+    let pk =
+        PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
     let sig = CompressedSignature::<Level1>::from_bytes(sig_bytes)
         .map_err(|_| CryptoError::InvalidSignatureEncoding)?;
     pk.verify_compressed(msg, &sig)

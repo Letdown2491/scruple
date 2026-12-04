@@ -29,9 +29,7 @@ use scruple::params::{
 };
 use scruple::pow::RandomXEngine;
 use scruple::rpc::{call_rpc, start_rpc_with_addr, AddressHistoryEntry, SpendableUtxo};
-use scruple::types::{
-    Block, OutPoint, Output, RbfShrinkProof, Transaction, TxAuth, TxBump, Utxo,
-};
+use scruple::types::{Block, OutPoint, Output, RbfShrinkProof, Transaction, TxAuth, TxBump, Utxo};
 use scruple::wallet::{MultisigDescriptor, PartialTx, Wallet};
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -138,7 +136,9 @@ fn consensus_min_output_1_grain_vs_mempool_dust_policy_5000() {
             tx,
         ],
     );
-    let (_, is_best) = chain.add_block(blk, &mut pow).expect("consensus accepts 1-grain output in block");
+    let (_, is_best) = chain
+        .add_block(blk, &mut pow)
+        .expect("consensus accepts 1-grain output in block");
     assert!(is_best);
     let bob_utxos = chain.utxos_for_addresses(&[bob_hash]);
     assert_eq!(bob_utxos.len(), 1);
@@ -182,7 +182,11 @@ fn ownership_proven_fss_rbf_and_zero_conf_dsproof_over_live_p2p_and_rpc() {
         "merchant node failed to sync to height 4"
     );
 
-    let mut alice_utxos = ctx_a.chain.lock().unwrap().utxos_for_addresses(&[alice_hash]);
+    let mut alice_utxos = ctx_a
+        .chain
+        .lock()
+        .unwrap()
+        .utxos_for_addresses(&[alice_hash]);
     alice_utxos.sort_by_key(|(op, _)| *op);
     assert_eq!(alice_utxos.len(), 2);
 
@@ -252,7 +256,10 @@ fn ownership_proven_fss_rbf_and_zero_conf_dsproof_over_live_p2p_and_rpc() {
         serde_json::json!({ "bump_hex": hex::encode(forged_bump.to_bytes()) }),
         Some(&cookie_a),
     );
-    assert!(bump_err.is_err(), "forged RBF bump stealing merchant output must be rejected");
+    assert!(
+        bump_err.is_err(),
+        "forged RBF bump stealing merchant output must be rejected"
+    );
 
     let raw_conflict_err = call_rpc(
         &rpc_a.to_string(),
@@ -260,7 +267,10 @@ fn ownership_proven_fss_rbf_and_zero_conf_dsproof_over_live_p2p_and_rpc() {
         serde_json::json!({ "tx_hex": hex::encode(evil_tx.to_bytes()) }),
         Some(&cookie_a),
     );
-    assert!(raw_conflict_err.is_err(), "raw double-spend must be rejected");
+    assert!(
+        raw_conflict_err.is_err(),
+        "raw double-spend must be rejected"
+    );
 
     // Merchant's node receives the 0-conf DoubleSpendProof via MSG_DSPROOF!
     assert!(
@@ -277,8 +287,13 @@ fn ownership_proven_fss_rbf_and_zero_conf_dsproof_over_live_p2p_and_rpc() {
     )
     .unwrap();
     assert_eq!(tx_info["double_spend_detected"], serde_json::json!(true));
-    let dsps = call_rpc(&rpc_m.to_string(), "dsproofs", serde_json::json!({}), Some(&cookie_m))
-        .unwrap();
+    let dsps = call_rpc(
+        &rpc_m.to_string(),
+        "dsproofs",
+        serde_json::json!({}),
+        Some(&cookie_m),
+    )
+    .unwrap();
     assert!(!dsps.as_array().unwrap().is_empty());
 
     // 3. LEGITIMATE OPTION A BUMP (Change-Shrink with 1 UTXO):
@@ -286,7 +301,11 @@ fn ownership_proven_fss_rbf_and_zero_conf_dsproof_over_live_p2p_and_rpc() {
     let (bump1, bump1_prev) = alice
         .build_fee_bump_tx(&orig_tx, &[alice_utxos[0].clone()], 5, |_| false)
         .expect("build change-shrink RBF bump");
-    assert_eq!(bump1.shrink_proofs.len(), 1, "must carry 1 change-shrink proof");
+    assert_eq!(
+        bump1.shrink_proofs.len(),
+        1,
+        "must carry 1 change-shrink proof"
+    );
     assert!(bump1_prev.fee > orig_prev.fee);
     // Merchant output MUST be preserved verbatim.
     assert!(
@@ -329,7 +348,11 @@ fn ownership_proven_fss_rbf_and_zero_conf_dsproof_over_live_p2p_and_rpc() {
     // 4. LEGITIMATE OPTION A BUMP (Send Max 1-output tx -> Extra-Input fallback, 0 shrink proofs):
     //    Use Alice's remaining UTXO #1 for a 1-output Send Max at 1 gr/B, then fund the bump
     //    with the newly confirmed change UTXO from bump1!
-    let remaining_utxos = ctx_a.chain.lock().unwrap().utxos_for_addresses(&alice.address_hashes().unwrap());
+    let remaining_utxos = ctx_a
+        .chain
+        .lock()
+        .unwrap()
+        .utxos_for_addresses(&alice.address_hashes().unwrap());
     assert_eq!(remaining_utxos.len(), 2);
     let send_max_input = remaining_utxos
         .iter()
@@ -737,7 +760,14 @@ fn coin_selection_fit_max_batch_send_multisig_rate_bech32m_and_cli_chunking() {
         ),
     ];
     let (sel, _) = w
-        .select_coins_for_fee_rate(&mixed, ADDR_VERSION_SQISIGN_L1, recip, Some(5_000_000), 50, None)
+        .select_coins_for_fee_rate(
+            &mixed,
+            ADDR_VERSION_SQISIGN_L1,
+            recip,
+            Some(5_000_000),
+            50,
+            None,
+        )
         .unwrap();
     assert_eq!(sel.len(), 1);
     assert_eq!(sel[0].0, big_op);
@@ -825,7 +855,7 @@ fn coin_selection_fit_max_batch_send_multisig_rate_bech32m_and_cli_chunking() {
             index: Some(i * 2 + 100),
             address: scruple::crypto::format_address(ADDR_VERSION_SQISIGN_L1, &h),
             addr_hash_hex: hex::encode(h),
-            pubkey_hex: hex::encode(&fake_pk),
+            pubkey_hex: hex::encode(fake_pk),
             secret_key_hex: big_w.keys[0].secret_key_hex.clone(),
         });
     }

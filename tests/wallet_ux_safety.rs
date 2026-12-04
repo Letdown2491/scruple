@@ -249,9 +249,18 @@ fn two_wallet_instances_same_mnemonic_auto_skip_used_change_and_receive_on_live_
     assert_ne!(b1_change_out.addr_hash, a_chg1.addr_hash().unwrap());
     assert_ne!(b1_change_out.addr_hash, a_chg3.addr_hash().unwrap());
     assert_eq!(wallet_b.next_change_index, 7);
-    assert!(wallet_b.keys.iter().any(|k| k.index == Some(1) && k.is_change()));
-    assert!(wallet_b.keys.iter().any(|k| k.index == Some(3) && k.is_change()));
-    assert!(wallet_b.keys.iter().any(|k| k.index == Some(5) && k.is_change()));
+    assert!(wallet_b
+        .keys
+        .iter()
+        .any(|k| k.index == Some(1) && k.is_change()));
+    assert!(wallet_b
+        .keys
+        .iter()
+        .any(|k| k.index == Some(3) && k.is_change()));
+    assert!(wallet_b
+        .keys
+        .iter()
+        .any(|k| k.index == Some(5) && k.is_change()));
 
     chain
         .add_to_mempool(tx_b1)
@@ -277,7 +286,10 @@ fn two_wallet_instances_same_mnemonic_auto_skip_used_change_and_receive_on_live_
         .iter()
         .find(|o| o.addr_hash != recipient)
         .unwrap();
-    assert_eq!(a3_change_out.addr_hash, a_chg7_expected.addr_hash().unwrap());
+    assert_eq!(
+        a3_change_out.addr_hash,
+        a_chg7_expected.addr_hash().unwrap()
+    );
     chain.add_to_mempool(tx_a3).unwrap();
 
     // Instance B (next_change_index == 7) builds spend #2 checking BOTH chain UTXOs and mempool outputs ->
@@ -364,7 +376,12 @@ fn cli_send_over_live_rpc_skips_used_change_index_and_labels_wallet_list() {
     addr0_utxos.sort_by_key(|(op, _)| *op);
     assert_eq!(addr0_utxos.len(), 2);
     let tx_a = wallet_a
-        .build_and_sign_tx(&[addr0_utxos[0].clone()], recipient_hash, 25_000_000, 100_000)
+        .build_and_sign_tx(
+            &[addr0_utxos[0].clone()],
+            recipient_hash,
+            25_000_000,
+            100_000,
+        )
         .unwrap();
     let used_chg1_hash = wallet_a.derive_key_at(1).unwrap().addr_hash().unwrap();
     let expected_chg3_hash = wallet_a.derive_key_at(3).unwrap().addr_hash().unwrap();
@@ -423,10 +440,21 @@ fn cli_send_over_live_rpc_skips_used_change_index_and_labels_wallet_list() {
     // Verify persisted wallet B updated next_change_index = 5 and CLI `wallet list` labels receive/change.
     let reloaded_b = Wallet::load(&wallet_b_path, None).expect("reload wallet B");
     assert_eq!(reloaded_b.next_change_index, 5);
-    assert!(reloaded_b.keys.iter().any(|k| k.index == Some(1) && k.is_change()));
-    assert!(reloaded_b.keys.iter().any(|k| k.index == Some(3) && k.is_change()));
+    assert!(reloaded_b
+        .keys
+        .iter()
+        .any(|k| k.index == Some(1) && k.is_change()));
+    assert!(reloaded_b
+        .keys
+        .iter()
+        .any(|k| k.index == Some(3) && k.is_change()));
 
-    let out_list = run_cli(&["wallet", "list", "--wallet", wallet_b_path.to_str().unwrap()]);
+    let out_list = run_cli(&[
+        "wallet",
+        "list",
+        "--wallet",
+        wallet_b_path.to_str().unwrap(),
+    ]);
     assert!(out_list.status.success());
     let list_stdout = String::from_utf8_lossy(&out_list.stdout);
     assert!(
@@ -467,8 +495,12 @@ fn even_odd_rescan_recovery_and_legacy_wallet_migration_preserve_no_reuse() {
     assert!(c1.is_change() && c3.is_change());
 
     // Fund sparse even receive index 6 and sparse odd change index 3 on-chain.
-    chain.mine_one_block(r6.addr_hash().unwrap(), &mut pow).unwrap();
-    chain.mine_one_block(c3.addr_hash().unwrap(), &mut pow).unwrap();
+    chain
+        .mine_one_block(r6.addr_hash().unwrap(), &mut pow)
+        .unwrap();
+    chain
+        .mine_one_block(c3.addr_hash().unwrap(), &mut pow)
+        .unwrap();
 
     // Fresh recovery from mnemonic + rescan recovers BOTH even receive and odd change UTXOs!
     let mut recovered = Wallet::from_mnemonic(&phrase, 2).unwrap();
@@ -496,7 +528,11 @@ fn even_odd_rescan_recovery_and_legacy_wallet_migration_preserve_no_reuse() {
             "tx_history": []
         }
     });
-    fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
 
     let mut migrated = Wallet::load(Path::new(&legacy_path), None).expect("load legacy HD wallet");
     assert_eq!(migrated.next_receive_index, 4);

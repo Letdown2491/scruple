@@ -13,11 +13,8 @@ fn temp_dir(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "scruple_it_{tag}_{}_{}",
-        std::process::id(),
-        nanos
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("scruple_it_{tag}_{}_{}", std::process::id(), nanos));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -136,8 +133,7 @@ fn disk_persistence_pruning_restart_and_deep_undo_reorg() {
     // 6. Reopen Node A with block pruning (`keep = 2`), verify old blocks pruned while headers
     //    & UTXOs survive, and attempting to extend a fork below the pruning horizon returns PrunedReorg!
     {
-        let mut chain_a =
-            ChainState::open_with_options(params, &dir_a, Some(2), &mut pow).unwrap();
+        let mut chain_a = ChainState::open_with_options(params, &dir_a, Some(2), &mut pow).unwrap();
         // Tip=6, keep=2 -> heights 5, 6 kept; heights 1..=4 pruned -> pruned_below = 5.
         assert_eq!(chain_a.pruned_below_height(), 5);
         assert!(chain_a.get_block_by_height(0).is_some()); // genesis always retained

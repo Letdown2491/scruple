@@ -179,6 +179,9 @@ mod tests {
         }
         // Overlong encoding of 0 must be rejected.
         let mut dec = Decoder::new(&[0x80, 0x00]);
-        assert!(matches!(dec.read_varint(), Err(CodecError::NonCanonicalVarint)));
+        assert!(matches!(
+            dec.read_varint(),
+            Err(CodecError::NonCanonicalVarint)
+        ));
     }
 }

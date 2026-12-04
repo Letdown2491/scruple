@@ -54,7 +54,8 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let r = (s * 0.10).max(1.5);
             for row in 0..2 {
                 for col in 0..2 {
-                    let min = start + Vec2::new(col as f32 * (cell + gap), row as f32 * (cell + gap));
+                    let min =
+                        start + Vec2::new(col as f32 * (cell + gap), row as f32 * (cell + gap));
                     painter.rect_stroke(
                         Rect::from_min_size(min, Vec2::splat(cell)),
                         r,
@@ -98,11 +99,17 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             paint_arc_bottom(painter, Pos2::new(c.x, c.y + s * 0.02), r_x, r_y, stroke);
             paint_arc_bottom(painter, Pos2::new(c.x, c.y + s * 0.22), r_x, r_y, stroke);
             painter.line_segment(
-                [Pos2::new(c.x - r_x, c.y - s * 0.18), Pos2::new(c.x - r_x, c.y + s * 0.22)],
+                [
+                    Pos2::new(c.x - r_x, c.y - s * 0.18),
+                    Pos2::new(c.x - r_x, c.y + s * 0.22),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(c.x + r_x, c.y - s * 0.18), Pos2::new(c.x + r_x, c.y + s * 0.22)],
+                [
+                    Pos2::new(c.x + r_x, c.y - s * 0.18),
+                    Pos2::new(c.x + r_x, c.y + s * 0.22),
+                ],
                 stroke,
             );
         }
@@ -137,8 +144,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             let bl = p(0.22, 0.74);
             let br = p(0.78, 0.74);
             let nr = s * 0.11;
-            painter.line_segment([top + Vec2::new(-nr * 0.5, nr * 0.8), bl + Vec2::new(nr * 0.5, -nr * 0.8)], stroke);
-            painter.line_segment([top + Vec2::new(nr * 0.5, nr * 0.8), br + Vec2::new(-nr * 0.5, -nr * 0.8)], stroke);
+            painter.line_segment(
+                [
+                    top + Vec2::new(-nr * 0.5, nr * 0.8),
+                    bl + Vec2::new(nr * 0.5, -nr * 0.8),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    top + Vec2::new(nr * 0.5, nr * 0.8),
+                    br + Vec2::new(-nr * 0.5, -nr * 0.8),
+                ],
+                stroke,
+            );
             painter.line_segment([bl + Vec2::new(nr, 0.0), br + Vec2::new(-nr, 0.0)], stroke);
             painter.circle_stroke(top, nr, stroke);
             painter.circle_stroke(bl, nr, stroke);

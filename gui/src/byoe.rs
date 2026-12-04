@@ -194,7 +194,7 @@ impl ByoeWizardState {
                 }
             }
             EntropySource::FreeformText => {
-                let bytes = self.input.as_bytes().len();
+                let bytes = self.input.len();
                 let ready = if self.mix_os_rng {
                     bytes > 0
                 } else {
@@ -304,8 +304,8 @@ mod tests {
     fn raw_hex_with_internal_whitespace_matches_status_and_vector() {
         let spaced = ByoeWizardState {
             source: EntropySource::RawHex,
-            input:
-                "00010203 04050607 08090a0b 0c0d0e0f\n10111213 14151617 18191a1b 1c1d1e1f".into(),
+            input: "00010203 04050607 08090a0b 0c0d0e0f\n10111213 14151617 18191a1b 1c1d1e1f"
+                .into(),
             mix_os_rng: false,
         };
         let status = spaced.status();

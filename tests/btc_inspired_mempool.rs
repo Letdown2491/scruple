@@ -392,7 +392,10 @@ fn mempool_accept_zero_fee_policy_vs_consensus_and_structural_rejections() {
         vec![
             Output::new_v1(bob_h, 50_000_000),
             Output::new_v1([0x33; 32], DUST_FLOOR - 1),
-            Output::new_v1(alice_h0, BLOCK_REWARD - 50_000_000 - (DUST_FLOOR - 1) - 10_000),
+            Output::new_v1(
+                alice_h0,
+                BLOCK_REWARD - 50_000_000 - (DUST_FLOOR - 1) - 10_000,
+            ),
         ],
     );
     assert!(matches!(
@@ -771,9 +774,30 @@ fn mempool_limit_multi_victim_eviction_atomicity_and_seen_addresses() {
     let recip0 = [0xa0u8; 32];
     let recip1 = [0xa1u8; 32];
     let recip2 = [0xa2u8; 32];
-    let tx0 = build_exact_fee_tx(&alice, &[utxos[0].clone()], recip0, 10_000_000, alice_h, 800);
-    let tx1 = build_exact_fee_tx(&alice, &[utxos[1].clone()], recip1, 10_000_000, alice_h, 1_600);
-    let tx2 = build_exact_fee_tx(&alice, &[utxos[2].clone()], recip2, 10_000_000, alice_h, 8_000);
+    let tx0 = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        recip0,
+        10_000_000,
+        alice_h,
+        800,
+    );
+    let tx1 = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        recip1,
+        10_000_000,
+        alice_h,
+        1_600,
+    );
+    let tx2 = build_exact_fee_tx(
+        &alice,
+        &[utxos[2].clone()],
+        recip2,
+        10_000_000,
+        alice_h,
+        8_000,
+    );
     let s0 = tx0.to_bytes().len();
     let s1 = tx1.to_bytes().len();
     let s2 = tx2.to_bytes().len();
@@ -793,7 +817,14 @@ fn mempool_limit_multi_victim_eviction_atomicity_and_seen_addresses() {
     chain.set_max_mempool_bytes(cap);
 
     // 1. Exact equal fee-rate as lowest entry (tx0: 800 grains / s0 bytes) MUST NOT evict tx0!
-    let tx_eq = build_exact_fee_tx(&alice, &[utxos[3].clone()], [0xa3; 32], 10_000_000, alice_h, 800);
+    let tx_eq = build_exact_fee_tx(
+        &alice,
+        &[utxos[3].clone()],
+        [0xa3; 32],
+        10_000_000,
+        alice_h,
+        800,
+    );
     assert_eq!(tx_eq.to_bytes().len(), s0);
     assert!(matches!(
         chain.add_to_mempool(tx_eq),
@@ -805,7 +836,10 @@ fn mempool_limit_multi_victim_eviction_atomicity_and_seen_addresses() {
     let mut huge_outs: Vec<Output> = (0..35u8)
         .map(|i| Output::new_v1([i + 1; 32], 100_000))
         .collect();
-    huge_outs.push(Output::new_v1(alice_h, BLOCK_REWARD - 35 * 100_000 - 500_000));
+    huge_outs.push(Output::new_v1(
+        alice_h,
+        BLOCK_REWARD - 35 * 100_000 - 500_000,
+    ));
     let tx_too_big = sign_v1_tx(&alice, &[utxos[3].clone()], huge_outs);
     assert!(tx_too_big.to_bytes().len() > cap);
     assert!(matches!(
@@ -831,13 +865,22 @@ fn mempool_limit_multi_victim_eviction_atomicity_and_seen_addresses() {
         chain.add_to_mempool(tx_need2_lowrate),
         Err(ChainError::MempoolFull)
     ));
-    assert!(chain.mempool_contains(&id0), "tx0 must NOT be evicted on atomic failure");
+    assert!(
+        chain.mempool_contains(&id0),
+        "tx0 must NOT be evicted on atomic failure"
+    );
     assert!(chain.mempool_contains(&id1));
     assert!(chain.mempool_contains(&id2));
 
     // 4. Invalid signature with HUGE fee rate (beats all 3!) MUST NOT evict any honest entry!
-    let mut bad_sig_high =
-        build_exact_fee_tx(&alice, &[utxos[3].clone()], [0xa4; 32], 10_000_000, alice_h, 1_000_000);
+    let mut bad_sig_high = build_exact_fee_tx(
+        &alice,
+        &[utxos[3].clone()],
+        [0xa4; 32],
+        10_000_000,
+        alice_h,
+        1_000_000,
+    );
     match &mut bad_sig_high.auth[0] {
         TxAuth::SingleSig { sig, .. } => sig[0] ^= 0xff,
         _ => unreachable!(),
@@ -871,12 +914,29 @@ fn mempool_limit_multi_victim_eviction_atomicity_and_seen_addresses() {
     assert_mempool_invariants(&chain);
 
     // recip0 and recip1 are no longer in seen_addresses; recip2 still is.
-    assert_eq!(chain.seen_addresses(&[recip0, recip1, recip2]), vec![recip2]);
+    assert_eq!(
+        chain.seen_addresses(&[recip0, recip1, recip2]),
+        vec![recip2]
+    );
 
     // utxos[0] and utxos[1] were freed from mempool_spent: can now spend utxos[0] at a higher rate!
     chain.set_max_mempool_bytes(10_000);
-    let re_spend0 = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0xd0; 32], 10_000_000, alice_h, 5_000);
-    let re_spend1 = build_exact_fee_tx(&alice, &[utxos[1].clone()], [0xd1; 32], 10_000_000, alice_h, 5_000);
+    let re_spend0 = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        [0xd0; 32],
+        10_000_000,
+        alice_h,
+        5_000,
+    );
+    let re_spend1 = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        [0xd1; 32],
+        10_000_000,
+        alice_h,
+        5_000,
+    );
     chain.add_to_mempool(re_spend0).unwrap();
     chain.add_to_mempool(re_spend1).unwrap();
     assert_mempool_invariants(&chain);
@@ -896,7 +956,11 @@ fn feature_rbf_fee_rate_vs_absolute_fee_exact_boundaries() {
 
     let (mut alice, _) = Wallet::create_new();
     let alice_h0 = alice.keys[0].addr_hash().unwrap();
-    let alice_chg = alice.try_next_change_address().unwrap().addr_hash().unwrap();
+    let alice_chg = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let merchant_h = [0x61u8; 32];
     let burn_h = [0xeeu8; 32];
 
@@ -932,7 +996,11 @@ fn feature_rbf_fee_rate_vs_absolute_fee_exact_boundaries() {
             .add_block(chain.get_block_by_height(h).unwrap(), &mut pow)
             .unwrap();
     }
-    let alice_chg2 = alice.try_next_change_address().unwrap().addr_hash().unwrap();
+    let alice_chg2 = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let orig_3out = sign_v1_tx(
         &alice,
         &[utxos[0].clone()],
@@ -1084,8 +1152,16 @@ fn feature_rbf_multi_conflict_multiset_preservation_and_released_inputs() {
 
     let (mut alice, _) = Wallet::create_new();
     let alice_h = alice.keys[0].addr_hash().unwrap();
-    let chg1 = alice.try_next_change_address().unwrap().addr_hash().unwrap();
-    let chg2 = alice.try_next_change_address().unwrap().addr_hash().unwrap();
+    let chg1 = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
+    let chg2 = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let merchant_h = [0x81u8; 32];
     let burn_h = [0xeeu8; 32];
 
@@ -1218,7 +1294,14 @@ fn feature_rbf_multi_conflict_multiset_preservation_and_released_inputs() {
     assert_mempool_invariants(&chain);
 
     // utxos[2] (previously locked by T_1) MUST now be unlocked and spendable in mempool!
-    let spend_freed = build_exact_fee_tx(&alice, &[utxos[2].clone()], [0x99; 32], 50_000_000, chg1, 5_000);
+    let spend_freed = build_exact_fee_tx(
+        &alice,
+        &[utxos[2].clone()],
+        [0x99; 32],
+        50_000_000,
+        chg1,
+        5_000,
+    );
     chain
         .add_to_mempool(spend_freed)
         .expect("utxos[2] from replaced T_1 must be released from mempool_spent");
@@ -1247,7 +1330,11 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
     let vault_h = desc.addr_hash().unwrap();
     let (mut alice, _) = Wallet::create_new();
     let alice_h = alice.keys[0].addr_hash().unwrap();
-    let alice_chg = alice.try_next_change_address().unwrap().addr_hash().unwrap();
+    let alice_chg = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let merchant_h = [0x42u8; 32];
     let burn_h = [0xeeu8; 32];
 
@@ -1296,8 +1383,16 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
             .unwrap();
         idx_for_pk.push(*w);
     }
-    let sig0 = sign_message(&idx_for_pk[0].keys[0].secret_key_bytes().unwrap(), &shrink_digest).unwrap();
-    let sig2 = sign_message(&idx_for_pk[2].keys[0].secret_key_bytes().unwrap(), &shrink_digest).unwrap();
+    let sig0 = sign_message(
+        &idx_for_pk[0].keys[0].secret_key_bytes().unwrap(),
+        &shrink_digest,
+    )
+    .unwrap();
+    let sig2 = sign_message(
+        &idx_for_pk[2].keys[0].secret_key_bytes().unwrap(),
+        &shrink_digest,
+    )
+    .unwrap();
 
     // 1a. Under-threshold (1-of-3) multisig shrink proof MUST be rejected!
     let bad_ms_proof = RbfShrinkProof {
@@ -1323,7 +1418,10 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
             shrink_proofs: vec![good_ms_proof.clone()],
         })
         .expect("valid v2 multisig shrink proof must replace mempool tx");
-    assert_eq!((id_ms, fee_ms, repl_ms), (ms_bumped_id, 11_000, vec![ms_orig_id]));
+    assert_eq!(
+        (id_ms, fee_ms, repl_ms),
+        (ms_bumped_id, 11_000, vec![ms_orig_id])
+    );
 
     // 1c. Replay of good_ms_proof on a DIFFERENT replacement tx (ms_evil) fails SQIsign verification!
     let ms_evil = sign_v1_tx(
@@ -1349,12 +1447,26 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
     // 2. Chained RBF (T_1 -> T_2 -> T_3) with multi-old_txid shrink proof bundle:
     //    Node A sees T_1 -> T_2 -> T_3; Node B ONLY saw T_1 (missed T_2), then receives T_3!
     //    Because T_3 carries shrink proofs for BOTH T_1 and T_2, BOTH nodes accept T_3!
-    let t1 = build_exact_fee_tx(&alice, &[utxos[1].clone()], merchant_h, 40_000_000, alice_chg, 1_000);
+    let t1 = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        merchant_h,
+        40_000_000,
+        alice_chg,
+        1_000,
+    );
     let t1_id = t1.txid();
     chain_a.add_to_mempool(t1.clone()).unwrap();
     chain_b.add_to_mempool(t1).unwrap();
 
-    let t2 = build_exact_fee_tx(&alice, &[utxos[1].clone()], merchant_h, 40_000_000, alice_chg, 5_000);
+    let t2 = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        merchant_h,
+        40_000_000,
+        alice_chg,
+        5_000,
+    );
     let t2_id = t2.txid();
     let bump2 = TxBump {
         shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, t1_id, t2_id)],
@@ -1364,7 +1476,14 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
     assert!(chain_a.mempool_contains(&t2_id));
     assert!(chain_b.mempool_contains(&t1_id)); // Node B missed T_2!
 
-    let t3 = build_exact_fee_tx(&alice, &[utxos[1].clone()], merchant_h, 40_000_000, alice_chg, 15_000);
+    let t3 = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        merchant_h,
+        40_000_000,
+        alice_chg,
+        15_000,
+    );
     let t3_id = t3.txid();
     let bump3_dual = TxBump {
         shrink_proofs: vec![
@@ -1402,7 +1521,12 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
         ],
     );
     let subdust_bump = TxBump {
-        shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, t3_id, subdust_tx.txid())],
+        shrink_proofs: vec![sign_v1_shrink_proof(
+            &alice,
+            alice_chg,
+            t3_id,
+            subdust_tx.txid(),
+        )],
         tx: subdust_tx,
     };
     assert!(matches!(
@@ -1419,7 +1543,12 @@ fn feature_rbf_multisig_shrink_proof_chained_bundle_replay_and_dust() {
         ],
     );
     let zero_rbf_bump = TxBump {
-        shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, t3_id, zero_rbf_tx.txid())],
+        shrink_proofs: vec![sign_v1_shrink_proof(
+            &alice,
+            alice_chg,
+            t3_id,
+            zero_rbf_tx.txid(),
+        )],
         tx: zero_rbf_tx,
     };
     assert!(matches!(
@@ -1438,7 +1567,11 @@ fn feature_rbf_eviction_and_atomic_rollback_on_full_mempool_or_bad_sig() {
 
     let (mut alice, _) = Wallet::create_new();
     let alice_h = alice.keys[0].addr_hash().unwrap();
-    let alice_chg = alice.try_next_change_address().unwrap().addr_hash().unwrap();
+    let alice_chg = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let merchant_h = [0x51u8; 32];
     let burn_h = [0xeeu8; 32];
 
@@ -1453,9 +1586,30 @@ fn feature_rbf_eviction_and_atomic_rollback_on_full_mempool_or_bad_sig() {
     // t_target: 2 gr/B (fee 800)
     // t_mid:    6 gr/B (fee 2,400)
     // t_high:  30 gr/B (fee 12,000)
-    let t_target = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 40_000_000, alice_chg, 800);
-    let t_mid = build_exact_fee_tx(&alice, &[utxos[1].clone()], [0x52; 32], 40_000_000, alice_chg, 2_400);
-    let t_high = build_exact_fee_tx(&alice, &[utxos[2].clone()], [0x53; 32], 40_000_000, alice_chg, 12_000);
+    let t_target = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        merchant_h,
+        40_000_000,
+        alice_chg,
+        800,
+    );
+    let t_mid = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        [0x52; 32],
+        40_000_000,
+        alice_chg,
+        2_400,
+    );
+    let t_high = build_exact_fee_tx(
+        &alice,
+        &[utxos[2].clone()],
+        [0x53; 32],
+        40_000_000,
+        alice_chg,
+        12_000,
+    );
     let sz_t = t_target.to_bytes().len();
     let sz_m = t_mid.to_bytes().len();
     let sz_h = t_high.to_bytes().len();
@@ -1485,7 +1639,12 @@ fn feature_rbf_eviction_and_atomic_rollback_on_full_mempool_or_bad_sig() {
     };
     let tx_low_bump = make_big_bump(2_100);
     let bump_low = TxBump {
-        shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, target_id, tx_low_bump.txid())],
+        shrink_proofs: vec![sign_v1_shrink_proof(
+            &alice,
+            alice_chg,
+            target_id,
+            tx_low_bump.txid(),
+        )],
         tx: tx_low_bump,
     };
     assert!(matches!(
@@ -1506,7 +1665,9 @@ fn feature_rbf_eviction_and_atomic_rollback_on_full_mempool_or_bad_sig() {
         _ => unreachable!(),
     }
     let bump_bad_sig = TxBump {
-        shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, target_id, bad_sig_id)],
+        shrink_proofs: vec![sign_v1_shrink_proof(
+            &alice, alice_chg, target_id, bad_sig_id,
+        )],
         tx: tx_bad_sig,
     };
     assert!(matches!(
@@ -1536,12 +1697,21 @@ fn feature_rbf_eviction_and_atomic_rollback_on_full_mempool_or_bad_sig() {
 
     // 4. RBF bump with NO local conflict on this node (peer never saw original) admits cleanly.
     chain.set_max_mempool_bytes(10_000);
-    let tx_unseen = build_exact_fee_tx(&alice, &[utxos[3].clone()], merchant_h, 10_000_000, alice_chg, 5_000);
+    let tx_unseen = build_exact_fee_tx(
+        &alice,
+        &[utxos[3].clone()],
+        merchant_h,
+        10_000_000,
+        alice_chg,
+        5_000,
+    );
     let unseen_id = tx_unseen.txid();
     let (id_u, fee_u, repl_u) = chain
         .add_rbf_bump(TxBump {
             tx: tx_unseen,
-            shrink_proofs: vec![sign_v1_shrink_proof(&alice, alice_chg, [0x77; 32], unseen_id)],
+            shrink_proofs: vec![sign_v1_shrink_proof(
+                &alice, alice_chg, [0x77; 32], unseen_id,
+            )],
         })
         .unwrap();
     assert_eq!((id_u, fee_u), (unseen_id, 5_000));
@@ -1585,9 +1755,27 @@ fn mempool_reorg_conflict_purge_and_policy_filtering_on_resurrection() {
     // - tx_std:        spends utxos[1] -> Bob with 5,000 fee (MUST resurrect!)
     // - tx_zero_fee:   spends utxos[2] -> Bob with 0 fee (consensus-valid, MUST NOT resurrect!)
     // - tx_subdust:    spends utxos[3] -> Bob (100 grains) + Alice change (consensus-valid, MUST NOT resurrect!)
-    let tx_conflict_a = build_exact_fee_tx(&alice, &[utxos[0].clone()], bob_h, 50_000_000, alice_h, 5_000);
-    let tx_std = build_exact_fee_tx(&alice, &[utxos[1].clone()], bob_h, 50_000_000, alice_h, 5_000);
-    let tx_zero_fee = sign_v1_tx(&alice, &[utxos[2].clone()], vec![Output::new_v1(bob_h, BLOCK_REWARD)]);
+    let tx_conflict_a = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        bob_h,
+        50_000_000,
+        alice_h,
+        5_000,
+    );
+    let tx_std = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        bob_h,
+        50_000_000,
+        alice_h,
+        5_000,
+    );
+    let tx_zero_fee = sign_v1_tx(
+        &alice,
+        &[utxos[2].clone()],
+        vec![Output::new_v1(bob_h, BLOCK_REWARD)],
+    );
     let tx_subdust = sign_v1_tx(
         &alice,
         &[utxos[3].clone()],
@@ -1614,7 +1802,14 @@ fn mempool_reorg_conflict_purge_and_policy_filtering_on_resurrection() {
 
     // On chain_b, Block 7B confirms conflicting tx_conflict_b (spending utxos[0] -> Carol),
     // followed by empty Block 8B (making chain_b heavier).
-    let tx_conflict_b = build_exact_fee_tx(&alice, &[utxos[0].clone()], carol_h, 50_000_000, alice_h, 8_000);
+    let tx_conflict_b = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        carol_h,
+        50_000_000,
+        alice_h,
+        8_000,
+    );
     let conflict_b_id = tx_conflict_b.txid();
     chain_b.add_to_mempool(tx_conflict_b).unwrap();
     let (b7, _, _) = chain_b.mine_one_block(miner_b, &mut pow).unwrap();
@@ -1627,9 +1822,18 @@ fn mempool_reorg_conflict_purge_and_policy_filtering_on_resurrection() {
 
     // ONLY tx_std is resurrected!
     assert!(chain_a.mempool_contains(&tx_std.txid()));
-    assert!(!chain_a.mempool_contains(&tx_conflict_a.txid()), "conflicting disconnected tx must be dropped");
-    assert!(!chain_a.mempool_contains(&tx_zero_fee.txid()), "0-fee disconnected tx must be filtered by relay policy");
-    assert!(!chain_a.mempool_contains(&tx_subdust.txid()), "sub-dust disconnected tx must be filtered by relay policy");
+    assert!(
+        !chain_a.mempool_contains(&tx_conflict_a.txid()),
+        "conflicting disconnected tx must be dropped"
+    );
+    assert!(
+        !chain_a.mempool_contains(&tx_zero_fee.txid()),
+        "0-fee disconnected tx must be filtered by relay policy"
+    );
+    assert!(
+        !chain_a.mempool_contains(&tx_subdust.txid()),
+        "sub-dust disconnected tx must be filtered by relay policy"
+    );
     assert_eq!(chain_a.mempool_len(), 1);
     assert_mempool_invariants(&chain_a);
 
@@ -1663,7 +1867,8 @@ fn mempool_reorg_positional_outpoint_collision_vs_identical_parent_survival() {
     let clone_base = |pow: &mut RandomXEngine| {
         let mut c = ChainState::new_in_memory(params);
         for h in 1..=4 {
-            c.add_block(base.get_block_by_height(h).unwrap(), pow).unwrap();
+            c.add_block(base.get_block_by_height(h).unwrap(), pow)
+                .unwrap();
         }
         c
     };
@@ -1768,9 +1973,30 @@ fn mempool_reorg_resurrection_respects_max_mempool_bytes() {
     let utxos = sorted_utxos(&chain_a, alice_h);
 
     // Block 6A confirms tx_low (fee 1,000) and tx_high (fee 50,000).
-    let tx_low = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0x71; 32], 50_000_000, alice_h, 1_000);
-    let tx_high = build_exact_fee_tx(&alice, &[utxos[1].clone()], [0x72; 32], 50_000_000, alice_h, 50_000);
-    let tx_mem = build_exact_fee_tx(&alice, &[utxos[2].clone()], [0x73; 32], 50_000_000, alice_h, 10_000);
+    let tx_low = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        [0x71; 32],
+        50_000_000,
+        alice_h,
+        1_000,
+    );
+    let tx_high = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        [0x72; 32],
+        50_000_000,
+        alice_h,
+        50_000,
+    );
+    let tx_mem = build_exact_fee_tx(
+        &alice,
+        &[utxos[2].clone()],
+        [0x73; 32],
+        50_000_000,
+        alice_h,
+        10_000,
+    );
     let sz = tx_mem.to_bytes().len();
 
     chain_a.add_to_mempool(tx_low.clone()).unwrap();
@@ -1820,13 +2046,27 @@ fn mempool_expiry_partial_ttl_clean_re_spend_and_block_prune() {
 
     chain.set_mempool_ttl(Duration::from_millis(200));
 
-    let tx_old = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0x81; 32], 50_000_000, alice_h, 5_000);
+    let tx_old = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        [0x81; 32],
+        50_000_000,
+        alice_h,
+        5_000,
+    );
     let tx_old_id = tx_old.txid();
     chain.add_to_mempool(tx_old).unwrap();
 
     thread::sleep(Duration::from_millis(120));
 
-    let tx_fresh = build_exact_fee_tx(&alice, &[utxos[1].clone()], [0x82; 32], 50_000_000, alice_h, 5_000);
+    let tx_fresh = build_exact_fee_tx(
+        &alice,
+        &[utxos[1].clone()],
+        [0x82; 32],
+        50_000_000,
+        alice_h,
+        5_000,
+    );
     let tx_fresh_id = tx_fresh.txid();
     chain.add_to_mempool(tx_fresh).unwrap();
 
@@ -1839,7 +2079,14 @@ fn mempool_expiry_partial_ttl_clean_re_spend_and_block_prune() {
     assert_mempool_invariants(&chain);
 
     // utxos[0] is now unlocked: spending it to a DIFFERENT recipient succeeds with ZERO DSProofs!
-    let tx_alt = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0x83; 32], 40_000_000, alice_h, 5_000);
+    let tx_alt = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        [0x83; 32],
+        40_000_000,
+        alice_h,
+        5_000,
+    );
     let tx_alt_id = tx_alt.txid();
     chain.add_to_mempool(tx_alt).unwrap();
     assert!(chain.dsproofs().is_empty());
@@ -1852,7 +2099,11 @@ fn mempool_expiry_partial_ttl_clean_re_spend_and_block_prune() {
     let empty_blk = seal_custom_block(
         &chain,
         &mut pow,
-        vec![Transaction::new_coinbase(chain.height() + 1, burn_h, BLOCK_REWARD)],
+        vec![Transaction::new_coinbase(
+            chain.height() + 1,
+            burn_h,
+            BLOCK_REWARD,
+        )],
         None,
     );
     chain.add_block(empty_blk, &mut pow).unwrap();
@@ -1918,7 +2169,13 @@ fn block_template_orders_by_fee_rate_not_absolute_fee_and_rpc_consistency() {
     let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), Vec::new());
     let (rpc_addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
 
-    let mp = call_rpc(&rpc_addr.to_string(), "mempool", serde_json::json!({}), Some(&cookie)).unwrap();
+    let mp = call_rpc(
+        &rpc_addr.to_string(),
+        "mempool",
+        serde_json::json!({}),
+        Some(&cookie),
+    )
+    .unwrap();
     assert_eq!(mp["count"], serde_json::json!(2));
     assert_eq!(
         mp["bytes"],
@@ -1967,14 +2224,17 @@ fn mempool_eviction_deterministic_tie_breaking_size_then_txid() {
     let tx_small = sign_v1_tx(
         &alice,
         &[utxos[0].clone()],
-        vec![Output::new_v1([0x11; 32], BLOCK_REWARD - (small_sz as u64) * 2)],
+        vec![Output::new_v1(
+            [0x11; 32],
+            BLOCK_REWARD - (small_sz as u64) * 2,
+        )],
     );
     assert_eq!(tx_small.to_bytes().len(), small_sz);
 
     let make_large_at_2 = |u: &(OutPoint, Utxo)| {
         let probe = sign_v1_tx(
             &alice,
-            &[u.clone()],
+            std::slice::from_ref(u),
             vec![
                 Output::new_v1([0x21; 32], 10_000_000),
                 Output::new_v1([0x22; 32], 10_000_000),
@@ -1984,7 +2244,7 @@ fn mempool_eviction_deterministic_tie_breaking_size_then_txid() {
         let sz = probe.to_bytes().len();
         let tx = sign_v1_tx(
             &alice,
-            &[u.clone()],
+            std::slice::from_ref(u),
             vec![
                 Output::new_v1([0x21; 32], 10_000_000),
                 Output::new_v1([0x22; 32], 10_000_000),
@@ -2009,7 +2269,10 @@ fn mempool_eviction_deterministic_tie_breaking_size_then_txid() {
         vec![Output::new_v1([0x31; 32], BLOCK_REWARD - 50_000)],
     );
     let (id_in1, _) = chain.add_to_mempool(tx_in1).unwrap();
-    assert!(!chain.mempool_contains(&id_large), "larger tx must be evicted first on equal fee-rate");
+    assert!(
+        !chain.mempool_contains(&id_large),
+        "larger tx must be evicted first on equal fee-rate"
+    );
     assert!(chain.mempool_contains(&id_small));
     assert!(chain.mempool_contains(&id_in1));
 
@@ -2018,7 +2281,10 @@ fn mempool_eviction_deterministic_tie_breaking_size_then_txid() {
     let tx_tie_b = sign_v1_tx(
         &alice,
         &[utxos[3].clone()],
-        vec![Output::new_v1([0x41; 32], BLOCK_REWARD - (small_sz as u64) * 2)],
+        vec![Output::new_v1(
+            [0x41; 32],
+            BLOCK_REWARD - (small_sz as u64) * 2,
+        )],
     );
     assert_eq!(tx_tie_b.to_bytes().len(), small_sz);
     let (id_tie_b, _) = chain.add_to_mempool(tx_tie_b).unwrap();
@@ -2069,20 +2335,44 @@ fn mempool_dsproof_clears_on_block_confirm_and_restart_reaccepts_unconfirmed_tx(
 
         // 1. Trigger a legitimate 0-conf DSProof on utxos[0], then mine a block confirming tx1:
         //    prune_mempool() must clear the resolved DSProof!
-        let tx1 = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0x11; 32], 50_000_000, alice_h, 5_000);
+        let tx1 = build_exact_fee_tx(
+            &alice,
+            &[utxos[0].clone()],
+            [0x11; 32],
+            50_000_000,
+            alice_h,
+            5_000,
+        );
         let tx1_id = tx1.txid();
-        let tx1_evil = build_exact_fee_tx(&alice, &[utxos[0].clone()], [0x22; 32], 50_000_000, alice_h, 5_000);
+        let tx1_evil = build_exact_fee_tx(
+            &alice,
+            &[utxos[0].clone()],
+            [0x22; 32],
+            50_000_000,
+            alice_h,
+            5_000,
+        );
         chain.add_to_mempool(tx1).unwrap();
         assert!(chain.add_to_mempool(tx1_evil).is_err());
         assert!(chain.has_dsproof_for_tx(&tx1_id));
         assert_eq!(chain.dsproofs().len(), 1);
 
         chain.mine_one_block(burn_h, &mut pow).unwrap();
-        assert!(chain.dsproofs().is_empty(), "DSProof must be cleared once outpoint is confirmed spent");
+        assert!(
+            chain.dsproofs().is_empty(),
+            "DSProof must be cleared once outpoint is confirmed spent"
+        );
         assert!(!chain.has_dsproof_for_tx(&tx1_id));
 
         // 2. Put a second tx in mempool without mining it, then drop & reopen node from disk.
-        unconfirmed_tx = build_exact_fee_tx(&alice, &[utxos[1].clone()], [0x33; 32], 50_000_000, alice_h, 5_000);
+        unconfirmed_tx = build_exact_fee_tx(
+            &alice,
+            &[utxos[1].clone()],
+            [0x33; 32],
+            50_000_000,
+            alice_h,
+            5_000,
+        );
         unconfirmed_id = unconfirmed_tx.txid();
         chain.add_to_mempool(unconfirmed_tx.clone()).unwrap();
         assert_eq!(chain.mempool_len(), 1);
@@ -2126,7 +2416,14 @@ fn bug_add_dsproof_accepts_forged_proof_without_conflict_and_poisons_honest_tx()
     let utxos = sorted_utxos(&chain, alice_h);
 
     // Alice creates ONE completely honest transaction paying Merchant (no conflicting tx exists!).
-    let tx_honest = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 40_000_000, alice_h, 5_000);
+    let tx_honest = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        merchant_h,
+        40_000_000,
+        alice_h,
+        5_000,
+    );
     let honest_id = tx_honest.txid();
 
     // An unauthenticated peer wraps tx_honest with a fabricated `original_txid` before tx_honest arrives.
@@ -2137,7 +2434,7 @@ fn bug_add_dsproof_accepts_forged_proof_without_conflict_and_poisons_honest_tx()
     };
 
     // Must return Ok(false) (benign ignore, no ban) and must NOT poison tx_honest!
-    assert_eq!(chain.add_dsproof(forged_proof).unwrap(), false);
+    assert!(!chain.add_dsproof(forged_proof).unwrap());
     chain.add_to_mempool(tx_honest).unwrap();
 
     assert!(
@@ -2159,7 +2456,11 @@ fn bug_add_dsproof_ignores_original_txid_and_poisons_legitimate_rbf_bump() {
 
     let (mut alice, _) = Wallet::create_new();
     let alice_h = alice.keys[0].addr_hash().unwrap();
-    let alice_chg = alice.try_next_change_address().unwrap().addr_hash().unwrap();
+    let alice_chg = alice
+        .try_next_change_address()
+        .unwrap()
+        .addr_hash()
+        .unwrap();
     let merchant_h = [0x92u8; 32];
     let burn_h = [0xeeu8; 32];
 
@@ -2169,11 +2470,25 @@ fn bug_add_dsproof_ignores_original_txid_and_poisons_legitimate_rbf_bump() {
     let utxos = sorted_utxos(&chain, alice_h);
 
     // Alice sends tx_orig to Merchant, then legitimately bumps its fee via Option A FSS-RBF!
-    let tx_orig = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 40_000_000, alice_chg, 1_000);
+    let tx_orig = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        merchant_h,
+        40_000_000,
+        alice_chg,
+        1_000,
+    );
     let orig_id = tx_orig.txid();
     chain.add_to_mempool(tx_orig.clone()).unwrap();
 
-    let tx_bumped = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 40_000_000, alice_chg, 5_000);
+    let tx_bumped = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        merchant_h,
+        40_000_000,
+        alice_chg,
+        5_000,
+    );
     let bumped_id = tx_bumped.txid();
     chain
         .add_rbf_bump(TxBump {
@@ -2190,7 +2505,7 @@ fn bug_add_dsproof_ignores_original_txid_and_poisons_legitimate_rbf_bump() {
         original_txid: [0xbau8; 32],
         conflicting_tx: tx_orig.clone(),
     };
-    assert_eq!(chain.add_dsproof(bogus_proof).unwrap(), false);
+    assert!(!chain.add_dsproof(bogus_proof).unwrap());
     assert!(!chain.has_dsproof_for_tx(&bumped_id));
 
     // 2. DSProof naming bumped_id as original_txid with superseded pre-RBF tx_orig must also return Ok(false).
@@ -2199,7 +2514,7 @@ fn bug_add_dsproof_ignores_original_txid_and_poisons_legitimate_rbf_bump() {
         original_txid: bumped_id,
         conflicting_tx: tx_orig.clone(),
     };
-    assert_eq!(chain.add_dsproof(replay_pre_rbf).unwrap(), false);
+    assert!(!chain.add_dsproof(replay_pre_rbf).unwrap());
     assert!(!chain.has_dsproof_for_tx(&bumped_id));
 
     // 3. Late P2P gossip of superseded tx_orig into add_to_mempool must reject without poisoning bumped_id.
@@ -2261,12 +2576,18 @@ fn bug_prune_mempool_retains_stale_dsproof_across_positional_outpoint_reorg() {
     let carol_tx1 = sign_v1_tx(
         &carol,
         &[carol_u[0].clone()],
-        vec![Output::new_v1([0x11; 32], carol_u[0].1.output.amount - 5_000)],
+        vec![Output::new_v1(
+            [0x11; 32],
+            carol_u[0].1.output.amount - 5_000,
+        )],
     );
     let carol_evil = sign_v1_tx(
         &carol,
         &[carol_u[0].clone()],
-        vec![Output::new_v1([0x22; 32], carol_u[0].1.output.amount - 5_000)],
+        vec![Output::new_v1(
+            [0x22; 32],
+            carol_u[0].1.output.amount - 5_000,
+        )],
     );
     chain_a.add_to_mempool(carol_tx1).unwrap();
     assert!(chain_a.add_to_mempool(carol_evil).is_err());
@@ -2292,7 +2613,10 @@ fn bug_prune_mempool_retains_stale_dsproof_across_positional_outpoint_reorg() {
     let dave_honest_tx = sign_v1_tx(
         &dave,
         &[dave_u[0].clone()],
-        vec![Output::new_v1([0x77; 32], dave_u[0].1.output.amount - 5_000)],
+        vec![Output::new_v1(
+            [0x77; 32],
+            dave_u[0].1.output.amount - 5_000,
+        )],
     );
     let dave_txid = dave_honest_tx.txid();
     chain_a.add_to_mempool(dave_honest_tx).unwrap();
@@ -2368,14 +2692,12 @@ fn bug_multi_conflict_double_spend_hides_dsproof_from_second_victim() {
             Output::new_v1([0x77; 32], BLOCK_REWARD - 20_000),
         ],
     );
-    assert!(
-        chain_rbf
-            .add_rbf_bump(TxBump {
-                tx: evil_bump_tx,
-                shrink_proofs: Vec::new(),
-            })
-            .is_err()
-    );
+    assert!(chain_rbf
+        .add_rbf_bump(TxBump {
+            tx: evil_bump_tx,
+            shrink_proofs: Vec::new(),
+        })
+        .is_err());
     assert!(
         chain_rbf.has_dsproof_for_tx(&merchant_txid),
         "add_rbf_bump stealing merchant op_b while preserving decoy op_a must record DSProof for merchant_txid"
@@ -2417,7 +2739,14 @@ fn bug_rbf_forged_shrink_proof_with_known_pubkey_suppresses_dsproof() {
     let utxos = sorted_utxos(&chain, alice_h);
 
     // 1. Forged v1 SingleSig shrink proof (verify_single_auth failure path).
-    let orig_tx = build_exact_fee_tx(&alice, &[utxos[0].clone()], merchant_h, 50_000_000, alice_h, 1_000);
+    let orig_tx = build_exact_fee_tx(
+        &alice,
+        &[utxos[0].clone()],
+        merchant_h,
+        50_000_000,
+        alice_h,
+        1_000,
+    );
     let orig_id = orig_tx.txid();
     chain.add_to_mempool(orig_tx).unwrap();
 

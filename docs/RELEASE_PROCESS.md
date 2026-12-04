@@ -28,7 +28,7 @@ Before tagging a release:
 4. **Full Verification:**
    ```bash
    cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets -- -D clippy::correctness
+   cargo clippy --workspace --all-targets -- -D warnings
    cargo test --release --workspace
    cargo deny check
    cargo audit

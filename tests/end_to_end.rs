@@ -59,7 +59,10 @@ fn full_randomx_and_sqisign_lifecycle() {
 
     // Reject dust output (< 0.00005 XSL / 5,000 grains).
     let mut dust_tx = tx.clone();
-    dust_tx.outputs.push(Output::new_v1(bob_addr.addr_hash().unwrap(), DUST_FLOOR - 1));
+    dust_tx.outputs.push(Output::new_v1(
+        bob_addr.addr_hash().unwrap(),
+        DUST_FLOOR - 1,
+    ));
     dust_tx.outputs.sort();
     assert!(matches!(
         chain.add_to_mempool(dust_tx),
@@ -79,7 +82,10 @@ fn full_randomx_and_sqisign_lifecycle() {
     assert_eq!(block4.transactions.len(), 2);
     assert_eq!(block4.transactions[1].txid(), txid);
     // Coinbase gets 1 XSL + 0.001 XSL fee!
-    assert_eq!(block4.transactions[0].outputs[0].amount, GRAINS_PER_SCRUPLE + 100_000);
+    assert_eq!(
+        block4.transactions[0].outputs[0].amount,
+        GRAINS_PER_SCRUPLE + 100_000
+    );
     assert_eq!(chain.mempool_len(), 0);
 
     // Verify Bob now holds exactly 0.4 XSL (40,000,000 grains) in the UTXO set.

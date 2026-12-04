@@ -84,7 +84,11 @@ impl Output {
 pub const MIN_TX_AUTH_BYTES: usize = 1 + PK_LEN + SIG_LEN;
 
 /// Tagged, deduplicated authorization entry: one entry per unique `(addr_version, addr_hash)` spent.
+///
+/// `SingleSig` is kept inline rather than boxed because it is the common case for transactions
+/// and avoids an extra heap allocation per authorization entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum TxAuth {
     /// Version 1 single-key SQIsign Level 1 authorization (wire tag `1`, fixed 260 B).
     SingleSig {
@@ -549,7 +553,8 @@ impl TxBump {
     pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
         let tx = Transaction::decode(dec)?;
         let count = dec.read_varint_usize(MAX_RBF_SHRINK_PROOFS)?;
-        let mut shrink_proofs = Vec::with_capacity(count.min(dec.remaining() / (32 + MIN_TX_AUTH_BYTES)));
+        let mut shrink_proofs =
+            Vec::with_capacity(count.min(dec.remaining() / (32 + MIN_TX_AUTH_BYTES)));
         for _ in 0..count {
             shrink_proofs.push(RbfShrinkProof::decode(dec)?);
         }

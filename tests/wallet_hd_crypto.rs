@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use scruple::chain::ChainState;
-use scruple::crypto::{derive_child_seed, generate_keypair_from_seed, sign_message, verify_signature, Hash32};
+use scruple::crypto::{
+    derive_child_seed, generate_keypair_from_seed, sign_message, verify_signature, Hash32,
+};
 use scruple::params::{Network, NetworkParams, GRAINS_PER_SCRUPLE};
 use scruple::pow::RandomXEngine;
 use scruple::wallet::{Wallet, WalletError};
@@ -90,8 +92,7 @@ fn deterministic_sqisign_hd_recovery_rescan_and_spend_recovered_change() {
     let rpc_summary = recovered_rpc
         .rescan_with_query(5, |batch| {
             let set: HashSet<Hash32> = batch.iter().copied().collect();
-            Ok(chain
-                .utxos_for_addresses(&set.into_iter().collect::<Vec<_>>()))
+            Ok(chain.utxos_for_addresses(&set.into_iter().collect::<Vec<_>>()))
         })
         .unwrap();
     assert_eq!(rpc_summary, summary);
@@ -168,14 +169,21 @@ fn encrypted_wallet_argon2id_chacha20_security_and_tamper_rejection() {
     let decrypted = Wallet::load(&path, Some(pass)).expect("decrypt");
     assert_eq!(decrypted.keys.len(), wallet.keys.len());
     assert_eq!(decrypted.master_seed_hex, wallet.master_seed_hex);
-    assert_eq!(decrypted.keys[0].secret_key_hex, wallet.keys[0].secret_key_hex);
+    assert_eq!(
+        decrypted.keys[0].secret_key_hex,
+        wallet.keys[0].secret_key_hex
+    );
 
     // Tampered nonce must fail AEAD auth.
     let mut tampered_nonce: serde_json::Value = serde_json::from_str(&raw_disk).unwrap();
     let mut nb = hex::decode(tampered_nonce["nonce_hex"].as_str().unwrap()).unwrap();
     nb[0] ^= 0x80;
     tampered_nonce["nonce_hex"] = serde_json::json!(hex::encode(nb));
-    fs::write(&path, serde_json::to_string_pretty(&tampered_nonce).unwrap()).unwrap();
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&tampered_nonce).unwrap(),
+    )
+    .unwrap();
     assert!(matches!(
         Wallet::load_encrypted(&path, pass),
         Err(WalletError::DecryptionFailed)
@@ -222,7 +230,9 @@ fn pending_spend_prevents_mempool_double_spend_and_reconciles_on_block() {
     let mature: Vec<_> = chain
         .utxos_for_addresses(&[alice_hash])
         .into_iter()
-        .filter(|(op, u)| !u.is_coinbase || (chain.height() + 1) >= op.height + params.coinbase_maturity)
+        .filter(|(op, u)| {
+            !u.is_coinbase || (chain.height() + 1) >= op.height + params.coinbase_maturity
+        })
         .collect();
     assert_eq!(mature.len(), 3); // heights 1, 2, 3 are mature (height 4 is immature)
 
@@ -236,7 +246,10 @@ fn pending_spend_prevents_mempool_double_spend_and_reconciles_on_block() {
     let tx2 = alice
         .build_and_sign_tx(&mature, bob_hash, 40_000_000, 100_000)
         .unwrap();
-    assert_ne!(tx1.inputs, tx2.inputs, "tx2 must not double-spend tx1's UTXO");
+    assert_ne!(
+        tx1.inputs, tx2.inputs,
+        "tx2 must not double-spend tx1's UTXO"
+    );
     alice.record_pending_tx(&tx2, bob_hash, 40_000_000, 100_000);
     chain.add_to_mempool(tx2.clone()).expect("tx2 into mempool");
 

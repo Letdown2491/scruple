@@ -10,6 +10,9 @@ updates:
       prefix: "chore(deps)"
     groups:
       rust-dependencies:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
         exclude-patterns:

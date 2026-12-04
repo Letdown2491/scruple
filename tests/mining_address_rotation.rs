@@ -24,9 +24,7 @@ use scruple::crypto::{format_address, Hash32};
 use scruple::p2p::NodeContext;
 use scruple::params::{Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD};
 use scruple::pow::RandomXEngine;
-use scruple::rpc::{
-    run_continuous_miner_with_payout, start_rpc_with_addr, ContinuousMineConfig,
-};
+use scruple::rpc::{run_continuous_miner_with_payout, start_rpc_with_addr, ContinuousMineConfig};
 use scruple::types::OutPoint;
 use scruple::wallet::Wallet;
 
@@ -128,7 +126,8 @@ fn cli_mine_wallet_blocks_3_rotates_even_addresses_persists_spends_all_and_skips
             let cb_out = &blk.transactions[0].outputs[0];
             let paid = format_address(cb_out.addr_version, &cb_out.addr_hash);
             assert_eq!(
-                &paid, *exp,
+                &paid,
+                *exp,
                 "block #{h} must pay to even HD receive address index {}",
                 i * 2
             );
@@ -333,7 +332,10 @@ fn cli_mine_continuous_wallet_blocks_3_skips_used_index_preserves_encryption_and
     let reloaded = Wallet::load(&wallet_path, Some(pass)).unwrap();
     for idx in [0u32, 4, 6, 8] {
         assert!(
-            reloaded.keys.iter().any(|k| k.index == Some(idx) && !k.is_change()),
+            reloaded
+                .keys
+                .iter()
+                .any(|k| k.index == Some(idx) && !k.is_change()),
             "expected persisted even receive key index {idx}"
         );
     }
@@ -462,7 +464,10 @@ fn cli_mine_explicit_to_keeps_static_address_in_sync_and_continuous_modes() {
         for h in 1..=4u64 {
             let blk = c.get_block_by_height(h).unwrap();
             let cb_out = &blk.transactions[0].outputs[0];
-            assert_eq!(cb_out.addr_hash, static_hash, "block #{h} drifted from --to");
+            assert_eq!(
+                cb_out.addr_hash, static_hash,
+                "block #{h} drifted from --to"
+            );
             assert_eq!(
                 format_address(cb_out.addr_version, &cb_out.addr_hash),
                 static_addr
@@ -507,12 +512,11 @@ fn continuous_miner_with_payout_cancel_never_burns_address_and_rotates_on_found_
         stats_interval: Duration::from_secs(60),
     };
     let cb_count = Arc::clone(&callbacks);
-    let cancel_stats =
-        run_continuous_miner_with_payout(&cfg_hard, stop, move |_h, _used| {
-            cb_count.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
-        })
-        .expect("cancelled miner exits cleanly");
+    let cancel_stats = run_continuous_miner_with_payout(&cfg_hard, stop, move |_h, _used| {
+        cb_count.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    })
+    .expect("cancelled miner exits cleanly");
     stopper.join().unwrap();
 
     assert_eq!(cancel_stats.blocks_found, 0);

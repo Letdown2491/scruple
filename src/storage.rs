@@ -47,21 +47,51 @@ pub const FLAG_BODY_PRUNED: u8 = 0x04;
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("redb database error: {0}")]
-    Database(#[from] redb::DatabaseError),
+    Database(Box<redb::DatabaseError>),
     #[error("redb transaction error: {0}")]
-    Transaction(#[from] redb::TransactionError),
+    Transaction(Box<redb::TransactionError>),
     #[error("redb table error: {0}")]
-    Table(#[from] redb::TableError),
+    Table(Box<redb::TableError>),
     #[error("redb storage error: {0}")]
-    Storage(#[from] redb::StorageError),
+    Storage(Box<redb::StorageError>),
     #[error("redb commit error: {0}")]
-    Commit(#[from] redb::CommitError),
+    Commit(Box<redb::CommitError>),
     #[error("corrupt storage record: {0}")]
     Corrupt(String),
     #[error("genesis hash mismatch: database has {found}, expected {expected}")]
     GenesisMismatch { expected: String, found: String },
     #[error("unsupported storage schema version: found {found}, supported {supported}")]
     UnsupportedSchemaVersion { found: u32, supported: u32 },
+}
+
+impl From<redb::DatabaseError> for StorageError {
+    fn from(err: redb::DatabaseError) -> Self {
+        Self::Database(Box::new(err))
+    }
+}
+
+impl From<redb::TransactionError> for StorageError {
+    fn from(err: redb::TransactionError) -> Self {
+        Self::Transaction(Box::new(err))
+    }
+}
+
+impl From<redb::TableError> for StorageError {
+    fn from(err: redb::TableError) -> Self {
+        Self::Table(Box::new(err))
+    }
+}
+
+impl From<redb::StorageError> for StorageError {
+    fn from(err: redb::StorageError) -> Self {
+        Self::Storage(Box::new(err))
+    }
+}
+
+impl From<redb::CommitError> for StorageError {
+    fn from(err: redb::CommitError) -> Self {
+        Self::Commit(Box::new(err))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +137,17 @@ pub struct BlockUndo {
 }
 
 /// Atomic active-chain update applied inside a single `redb::WriteTransaction`.
+/// Atomic `TX_INDEX_TABLE` delta: `(removed_txids, added_tx_locations)`.
+pub type TxIndexUpdate = (Vec<Hash32>, Vec<(Hash32, u64, u32)>);
+
+/// Atomic best-header pointer update:
+/// `(old_best_header_height, height_updates, new_best_header_hash, new_best_header_height)`.
+pub type BestHeaderUpdate = (u64, Vec<(u64, Hash32)>, Hash32, u64);
+
+/// Entry returned by [`ChainStore::headers_range`]:
+/// `(height, header, optional_tx_count, optional_block_bytes)`.
+pub type HeaderRangeEntry = (u64, BlockHeader, Option<usize>, Option<usize>);
+
 #[derive(Debug, Clone)]
 pub struct ActiveChainUpdate {
     pub old_tip_height: u64,
@@ -119,7 +160,7 @@ pub struct ActiveChainUpdate {
     /// Optional atomic `TX_INDEX_TABLE` update: `Some((removed_txids, added_tx_locations))` when
     /// `--txindex` is active (removals are applied strictly before insertions so a tx moved by a
     /// reorg lands at its new location), or `None` when disabled (marks any prior txindex stale).
-    pub txindex_update: Option<(Vec<Hash32>, Vec<(Hash32, u64, u32)>)>,
+    pub txindex_update: Option<TxIndexUpdate>,
 }
 
 /// Atomic block commit descriptor (handles both side-branch blocks and active-tip extensions/reorgs).
@@ -128,7 +169,7 @@ pub struct BlockCommit<'a> {
     pub entry: StoredHeaderEntry,
     pub raw_block: &'a [u8],
     /// `(old_best_header_height, height_updates, new_best_header_hash, new_best_header_height)`
-    pub best_header_update: Option<(u64, Vec<(u64, Hash32)>, Hash32, u64)>,
+    pub best_header_update: Option<BestHeaderUpdate>,
     pub active_update: Option<ActiveChainUpdate>,
     pub prune_keep_blocks: Option<u64>,
 }
@@ -406,8 +447,7 @@ impl ChainStore {
                     all_headers.insert(h, decode_header_entry(h, v.value())?);
                 }
 
-                let mut validity: HashMap<Hash32, bool> =
-                    HashMap::with_capacity(all_headers.len());
+                let mut validity: HashMap<Hash32, bool> = HashMap::with_capacity(all_headers.len());
                 let keys: Vec<Hash32> = all_headers.keys().copied().collect();
                 let mut path: Vec<Hash32> = Vec::new();
                 for start in keys {
@@ -549,17 +589,17 @@ impl ChainStore {
 
             let meta = read_meta_from_table(&meta_tbl)?;
             for h in 0..=meta.tip_height {
-                let hash = active_tbl
-                    .get(h)?
-                    .map(|g| *g.value())
-                    .ok_or_else(|| StorageError::Corrupt(format!("missing active hash at height {h}")))?;
+                let hash = active_tbl.get(h)?.map(|g| *g.value()).ok_or_else(|| {
+                    StorageError::Corrupt(format!("missing active hash at height {h}"))
+                })?;
                 let raw = blk_tbl.get(&hash)?.ok_or_else(|| {
                     StorageError::Corrupt(format!(
                         "missing block body at height {h} while building txindex"
                     ))
                 })?;
-                let block = Block::from_bytes(raw.value())
-                    .map_err(|e| StorageError::Corrupt(format!("block decode at height {h}: {e}")))?;
+                let block = Block::from_bytes(raw.value()).map_err(|e| {
+                    StorageError::Corrupt(format!("block decode at height {h}: {e}"))
+                })?;
                 for (idx, tx) in block.transactions.iter().enumerate() {
                     let txid = tx.txid();
                     let loc = encode_tx_location(h, idx as u32);
@@ -665,7 +705,7 @@ impl ChainStore {
         &self,
         from_height: u64,
         count: usize,
-    ) -> Result<Vec<(u64, BlockHeader, Option<usize>, Option<usize>)>, StorageError> {
+    ) -> Result<Vec<HeaderRangeEntry>, StorageError> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -792,7 +832,7 @@ impl ChainStore {
     pub fn put_header(
         &self,
         entry: &StoredHeaderEntry,
-        best_header_update: Option<(u64, Vec<(u64, Hash32)>, Hash32, u64)>,
+        best_header_update: Option<BestHeaderUpdate>,
     ) -> Result<(), StorageError> {
         let encoded = encode_header_entry(entry);
         let w = self.db.begin_write()?;
@@ -842,7 +882,8 @@ impl ChainStore {
             hdr_tbl.insert(&commit.hash, encoded_entry.as_slice())?;
             blk_tbl.insert(&commit.hash, commit.raw_block)?;
 
-            if let Some((old_best_h, updates, new_best_hash, new_best_h)) = commit.best_header_update
+            if let Some((old_best_h, updates, new_best_hash, new_best_h)) =
+                commit.best_header_update
             {
                 for (h, hash) in updates {
                     best_hdr_tbl.insert(h, &hash)?;
@@ -909,7 +950,10 @@ impl ChainStore {
                 }
 
                 meta_tbl.insert(META_TIP_HASH, active.new_tip_hash.as_slice())?;
-                meta_tbl.insert(META_TIP_HEIGHT, active.new_tip_height.to_le_bytes().as_slice())?;
+                meta_tbl.insert(
+                    META_TIP_HEIGHT,
+                    active.new_tip_height.to_le_bytes().as_slice(),
+                )?;
                 meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, active.new_tip_hash.as_slice())?;
 
                 if let Some((removed_txids, added_txs)) = active.txindex_update {
@@ -1328,7 +1372,10 @@ mod tests {
         let mut corrupt = Vec::new();
         corrupt.extend_from_slice(&u32::MAX.to_le_bytes());
         corrupt.extend_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(decode_undo(&corrupt), Err(StorageError::Corrupt(_))));
+        assert!(matches!(
+            decode_undo(&corrupt),
+            Err(StorageError::Corrupt(_))
+        ));
 
         // Duplicate addresses in `utxos_for_addresses` must not duplicate returned UTXOs.
         let params = NetworkParams::for_network(Network::Devnet);

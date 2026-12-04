@@ -277,10 +277,9 @@ pub fn rescan_wallet_local(
     wallet: &mut Wallet,
     gap_limit: u32,
 ) -> Result<RescanSummary, String> {
-    let chain = ctx
-        .chain
-        .try_lock()
-        .map_err(|_| "Node is busy validating blocks; try rescanning again in a moment.".to_string())?;
+    let chain = ctx.chain.try_lock().map_err(|_| {
+        "Node is busy validating blocks; try rescanning again in a moment.".to_string()
+    })?;
     wallet
         .rescan_with_query(gap_limit, |hashes: &[Hash32]| {
             Ok(chain.utxos_for_addresses(hashes))
@@ -373,9 +372,8 @@ where
         }
     }
     let mined_hash = parse_address(mined_addr).ok().map(|(_, h)| h);
-    let (next_rec, _derived) = resolve_unused_mining_address(wallet, |h| {
-        mined_hash == Some(*h) || is_used(h)
-    })?;
+    let (next_rec, _derived) =
+        resolve_unused_mining_address(wallet, |h| mined_hash == Some(*h) || is_used(h))?;
     Ok(next_rec)
 }
 
@@ -457,19 +455,18 @@ mod tests {
 
         // 2) Block #1 found to addr0 -> auto-labels addr0 & 1:0:0, rotates to even index 2, saves!
         used_hashes.insert(hash0);
-        let next2 = rotate_mining_address_after_block(
-            &mut active.wallet,
-            &addr0,
-            1,
-            |h| used_hashes.contains(h),
-        )
+        let next2 = rotate_mining_address_after_block(&mut active.wallet, &addr0, 1, |h| {
+            used_hashes.contains(h)
+        })
         .unwrap();
         assert_eq!(next2.index, Some(2));
         assert!(!next2.is_change());
         assert_ne!(next2.address, addr0);
         assert_eq!(active.wallet.get_label(&addr0), Some("Mined block #1"));
         assert_eq!(active.wallet.get_label("1:0:0"), Some("Mined block #1"));
-        active.save_locked().expect("persist encrypted wallet after block #1");
+        active
+            .save_locked()
+            .expect("persist encrypted wallet after block #1");
 
         // 3) Reopen encrypted wallet from disk: index 2 & labels persisted, and resolving
         //    before finding block #2 reuses index 2 (does not burn index 2!).
@@ -493,12 +490,9 @@ mod tests {
         let key4_hash = reloaded.derive_key_at(4).unwrap().addr_hash().unwrap();
         used_hashes.insert(key4_hash);
 
-        let next6 = rotate_mining_address_after_block(
-            &mut reloaded,
-            &next2.address,
-            2,
-            |h| used_hashes.contains(h),
-        )
+        let next6 = rotate_mining_address_after_block(&mut reloaded, &next2.address, 2, |h| {
+            used_hashes.contains(h)
+        })
         .unwrap();
         assert_eq!(next6.index, Some(6));
         assert!(!next6.is_change());

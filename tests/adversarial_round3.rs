@@ -167,7 +167,9 @@ fn finding1_invalid_body_header_poisoning_persists_and_honest_equal_work_wins() 
         .header;
 
         // Feed evil_cb_b4 header -> becomes best header (height 4).
-        let (h, best) = chain.add_header(evil_cb_b4.header.clone(), &mut pow).unwrap();
+        let (h, best) = chain
+            .add_header(evil_cb_b4.header.clone(), &mut pow)
+            .unwrap();
         assert_eq!((h, best), (4, true));
         assert_eq!(chain.best_header_hash(), evil_cb_hash);
 
@@ -209,7 +211,9 @@ fn finding1_invalid_body_header_poisoning_persists_and_honest_equal_work_wins() 
 
         // Same for evil_tx_b4 (invalid SQIsign tx in body).
         assert_eq!(
-            chain.add_header(evil_tx_b4.header.clone(), &mut pow).unwrap(),
+            chain
+                .add_header(evil_tx_b4.header.clone(), &mut pow)
+                .unwrap(),
             (4, true)
         );
         assert_eq!(chain.best_header_hash(), evil_tx_hash);
@@ -472,7 +476,9 @@ fn finding3_invalid_multisig_tx_over_tcp_p2p_scores_and_bans_peer() {
         let mut peer = TcpStream::connect(addr).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         assert_eq!(
-            read_frame_with_magic(&mut peer, params.p2p_magic).unwrap().0,
+            read_frame_with_magic(&mut peer, params.p2p_magic)
+                .unwrap()
+                .0,
             MSG_HELLO
         );
         write_frame_with_magic(
@@ -539,7 +545,9 @@ fn finding3_invalid_multisig_tx_over_tcp_p2p_scores_and_bans_peer() {
         let mut peer = TcpStream::connect(addr).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         assert_eq!(
-            read_frame_with_magic(&mut peer, params.p2p_magic).unwrap().0,
+            read_frame_with_magic(&mut peer, params.p2p_magic)
+                .unwrap()
+                .0,
             MSG_HELLO
         );
         write_frame_with_magic(
@@ -632,7 +640,11 @@ fn finding6_address_history_rpc_pagination() {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(page.len(), exp_len, "unexpected page len at offset {offset}");
+        assert_eq!(
+            page.len(),
+            exp_len,
+            "unexpected page len at offset {offset}"
+        );
         reconstructed.extend(page);
     }
     let all_ids: Vec<&str> = all.iter().map(|e| e.txid.as_str()).collect();
@@ -694,7 +706,13 @@ fn finding7_p2p_broadcast_respects_max_peer_queued_bytes_backpressure() {
         txs.push(dummy_tx.clone());
     }
     let big_block = Block {
-        header: ctx.chain.lock().unwrap().build_block_template([0x11; 32]).0.header,
+        header: ctx
+            .chain
+            .lock()
+            .unwrap()
+            .build_block_template([0x11; 32])
+            .0
+            .header,
         transactions: txs,
     };
     let block_len = big_block.to_bytes().len();
@@ -933,7 +951,10 @@ fn finding10_and_19_reorg_refluffs_txs_and_prunes_dandelion_stem_pool() {
     let tip_6b = block_6b.header.block_hash();
 
     // Also deliver 5B to Node B so when Node A broadcasts 6B, Node B can connect 6B immediately.
-    assert_eq!(ctx_a.submit_local_block(block_5b.clone()).unwrap(), (5, false));
+    assert_eq!(
+        ctx_a.submit_local_block(block_5b.clone()).unwrap(),
+        (5, false)
+    );
     assert_eq!(ctx_b.submit_local_block(block_5b).unwrap(), (5, false));
 
     // Submitting 6B to Node A triggers the reorg on A -> broadcasts 6B -> re-fluffs BOTH txs to B!
@@ -993,7 +1014,11 @@ fn finding9_cli_multisig_pending_outpoints_and_exclude_flag() {
             .arg(wp)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let pk_out = Command::new(bin)
             .args(["wallet", "pubkey", "--wallet"])
             .arg(wp)
@@ -1020,11 +1045,17 @@ fn finding9_cli_multisig_pending_outpoints_and_exclude_flag() {
         .output()
         .unwrap();
     assert!(addr_out.status.success());
-    let vault_addr = String::from_utf8(addr_out.stdout).unwrap().trim().to_string();
+    let vault_addr = String::from_utf8(addr_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
     let (_, vault_hash) = parse_address(&vault_addr).unwrap();
 
     let (recip_w, _) = Wallet::create_new();
-    let recip_addr = format_address(ADDR_VERSION_SQISIGN_L1, &recip_w.keys[0].addr_hash().unwrap());
+    let recip_addr = format_address(
+        ADDR_VERSION_SQISIGN_L1,
+        &recip_w.keys[0].addr_hash().unwrap(),
+    );
 
     // 2. Mine 2 blocks directly to the vault + 2 padding blocks to recipient so EXACTLY 2 vault
     //    UTXOs (heights 1 & 2) are mature at tip height 4 (devnet maturity = 2 -> spend_height 5).
@@ -1101,7 +1132,10 @@ fn finding9_cli_multisig_pending_outpoints_and_exclude_flag() {
     // 5. Third proposal has no unreserved mature UTXOs left -> fails with helpful pending message!
     let p3_path = dir.join("partial3.json");
     let out3 = propose_cmd(&p3_path, &[]);
-    assert!(!out3.status.success(), "3rd proposal must fail while both UTXOs are pending");
+    assert!(
+        !out3.status.success(),
+        "3rd proposal must fail while both UTXOs are pending"
+    );
     let err3 = String::from_utf8_lossy(&out3.stderr);
     assert!(
         err3.contains("pending-multisig.json") || err3.contains("--ignore-pending"),
@@ -1130,7 +1164,11 @@ fn finding9_cli_multisig_pending_outpoints_and_exclude_flag() {
                 .arg(wp)
                 .output()
                 .unwrap();
-            assert!(s.status.success(), "sign failed: {}", String::from_utf8_lossy(&s.stderr));
+            assert!(
+                s.status.success(),
+                "sign failed: {}",
+                String::from_utf8_lossy(&s.stderr)
+            );
         }
         let f = Command::new(bin)
             .args(["multisig", "finalize", "--in"])
