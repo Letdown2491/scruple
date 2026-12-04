@@ -10,13 +10,18 @@ on:
         description: "Release tag name (e.g. v0.0.1)"
         required: true
         type: string
+      create_release:
+        description: "Create a draft GitHub Release (set false for build-only dry runs)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   build-linux:
-    name: Build Linux x86_64 Release
+    name: Build Linux x86_64 (.tar.gz, .deb, .AppImage)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -30,9 +35,11 @@ jobs:
         id: meta
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Install native build & GUI dependencies
+      - name: Install native build, GUI & packaging dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -43,7 +50,9 @@ jobs:
             libgl1-mesa-dev \
             libxcb-render0-dev \
             libxcb-shape0-dev \
-            libxcb-xfixes0-dev
+            libxcb-xfixes0-dev \
+            librsvg2-bin \
+            file
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,38 +66,296 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 
-      - name: Package release archive
+      - name: Package Linux .tar.gz, .deb, and .AppImage
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
         run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 1. Portable .tar.gz archive (CLI + GUI)
           PKG="scruple-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "dist/${PKG}"
-          cp target/release/scruple "dist/${PKG}/"
-          cp target/release/scruple-gui "dist/${PKG}/"
-          cp LICENSE README.md SPEC.md "dist/${PKG}/"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          mkdir -p "staging/${PKG}"
+          cp target/release/scruple "staging/${PKG}/"
+          cp target/release/scruple-gui "staging/${PKG}/"
+          cp LICENSE README.md SPEC.md "staging/${PKG}/"
+          tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+          # Render 256x256 PNG icon from official SVG
+          rsvg-convert -w 256 -h 256 assets/scruple-icon.svg -o staging/scruple.png
+
+          # 2. Debian / Ubuntu .deb package
+          DEB_ROOT="staging/deb"
+          mkdir -p \
+            "${DEB_ROOT}/DEBIAN" \
+            "${DEB_ROOT}/usr/bin" \
+            "${DEB_ROOT}/usr/share/applications" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps" \
+            "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+            "${DEB_ROOT}/usr/share/doc/scruple"
+
+          install -m 0755 target/release/scruple "${DEB_ROOT}/usr/bin/scruple"
+          install -m 0755 target/release/scruple-gui "${DEB_ROOT}/usr/bin/scruple-gui"
+          install -m 0644 staging/scruple.png "${DEB_ROOT}/usr/share/icons/hicolor/256x256/apps/scruple.png"
+          install -m 0644 assets/scruple-icon.svg "${DEB_ROOT}/usr/share/icons/hicolor/scalable/apps/scruple.svg"
+          install -m 0644 LICENSE README.md SPEC.md "${DEB_ROOT}/usr/share/doc/scruple/"
+
+          cat > "${DEB_ROOT}/usr/share/applications/scruple.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Scruple
+          Comment=Post-quantum SQIsign + RandomX cryptocurrency node and wallet
+          Exec=scruple-gui
+          Icon=scruple
+          Terminal=false
+          Categories=Finance;Network;
+          StartupWMClass=scruple-gui
+          EOF
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: scruple
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Scruple Developers <barrydeen@protonmail.com>
+          Homepage: https://scruple.money
+          Description: Scruple (XSL) post-quantum cryptocurrency full node and desktop wallet
+           Minimalist, post-quantum (SQIsign Round-3 + RandomX) UTXO cryptocurrency
+           node (scruple) and pure-Rust desktop wallet/miner (scruple-gui).
+          EOF
+
+          dpkg-deb --build --root-owner-group "${DEB_ROOT}" "dist/scruple_${VER}_amd64.deb"
+
+          # 3. Portable Linux .AppImage (GUI + bundled CLI)
+          APPDIR="staging/Scruple.AppDir"
+          mkdir -p "${APPDIR}/usr/bin"
+          install -m 0755 target/release/scruple-gui "${APPDIR}/usr/bin/scruple-gui"
+          install -m 0755 target/release/scruple "${APPDIR}/usr/bin/scruple"
+          install -m 0644 staging/scruple.png "${APPDIR}/scruple.png"
+          cp "${DEB_ROOT}/usr/share/applications/scruple.desktop" "${APPDIR}/scruple.desktop"
+
+          cat > "${APPDIR}/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export PATH="${HERE}/usr/bin:${PATH}"
+          exec "${HERE}/usr/bin/scruple-gui" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          curl -fsSL -o staging/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x staging/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 staging/appimagetool \
+            "${APPDIR}" "dist/Scruple-${TAG}-x86_64.AppImage"
+
+          ls -lh dist/
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: "dist/scruple-*.tar.gz"
+          subject-path: "dist/*"
 
-      - name: Upload build artifacts
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-x86_64
-          path: |
-            dist/scruple-*.tar.gz
-            dist/SHA256SUMS.txt
+          path: dist/*
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }} (.dmg, .tar.gz)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run library unit tests
+        run: cargo test --release --lib --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package macOS .tar.gz and .dmg
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.ver }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist staging
+
+          # 1. Portable .tar.gz archive (CLI + GUI)
+          PKG="scruple-${TAG}-${TARGET}"
+          mkdir -p "staging/${PKG}"
+          cp target/release/scruple "staging/${PKG}/"
+          cp target/release/scruple-gui "staging/${PKG}/"
+          cp LICENSE README.md SPEC.md "staging/${PKG}/"
+          tar -C staging -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+          # 2. Scruple.app bundle & compressed .dmg
+          APP="staging/dmg/Scruple.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+          cp target/release/scruple-gui "${APP}/Contents/MacOS/scruple-gui"
+          cp target/release/scruple "${APP}/Contents/MacOS/scruple"
+          chmod +x "${APP}/Contents/MacOS/scruple-gui" "${APP}/Contents/MacOS/scruple"
+
+          # Generate .icns app icon if librsvg is available
+          if brew install --quiet librsvg; then
+            ICONSET="staging/Scruple.iconset"
+            mkdir -p "${ICONSET}"
+            for sz in 16 32 128 256 512; do
+              rsvg-convert -w "${sz}" -h "${sz}" assets/scruple-icon.svg -o "${ICONSET}/icon_${sz}x${sz}.png"
+              sz2=$((sz * 2))
+              rsvg-convert -w "${sz2}" -h "${sz2}" assets/scruple-icon.svg -o "${ICONSET}/icon_${sz}x${sz}@2x.png"
+            done
+            iconutil -c icns "${ICONSET}" -o "${APP}/Contents/Resources/Scruple.icns"
+          fi
+
+          cat > "${APP}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Scruple</string>
+            <key>CFBundleDisplayName</key>
+            <string>Scruple</string>
+            <key>CFBundleIdentifier</key>
+            <string>money.scruple.wallet</string>
+            <key>CFBundleVersion</key>
+            <string>${VER}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VER}</string>
+            <key>CFBundleExecutable</key>
+            <string>scruple-gui</string>
+            <key>CFBundleIconFile</key>
+            <string>Scruple</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          ln -s /Applications staging/dmg/Applications
+          hdiutil create \
+            -volname "Scruple ${TAG}" \
+            -srcfolder staging/dmg \
+            -ov \
+            -format UDZO \
+            "dist/Scruple-${TAG}-macos-${ARCH}.dmg"
+
+          ls -lh dist/
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/*
+
+  build-windows:
+    name: Build Windows x86_64 (.zip with .exe)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag || github.ref_name }}"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run library unit tests
+        run: cargo test --release --lib --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Package Windows .zip archive
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = "scruple-$env:TAG-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "dist", "staging\$pkg" | Out-Null
+          Copy-Item "target\release\scruple.exe" "staging\$pkg\"
+          Copy-Item "target\release\scruple-gui.exe" "staging\$pkg\"
+          Copy-Item "LICENSE", "README.md", "SPEC.md" "staging\$pkg\"
+          Compress-Archive -Path "staging\$pkg" -DestinationPath "dist\$pkg.zip" -Force
+          Get-ChildItem dist
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/*
 
   publish-draft:
     name: Create Draft GitHub Release
-    needs: [build-linux]
+    needs: [build-linux, build-macos, build-windows]
+    if: >-
+      always() &&
+      needs.build-linux.result == 'success' &&
+      (github.event_name == 'push' || github.event.inputs.create_release == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -96,6 +363,18 @@ jobs:
           pattern: release-*
           path: release-files
           merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-files
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest SHA256SUMS.txt provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-files/SHA256SUMS.txt"
 
       - name: Create draft release
         uses: softprops/action-gh-release@v2
@@ -106,5 +385,4 @@ jobs:
           prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
           files: |
-            release-files/scruple-*.tar.gz
-            release-files/SHA256SUMS.txt
+            release-files/*
