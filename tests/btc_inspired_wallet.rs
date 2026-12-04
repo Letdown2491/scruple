@@ -9,10 +9,8 @@
 //! - `wallet_keypool.py`
 //! - `wallet_multisig_descriptor_psbt.py`
 //!
-//! Genuine bugs discovered in `src/wallet.rs` during this audit are preserved as exact,
-//! self-contained `#[ignore = "BUG: ..."]` reproducer tests at the bottom of the relevant
-//! sections so `cargo test --test btc_inspired_wallet` stays green while
-//! `cargo test --test btc_inspired_wallet -- --ignored` reproduces every bug deterministically.
+//! Regression tests for the 4 bugs discovered and fixed in `src/wallet.rs` during this audit
+//! are active (un-ignored) and verified alongside the rest of the suite.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -454,14 +452,11 @@ fn coin_selection_fragmented_utxo_set_max_tx_io_and_batch_send_edges() {
 }
 
 #[test]
-#[ignore = "BUG: build_and_sign_multi_recipient_tx with MAX_TX_IO recipients silently burns arbitrarily large change (>= DUST_FLOOR) as miner fee"]
-fn bug_repro_multi_recipient_max_tx_io_silently_burns_large_change_as_fee() {
-    // Location: src/wallet.rs:2874-2954 (`build_and_sign_multi_recipient_tx`).
-    // When `recipients.len() == MAX_TX_IO` (1,024), line 2874 skips the change-output branch
-    // (`if base_outputs.len() < MAX_TX_IO`), falls into the no-change branch (line 2923), and
-    // sets `total_fee = total_in - total_send` WITHOUT checking that the absorbed remainder is
-    // `< DUST_FLOOR`. Spending a 100 XSL UTXO to pay 1,024 * 5,000 grains (0.0512 XSL) silently
-    // burns ~99.95 XSL as miner fee!
+fn regression_multi_recipient_max_tx_io_refuses_large_change_burn_but_allows_exact_and_subdust() {
+    // Regression for Bug 1a (`src/wallet.rs`, `build_and_sign_multi_recipient_tx`):
+    // When `recipients.len() == MAX_TX_IO` (1,024), adding a change output would exceed MAX_TX_IO,
+    // so the wallet must refuse to burn >= DUST_FLOOR remainder as excess fee, while STILL allowing
+    // exact-match / sub-dust (< DUST_FLOOR) remainders!
     let (mut w, _) = Wallet::create_new();
     let addr0 = w.keys[0].addr_hash().unwrap();
     let huge_utxo = make_utxo(addr0, 100 * BLOCK_REWARD, 1); // 100 XSL
@@ -475,36 +470,35 @@ fn bug_repro_multi_recipient_max_tx_io_silently_burns_large_change_as_fee() {
         })
         .collect();
 
-    let res = w.build_and_sign_multi_recipient_tx(
-        &[(op, huge_utxo)],
-        None,
-        &recipients,
-        1,
-        None,
-        |_| false,
+    let err = w
+        .build_and_sign_multi_recipient_tx(&[(op, huge_utxo)], None, &recipients, 1, None, |_| false)
+        .expect_err("must refuse to burn ~99.95 XSL as excess fee when MAX_TX_IO blocks change");
+    assert!(
+        err.to_string().contains("MAX_TX_IO") && err.to_string().contains("refusing to burn"),
+        "unexpected error: {err}"
     );
-    match res {
-        Err(_) => {} // Expected: refuse to burn ~99.95 XSL as fee when change cannot fit!
-        Ok((_tx, preview)) => {
-            assert!(
-                preview.change_absorbed_as_fee < DUST_FLOOR,
-                "wallet silently burned {} grains ({:.4} XSL) of change as miner fee!",
-                preview.change_absorbed_as_fee,
-                preview.change_absorbed_as_fee as f64 / BLOCK_REWARD as f64
-            );
-        }
-    }
+
+    // Exact-match / sub-dust remainder (< DUST_FLOOR) with MAX_TX_IO recipients MUST still succeed!
+    // 1,024 outputs * 35 B + ~270 B overhead = ~36,110 B; total_send = 5,120,000 -> total_in = 5,120,000 + 36,110 + 2,000 (sub-dust).
+    let exact_plus_subdust = make_utxo(addr0, (MAX_TX_IO as u64) * DUST_FLOOR + 38_000, 2);
+    let (_tx_ok, prev_ok) = w
+        .build_and_sign_multi_recipient_tx(
+            &[(op, exact_plus_subdust)],
+            None,
+            &recipients,
+            1,
+            None,
+            |_| false,
+        )
+        .expect("MAX_TX_IO recipients with sub-dust remainder (< DUST_FLOOR) must still succeed");
+    assert_eq!(prev_ok.output_count, MAX_TX_IO);
+    assert!(prev_ok.change_absorbed_as_fee < DUST_FLOOR);
 }
 
 #[test]
-#[ignore = "BUG: prepare_coin_control_plan near MAX_TX_SIZE falls back to 1-output layout and silently burns arbitrarily large change (>= DUST_FLOOR) as miner fee"]
-fn bug_repro_coin_control_near_max_tx_size_silently_burns_large_change_as_fee() {
-    // Location: src/wallet.rs:2264-2268, 2312-2347 (`prepare_coin_control_plan`).
-    // When 2-output tx size exceeds `MAX_TX_SIZE` (100,000 B) while 1-output tx fits
-    // (`<= 100,000 B`), `prepare_coin_control_plan` breaks out of `best_two` and falls into
-    // the 1-output branch, silently burning the entire remainder (~37 XSL here!) as fee
-    // without checking `change_absorbed_as_fee < DUST_FLOOR`.
-    // Find exact distinct-key count where 1-output <= 100,000 B < 2-output.
+fn regression_coin_control_near_max_tx_size_refuses_large_burn_but_allows_high_feerate_dust_absorption() {
+    // Regression for Bug 1b (`src/wallet.rs`, `prepare_coin_control_plan`):
+    // 1. When 2-output tx exceeds `MAX_TX_SIZE` while 1-output fits, refuse to burn >= DUST_FLOOR!
     let w = make_synthetic_key_wallet(390);
     let recipient = [0xAAu8; 32];
     let mut selected = Vec::new();
@@ -524,47 +518,60 @@ fn bug_repro_coin_control_near_max_tx_size_silently_burns_large_change_as_fee() 
         "must locate input count where 1-output fits MAX_TX_SIZE but 2-output does not"
     );
 
-    // Selected UTXOs total ~376 XSL; user asks to send 1 XSL.
-    let res = w.preview_coin_control_tx(
-        &selected,
-        ADDR_VERSION_SQISIGN_L1,
-        recipient,
-        Some(BLOCK_REWARD),
-        1,
-        None,
+    let err = w
+        .preview_coin_control_tx(
+            &selected,
+            ADDR_VERSION_SQISIGN_L1,
+            recipient,
+            Some(BLOCK_REWARD),
+            1,
+            None,
+        )
+        .expect_err("must reject rather than silently burning ~378 XSL as fee");
+    assert!(
+        err.to_string().contains("MAX_TX_SIZE") && err.to_string().contains("refusing to burn"),
+        "unexpected error: {err}"
     );
-    match res {
-        Err(_) => {} // Expected: reject rather than silently burning ~375 XSL as fee!
-        Ok(preview) => {
-            assert!(
-                preview.change_absorbed_as_fee < DUST_FLOOR,
-                "preview_coin_control_tx silently burned {} grains ({:.2} XSL) of change as fee!",
-                preview.change_absorbed_as_fee,
-                preview.change_absorbed_as_fee as f64 / BLOCK_REWARD as f64
-            );
-        }
-    }
+
+    // 2. Legitimate high-fee-rate dust absorption MUST still work:
+    //    At 200 gr/B, a 35-byte change output costs 7,000 grains extra in fee!
+    //    With 1 input = 200,000 gr, 1-out size ~307 B (fee = 61,400), 2-out size ~342 B (fee = 68,400):
+    //    Sending 130,000 gr leaves 8,600 gr over 1-out fee (>= 5,000), but only 1,600 gr over 2-out fee
+    //    (< DUST_FLOOR). Absorbing the 8,600 gr remainder into the 1-output tx is legitimate and MUST succeed!
+    let (w_real, _) = Wallet::create_new();
+    let h0 = w_real.keys[0].addr_hash().unwrap();
+    let u_hi = make_utxo(h0, 200_000, 3);
+    let prev_hi = w_real
+        .preview_coin_control_tx(
+            &[(make_op(1, 0, 0), u_hi)],
+            ADDR_VERSION_SQISIGN_L1,
+            recipient,
+            Some(130_000),
+            200,
+            None,
+        )
+        .expect("legitimate high-fee-rate dust absorption must succeed");
+    assert_eq!(prev_hi.output_count, 1);
+    assert_eq!(prev_hi.change_amount, 0);
+    assert!(
+        prev_hi.change_absorbed_as_fee >= DUST_FLOOR,
+        "at 200 gr/B, marginal change-output cost (~7,000 gr) makes >5,000 gr 1-out remainder legitimate dust absorption"
+    );
 }
 
 #[test]
-#[ignore = "BUG: build_and_sign_multi_recipient_tx rejects economical same-address UTXO groups at high fee rates by testing each UTXO against new_addr_cost before grouping"]
-fn bug_repro_multi_recipient_rejects_economical_same_address_utxo_group() {
-    // Location: src/wallet.rs:3005-3040 (`build_and_sign_multi_recipient_tx`).
-    // Unlike `select_coins_for_fee_rate` (lines 2450-2483), which groups UTXOs by address to
-    // account for 260-byte SQIsign signature deduplication, `build_and_sign_multi_recipient_tx`
-    // immediately breaks on line 3038 (`if item.1.output.amount <= cost { break; }`) because
-    // `selected_addrs` is empty and `10,000 <= new_addr_cost (265 * 50 = 13,250)`.
-    let (mut w, _) = Wallet::create_new();
-    let addr0 = w.keys[0].addr_hash().unwrap();
-
+fn regression_multi_recipient_spends_economical_same_address_utxo_group() {
+    // Regression for Bug 2 (`src/wallet.rs`, `build_and_sign_multi_recipient_tx`):
     // 25 UTXOs of 10,000 grains each on addr0 = 250,000 grains total.
     // At 50 gr/B, 1 deduplicated sig + 25 inputs costs ~(260 + 125) * 50 = ~19,250 grains ->
     // +230,750 grains net economical value!
+    let (mut w, _) = Wallet::create_new();
+    let addr0 = w.keys[0].addr_hash().unwrap();
+
     let spendable: Vec<(OutPoint, Utxo)> = (0..25u64)
         .map(|i| (make_op(1 + i, 0, 0), make_utxo(addr0, 10_000, i as u8)))
         .collect();
 
-    // Control: `select_coins_for_fee_rate` handles this exact UTXO set cleanly for 100,000 grains at 50 gr/B!
     w.select_coins_for_fee_rate(
         &spendable,
         ADDR_VERSION_SQISIGN_L1,
@@ -575,19 +582,22 @@ fn bug_repro_multi_recipient_rejects_economical_same_address_utxo_group() {
     )
     .expect("select_coins_for_fee_rate recognizes economical same-address UTXO group");
 
-    // BUG: `build_and_sign_multi_recipient_tx` for 2 * 50,000 = 100,000 grains at 50 gr/B fails with `have 0`!
-    w.build_and_sign_multi_recipient_tx(
-        &spendable,
-        None,
-        &[
-            (ADDR_VERSION_SQISIGN_L1, [0x11; 32], 50_000),
-            (ADDR_VERSION_SQISIGN_L1, [0x22; 32], 50_000),
-        ],
-        50,
-        None,
-        |_| false,
-    )
-    .expect("multi-recipient auto-selection must spend economical same-address UTXO group");
+    let (tx, prev) = w
+        .build_and_sign_multi_recipient_tx(
+            &spendable,
+            None,
+            &[
+                (ADDR_VERSION_SQISIGN_L1, [0x11; 32], 50_000),
+                (ADDR_VERSION_SQISIGN_L1, [0x22; 32], 50_000),
+            ],
+            50,
+            None,
+            |_| false,
+        )
+        .expect("multi-recipient auto-selection must spend economical same-address UTXO group");
+    assert_eq!(tx.auth.len(), 1, "all selected inputs share 1 deduplicated SQIsign sig");
+    assert_eq!(prev.send_amount, 100_000);
+    assert_eq!(tx.to_bytes().len(), prev.exact_bytes);
 }
 
 // ===========================================================================
@@ -1014,12 +1024,10 @@ fn rbf_bump_chained_replacements_change_drop_self_transfer_and_exclusions() {
 }
 
 #[test]
-#[ignore = "BUG: reconcile_with_utxos / reconcile_with_utxos_and_check skips entries already marked confirmed=true, so reorged-out transactions stay permanently confirmed"]
-fn bug_repro_reconcile_never_unconfirms_reorged_out_tx() {
-    // Location: src/wallet.rs:1685-1688 (`reconcile_with_utxos_and_check`).
-    // `if entry.confirmed || entry.spent_outpoints.is_empty() { continue; }`
-    // Even when a block is reorged out so `op1` literally reappears unspent in `chain.utxos()`
-    // AND `is_tx_confirmed(&txid_hex)` returns `Some(false)`, `entry.confirmed` stays `true` forever!
+fn regression_reconcile_unconfirms_reorged_out_tx_and_handles_reconfirmation() {
+    // Regression for Bug 3 (`reconcile_with_utxos_and_check` AND `reconcile_with_owned_outpoints`):
+    // Confirmed tx -> reorged out (input reappears unspent) -> flipped to `confirmed = false` ->
+    // later re-mined from mempool -> flips cleanly back to `confirmed = true`!
     let params = NetworkParams::for_network(Network::Devnet);
     let mut pow = RandomXEngine::new();
     let mut chain_a = ChainState::new_in_memory(params);
@@ -1043,12 +1051,21 @@ fn bug_repro_reconcile_never_unconfirms_reorged_out_tx() {
         .unwrap();
     let tx1_hex = hex::encode(tx1.txid());
     alice.record_pending_tx(&tx1, bob_hash, 40_000_000, 100_000);
+    let mut alice_owned_view = alice.clone();
 
-    // Confirm tx1 in block 4 on chain_a and reconcile -> confirmed == true.
+    // Confirm tx1 in block 4 on chain_a and reconcile -> confirmed == true in both APIs.
     chain_a.add_to_mempool(tx1).unwrap();
     chain_a.mine_one_block(miner, &mut pow).unwrap();
     alice.reconcile_with_utxos_and_check(&chain_a.utxos(), |id| Some(id == tx1_hex));
     assert!(alice.tx_history[0].confirmed);
+
+    let owned_h4: HashSet<OutPoint> = chain_a
+        .utxos_for_addresses(&alice_owned_view.address_hashes().unwrap())
+        .into_iter()
+        .map(|(op, _)| op)
+        .collect();
+    alice_owned_view.reconcile_with_owned_outpoints(&owned_h4);
+    assert!(alice_owned_view.tx_history[0].confirmed);
 
     // Reorg block 4 out with a longer 2-block Fork B (blocks 4' & 5') that does NOT contain tx1!
     let (b4, _, _) = chain_b.mine_one_block([0xbb; 32], &mut pow).unwrap();
@@ -1058,22 +1075,39 @@ fn bug_repro_reconcile_never_unconfirms_reorged_out_tx() {
     assert!(is_best);
     assert!(chain_a.get_utxo(&op1).is_some(), "op1 is unspent again after reorg");
 
-    // Reconcile against post-reorg chain (even explicitly reporting `is_tx_confirmed == Some(false)`!).
+    // Both `reconcile_with_utxos_and_check` AND `reconcile_with_owned_outpoints` must un-confirm tx1!
     alice.reconcile_with_utxos_and_check(&chain_a.utxos(), |_| Some(false));
     assert!(
         !alice.tx_history[0].confirmed,
         "reorged-out tx whose input reappeared unspent must be flipped back to confirmed = false"
     );
+
+    let owned_post_reorg: HashSet<OutPoint> = chain_a
+        .utxos_for_addresses(&alice_owned_view.address_hashes().unwrap())
+        .into_iter()
+        .map(|(op, _)| op)
+        .collect();
+    alice_owned_view.reconcile_with_owned_outpoints(&owned_post_reorg);
+    assert!(
+        !alice_owned_view.tx_history[0].confirmed,
+        "reconcile_with_owned_outpoints must also un-confirm reorged-out tx"
+    );
+
+    // Since ChainState resurrected tx1 into mempool, mining block 6 re-confirms tx1!
+    chain_a.mine_one_block(miner, &mut pow).unwrap();
+    assert!(chain_a.get_utxo(&op1).is_none());
+    alice.reconcile_with_utxos_and_check(&chain_a.utxos(), |id| Some(id == tx1_hex));
+    assert!(
+        alice.tx_history[0].confirmed,
+        "reorged tx that re-confirms in a later block must cleanly flip back to confirmed = true"
+    );
 }
 
 #[test]
-#[ignore = "BUG: multi-input pending tx partially invalidated by a conflicting tx permanently locks surviving unspent inputs in pending_spent"]
-fn bug_repro_multi_input_conflicted_tx_permanently_locks_surviving_utxo() {
-    // Location: src/wallet.rs:1677, 1695-1701 (`reconcile_with_utxos_and_check`).
+fn regression_multi_input_conflicted_tx_unlocks_surviving_utxo() {
+    // Regression for Bug 4 (`reconcile_with_utxos_and_check` AND `reconcile_with_owned_outpoints`):
     // When a 2-input pending tx spends [op1, op2] and a conflicting tx confirms spending ONLY op1,
-    // op1 disappears from `utxos` while op2 remains unspent. Because UTXO txs are atomic, the
-    // pending tx is permanently dead/conflicted, yet `pending_spent.retain(|op| utxos.contains_key(op))`
-    // leaves `op2` permanently locked in `pending_spent`, making `op2` unspendable!
+    // reconciliation must mark the dead tx dropped AND unlock surviving unspent `op2`!
     let params = NetworkParams::for_network(Network::Devnet);
     let mut chain = ChainState::new_in_memory(params);
     let mut pow = RandomXEngine::new();
@@ -1083,7 +1117,6 @@ fn bug_repro_multi_input_conflicted_tx_permanently_locks_surviving_utxo() {
     let bob_hash = [0x22u8; 32];
     let burn = [0xeeu8; 32];
 
-    // Mine 2 coinbases to Alice + 2 burn blocks so both are mature.
     chain.mine_one_block(alice_hash, &mut pow).unwrap();
     chain.mine_one_block(alice_hash, &mut pow).unwrap();
     chain.mine_one_block(burn, &mut pow).unwrap();
@@ -1094,7 +1127,6 @@ fn bug_repro_multi_input_conflicted_tx_permanently_locks_surviving_utxo() {
     let u1 = chain.get_utxo(&op1).unwrap();
     let u2 = chain.get_utxo(&op2).unwrap();
 
-    // Device A (this wallet) builds & records a 2-input tx spending BOTH op1 and op2 (1.5 XSL).
     let tx_2in = alice
         .build_and_sign_tx(
             &[(op1, u1.clone()), (op2, u2.clone())],
@@ -1103,12 +1135,12 @@ fn bug_repro_multi_input_conflicted_tx_permanently_locks_surviving_utxo() {
             100_000,
         )
         .unwrap();
+    let tx_2in_hex = hex::encode(tx_2in.txid());
     assert_eq!(tx_2in.inputs, vec![op1, op2]);
     alice.record_pending_tx(&tx_2in, bob_hash, 150_000_000, 100_000);
-    assert!(alice.pending_spent.contains(&op1));
-    assert!(alice.pending_spent.contains(&op2));
+    let mut alice_owned_view = alice.clone();
 
-    // Meanwhile, a conflicting tx (e.g. from another device sharing the seed) spends ONLY op1 and confirms!
+    // Conflicting tx from another device spends ONLY op1 and confirms!
     let mut device_b = alice.clone();
     device_b.clear_pending_spent();
     let tx_conflict = device_b
@@ -1117,24 +1149,33 @@ fn bug_repro_multi_input_conflicted_tx_permanently_locks_surviving_utxo() {
     chain.add_to_mempool(tx_conflict).unwrap();
     chain.mine_one_block(burn, &mut pow).unwrap();
 
-    assert!(chain.get_utxo(&op1).is_none(), "op1 was spent by conflicting tx");
-    assert!(chain.get_utxo(&op2).is_some(), "op2 is still live and unspent");
+    assert!(chain.get_utxo(&op1).is_none());
+    assert!(chain.get_utxo(&op2).is_some());
 
-    // Reconcile wallet A against the chain (where op1 is gone, op2 is live, tx_2in is dead).
+    // 1. `reconcile_with_utxos_and_check` unlocks op2 and marks tx_2in dropped_reorg.
     alice.reconcile_with_utxos_and_check(&chain.utxos(), |_| Some(false));
-
-    assert!(
-        !alice.pending_spent.contains(&op2),
-        "op2 must be unlocked from pending_spent once its pending tx is permanently invalidated by op1's conflict"
+    assert!(!alice.pending_spent.contains(&op2));
+    assert_eq!(
+        alice.tx_statuses.get(&tx_2in_hex).map(String::as_str),
+        Some("dropped_reorg")
     );
     let bal = alice
         .available_balance(&chain.utxos(), chain.height(), params.coinbase_maturity)
         .unwrap();
-    assert!(
-        bal.spendable >= BLOCK_REWARD,
-        "op2's 1.0 XSL must be spendable again (got spendable={}, pending_outgoing={})",
-        bal.spendable,
-        bal.pending_outgoing
+    assert!(bal.spendable >= BLOCK_REWARD);
+    assert_eq!(bal.pending_outgoing, 0);
+
+    // 2. `reconcile_with_owned_outpoints` also unlocks op2 and marks tx_2in dropped_reorg.
+    let live_owned: HashSet<OutPoint> = chain
+        .utxos_for_addresses(&alice_owned_view.address_hashes().unwrap())
+        .into_iter()
+        .map(|(op, _)| op)
+        .collect();
+    alice_owned_view.reconcile_with_owned_outpoints(&live_owned);
+    assert!(!alice_owned_view.pending_spent.contains(&op2));
+    assert_eq!(
+        alice_owned_view.tx_statuses.get(&tx_2in_hex).map(String::as_str),
+        Some("dropped_reorg")
     );
 }
 
