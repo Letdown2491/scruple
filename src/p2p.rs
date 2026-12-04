@@ -18,7 +18,9 @@ use crate::codec::Decoder;
 use crate::crypto::Hash32;
 use crate::params::{MAX_BLOCK_SIZE, MAX_TX_SIZE, P2P_MAGIC};
 use crate::pow::RandomXEngine;
-use crate::types::{Block, BlockHeader, Transaction};
+use crate::types::{
+    Block, BlockHeader, DoubleSpendProof, Transaction, TxBump, MAX_RBF_SHRINK_PROOFS,
+};
 
 // ---------------------------------------------------------------------------
 // Protocol wire message kinds & limits
@@ -35,6 +37,13 @@ pub const MSG_PING: u8 = 8;
 pub const MSG_PONG: u8 = 9;
 pub const MSG_GET_PEERS: u8 = 10;
 pub const MSG_PEERS: u8 = 11;
+pub const MSG_TX_BUMP: u8 = 12; // Ownership-Proven FSS-RBF fee bump (`TxBump`)
+pub const MSG_DSPROOF: u8 = 13; // 0-conf unauthorized double-spend fraud proof (`DoubleSpendProof`)
+
+/// Maximum serialized `TxBump` payload (tx + up to 4 multisig shrink proofs).
+pub const MAX_TX_BUMP_LEN: usize = MAX_TX_SIZE + MAX_RBF_SHRINK_PROOFS * 4_096;
+/// Maximum serialized `DoubleSpendProof` payload (outpoint + txid + conflicting tx).
+pub const MAX_DSPROOF_LEN: usize = MAX_TX_SIZE + 128;
 
 /// Strict maximum P2P frame payload size (1 MB block + small framing margin).
 pub const MAX_FRAME_LEN: usize = MAX_BLOCK_SIZE + 128;
@@ -62,12 +71,13 @@ const PEER_SEND_QUEUE_CAP: usize = 64;
 const PEER_SEND_BACKPRESSURE_FRAMES: usize = PEER_SEND_QUEUE_CAP / 2;
 pub const MAX_PEER_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(10);
-const MAX_GET_BLOCK_PER_WINDOW: u32 = 128;
+const MAX_GET_BLOCK_PER_WINDOW: u32 = 512;
 const MAX_GET_HEADERS_PER_WINDOW: u32 = 32;
 const MAX_GET_PEERS_PER_WINDOW: u32 = 8;
 const MAX_HEADERS_PER_WINDOW: u32 = 32;
-const MAX_TX_PER_WINDOW: u32 = 64;
+const MAX_TX_PER_WINDOW: u32 = 256;
 const MAX_ADVERTISED_ADDR_LEN: usize = 128;
+const MEMPOOL_MAINT_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Timeouts & keepalives.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1818,6 +1828,11 @@ impl NodeContext {
             .collect();
 
         let mut fluffed = 0usize;
+        // Never discard expired stem transactions while isolated (0 peers); defer until at least
+        // one peer connects so offline-submitted transactions are not permanently black-holed.
+        if sessions.is_empty() {
+            return 0;
+        }
         for txid in expired_ids {
             if let Some(entry) = dandelion.stem_pool.remove(&txid) {
                 dandelion.mark_fluffed(txid);
@@ -1977,33 +1992,118 @@ impl NodeContext {
         }
     }
 
-    /// Request missing full blocks on our best verified header chain from `session_id`.
+    /// Relay an Ownership-Proven FSS-RBF `TxBump` (replacement tx + shrink proofs) to all peers
+    /// except `exclude_sender`, cancelling any Dandelion stem timers for `replaced_txids`.
+    pub fn relay_tx_bump(
+        &self,
+        bump: &TxBump,
+        replaced_txids: &[Hash32],
+        exclude_sender: Option<u64>,
+    ) {
+        let new_txid = bump.tx.txid();
+        let payload = bump.to_bytes();
+        let mut st = self.state.lock().unwrap();
+        let P2pState {
+            ref sessions,
+            ref mut dandelion,
+            ..
+        } = *st;
+        dandelion.prune_confirmed(replaced_txids);
+        if dandelion.fluffed_txids.contains(&new_txid) {
+            return;
+        }
+        dandelion.mark_fluffed(new_txid);
+        for sess in sessions.values() {
+            if Some(sess.id) != exclude_sender && sess.has_send_capacity_for(payload.len()) {
+                let _ = sess.send(MSG_TX_BUMP, payload.clone());
+            }
+        }
+    }
+
+    /// Broadcast a verified 0-conf `DoubleSpendProof` alert to all connected peers except `exclude_sender`.
+    pub fn broadcast_dsproof(&self, proof: &DoubleSpendProof, exclude_sender: Option<u64>) {
+        let payload = proof.to_bytes();
+        let st = self.state.lock().unwrap();
+        for sess in st.sessions.values() {
+            if Some(sess.id) != exclude_sender && sess.has_send_capacity_for(payload.len()) {
+                let _ = sess.send(MSG_DSPROOF, payload.clone());
+            }
+        }
+    }
+
+    /// Periodically expire stale mempool entries (TTL) and rebroadcast unconfirmed transactions
+    /// so transactions originated during temporary isolation or dropped by busy peers converge.
+    fn maintain_mempool_and_rebroadcast(&self) {
+        let txs_to_rebroadcast: Vec<Transaction> = {
+            let mut chain = self.chain.lock().unwrap();
+            let _ = chain.prune_expired_mempool();
+            let now = Instant::now();
+            // Only rebroadcast txs that have been sitting in mempool for at least 60s
+            // (avoids interfering with fresh Dandelion++ stem phases).
+            chain
+                .mempool_entries()
+                .into_iter()
+                .filter(|e| now.duration_since(e.received_at) >= Duration::from_secs(60))
+                .take(64)
+                .map(|e| e.tx)
+                .collect()
+        };
+        if txs_to_rebroadcast.is_empty() {
+            return;
+        }
+        let st = self.state.lock().unwrap();
+        if st.sessions.is_empty() {
+            return;
+        }
+        for tx in txs_to_rebroadcast {
+            let txid = tx.txid();
+            if st.dandelion.stem_pool.contains_key(&txid) {
+                continue;
+            }
+            let payload = tx.to_bytes();
+            for sess in st.sessions.values() {
+                if sess.has_send_capacity_for(payload.len()) {
+                    let _ = sess.send(MSG_TX_FLUFF, payload.clone());
+                }
+            }
+        }
+    }
+
+    /// Request missing full blocks on our best verified header chain from `session_id`,
+    /// assigning disjoint hashes across connected peers so IBD does not download duplicate blocks.
     fn request_missing_blocks_from_session(&self, session_id: u64) {
         let missing = {
             let chain = self.chain.lock().unwrap();
-            chain.missing_blocks_on_best_header_chain(MAX_INFLIGHT_BLOCKS_PER_PEER)
+            chain.missing_blocks_on_best_header_chain(MAX_INFLIGHT_BLOCKS_PER_PEER * 12)
         };
         if missing.is_empty() {
             return;
         }
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
+        // First expire stale in-flight entries across all sessions and gather globally in-flight hashes.
+        let mut global_inflight: HashSet<Hash32> = HashSet::new();
+        for s in st.sessions.values_mut() {
+            s.inflight_blocks
+                .retain(|_, ts| now.duration_since(*ts) < INFLIGHT_BLOCK_TIMEOUT);
+            for &h in s.inflight_blocks.keys() {
+                global_inflight.insert(h);
+            }
+        }
         let Some(sess) = st.sessions.get_mut(&session_id) else {
             return;
         };
-        // Expire stale in-flight requests so stalled downloads are retried.
-        sess.inflight_blocks
-            .retain(|_, ts| now.duration_since(*ts) < INFLIGHT_BLOCK_TIMEOUT);
 
         for hash in missing {
             if sess.inflight_blocks.len() >= MAX_INFLIGHT_BLOCKS_PER_PEER {
                 break;
             }
-            if sess.inflight_blocks.contains_key(&hash) {
+            if global_inflight.contains(&hash) {
                 continue;
             }
             if sess.send(MSG_GET_BLOCK, hash.to_vec()) {
                 sess.inflight_blocks.insert(hash, now);
+                global_inflight.insert(hash);
             }
         }
     }
@@ -2110,6 +2210,7 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
             let mut last_sync_tick = Instant::now();
             let mut last_dns_retry = Instant::now();
             let mut last_peers_save = Instant::now();
+            let mut last_mempool_maint = Instant::now();
             while !maint_ctx.is_shutdown() {
                 thread::sleep(Duration::from_millis(200));
                 if maint_ctx.is_shutdown() {
@@ -2156,6 +2257,12 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
                     if let Err(e) = maint_ctx.save_peers() {
                         eprintln!("[p2p] periodic peers.json save failed: {e}");
                     }
+                }
+
+                // 6. Periodic mempool TTL expiration & unconfirmed tx rebroadcast.
+                if last_mempool_maint.elapsed() >= MEMPOOL_MAINT_INTERVAL {
+                    last_mempool_maint = Instant::now();
+                    maint_ctx.maintain_mempool_and_rebroadcast();
                 }
             }
         });
@@ -2896,7 +3003,8 @@ fn handle_frame(
                         return;
                     }
                     Err(ChainError::BadTimestamp(ref msg)) if msg.contains("too far in future") => {
-                        // Do not ban on mild clock skew; reject header quietly.
+                        // Do not ban on mild clock skew; record a local warning and reject header quietly.
+                        ctx.chain.lock().unwrap().note_clock_skew_warning();
                         return;
                     }
                     Err(
@@ -3032,7 +3140,8 @@ fn handle_frame(
                     );
                 }
                 Err(ChainError::BadTimestamp(ref msg)) if msg.contains("too far in future") => {
-                    // Do not ban on mild clock skew.
+                    // Do not ban on mild clock skew; record a local clock-skew warning.
+                    ctx.chain.lock().unwrap().note_clock_skew_warning();
                 }
                 Err(
                     ChainError::BlockTooLarge(_)
@@ -3090,12 +3199,23 @@ fn handle_frame(
             let txid = tx.txid();
             let is_fluff = kind == MSG_TX_FLUFF;
 
-            let (already_in_mempool, res) = {
+            let (already_in_mempool, res, dsproofs) = {
                 let mut chain = ctx.chain.lock().unwrap();
                 let existed = chain.mempool_contains(&txid);
                 let res = chain.add_to_mempool(tx.clone());
-                (existed, res)
+                let dsproofs = chain.take_pending_dsproofs();
+                (existed, res, dsproofs)
             };
+            for proof in dsproofs {
+                eprintln!(
+                    "[p2p] 0-conf DOUBLE-SPEND DETECTED on outpoint {}:{}:{} (original={}..); broadcasting DSProof",
+                    proof.outpoint.height,
+                    proof.outpoint.tx_index,
+                    proof.outpoint.out_index,
+                    hex::encode(&proof.original_txid[..6])
+                );
+                ctx.broadcast_dsproof(&proof, Some(session_id));
+            }
             match res {
                 Ok((id, fee)) => {
                     if already_in_mempool {
@@ -3135,6 +3255,131 @@ fn handle_frame(
                             remote_ip,
                             SCORE_BAD_SIGNATURE,
                             &format!("invalid tx: {msg}"),
+                        );
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        MSG_TX_BUMP => {
+            if payload.len() > MAX_TX_BUMP_LEN {
+                ctx.record_misbehavior(
+                    remote_ip,
+                    SCORE_MALFORMED_PAYLOAD,
+                    "TxBump exceeds MAX_TX_BUMP_LEN",
+                );
+                return;
+            }
+            let bump = match TxBump::from_bytes(&payload) {
+                Ok(b) => b,
+                Err(_) => {
+                    ctx.record_misbehavior(
+                        remote_ip,
+                        SCORE_MALFORMED_PAYLOAD,
+                        "malformed TxBump bytes",
+                    );
+                    return;
+                }
+            };
+            let allowed = {
+                let mut st = ctx.state.lock().unwrap();
+                st.sessions
+                    .get_mut(&session_id)
+                    .map(PeerSession::allow_tx)
+                    .unwrap_or(false)
+            };
+            if !allowed {
+                return;
+            }
+            let new_txid = bump.tx.txid();
+            let (already_in_mempool, res, dsproofs) = {
+                let mut chain = ctx.chain.lock().unwrap();
+                let existed = chain.mempool_contains(&new_txid);
+                let res = chain.add_rbf_bump(bump.clone());
+                let dsproofs = chain.take_pending_dsproofs();
+                (existed, res, dsproofs)
+            };
+            for proof in dsproofs {
+                eprintln!(
+                    "[p2p] 0-conf unauthorized RBF DOUBLE-SPEND DETECTED on {}:{}:{}; broadcasting DSProof",
+                    proof.outpoint.height, proof.outpoint.tx_index, proof.outpoint.out_index
+                );
+                ctx.broadcast_dsproof(&proof, Some(session_id));
+            }
+            match res {
+                Ok((id, fee, replaced)) => {
+                    if !already_in_mempool {
+                        eprintln!(
+                            "[p2p] accepted RBF fee bump {}.. (fee={fee}, replaced={} tx(s))",
+                            hex::encode(&id[..6]),
+                            replaced.len()
+                        );
+                        ctx.relay_tx_bump(&bump, &replaced, Some(session_id));
+                    }
+                }
+                Err(ChainError::InvalidTx(msg)) => {
+                    if is_malicious_tx_error(&msg) {
+                        ctx.record_misbehavior(
+                            remote_ip,
+                            SCORE_BAD_SIGNATURE,
+                            &format!("invalid TxBump: {msg}"),
+                        );
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        MSG_DSPROOF => {
+            if payload.len() > MAX_DSPROOF_LEN {
+                ctx.record_misbehavior(
+                    remote_ip,
+                    SCORE_MALFORMED_PAYLOAD,
+                    "DSProof exceeds MAX_DSPROOF_LEN",
+                );
+                return;
+            }
+            let proof = match DoubleSpendProof::from_bytes(&payload) {
+                Ok(p) => p,
+                Err(_) => {
+                    ctx.record_misbehavior(
+                        remote_ip,
+                        SCORE_MALFORMED_PAYLOAD,
+                        "malformed DSProof bytes",
+                    );
+                    return;
+                }
+            };
+            let allowed = {
+                let mut st = ctx.state.lock().unwrap();
+                st.sessions
+                    .get_mut(&session_id)
+                    .map(PeerSession::allow_tx)
+                    .unwrap_or(false)
+            };
+            if !allowed {
+                return;
+            }
+            let res = ctx.chain.lock().unwrap().add_dsproof(proof.clone());
+            match res {
+                Ok(true) => {
+                    eprintln!(
+                        "[p2p] verified & relaying 0-conf DSProof on {}:{}:{} (original={}..)",
+                        proof.outpoint.height,
+                        proof.outpoint.tx_index,
+                        proof.outpoint.out_index,
+                        hex::encode(&proof.original_txid[..6])
+                    );
+                    ctx.broadcast_dsproof(&proof, Some(session_id));
+                }
+                Ok(false) => {}
+                Err(ChainError::InvalidTx(msg)) => {
+                    if is_malicious_tx_error(&msg) {
+                        ctx.record_misbehavior(
+                            remote_ip,
+                            SCORE_BAD_SIGNATURE,
+                            &format!("invalid DSProof: {msg}"),
                         );
                     }
                 }
@@ -3247,11 +3492,12 @@ fn is_malicious_tx_error(msg: &str) -> bool {
         || msg.contains("canonically sorted")
         || msg.contains("unsupported output address version")
         || msg.contains("unsupported spent UTXO address version")
-        || msg.contains("below dust floor")
+        || msg.contains("below consensus minimum")
         || msg.contains("sum overflow")
         || msg.contains("auth entries do not match")
         || msg.contains("auth public keys do not match")
         || msg.contains("exceeds max")
+        || msg.contains("too many RBF shrink proofs")
 }
 
 // ---------------------------------------------------------------------------
@@ -4512,7 +4758,8 @@ mod tests {
             "invalid auth count",
             "invalid input count",
             "invalid output count",
-            "output amount 10 below dust floor 1000",
+            "output amount 0 below consensus minimum 1",
+            "too many RBF shrink proofs",
             "output sum overflow",
             "input sum overflow",
             "unexpected coinbase tx",
@@ -4526,11 +4773,12 @@ mod tests {
             );
         }
 
-        // Benign mempool races MUST NOT ban honest peers.
+        // Benign mempool races and non-consensus policy rejections MUST NOT ban honest peers.
         for benign in [
             "missing or already-spent UTXO OutPoint { height: 1, tx_index: 0, out_index: 0 }",
             "double-spend conflict in mempool",
             "immature coinbase UTXO at height 10 (spend height 15)",
+            "output amount 10 below dust floor 5000",
         ] {
             assert!(
                 !is_malicious_tx_error(benign),

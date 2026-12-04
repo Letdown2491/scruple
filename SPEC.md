@@ -20,15 +20,15 @@ Scruple is a minimalist, post-quantum, CPU-mineable UTXO cryptocurrency designed
 | Maximum Transaction Size (`MAX_TX_SIZE`) | `100,000` bytes | Full serialized transaction bytes |
 | Maximum Inputs / Outputs / Auth (`MAX_TX_IO`) | `1,024` | Per transaction |
 | Maximum Transactions per Block | `10,000` | Wire decode upper bound |
-| Consensus Dust Floor (`DUST_FLOOR`) | `5,000` grains (`0.00005 XSL`) | Enforced on all normal and coinbase outputs (~14x the ~341-grain min spend fee at `1 grain/B`) |
+| Consensus Minimum Output (`CONSENSUS_MIN_OUTPUT`) | `1` grain (`0.00000001 XSL`) | Strict consensus floor on all normal and coinbase outputs (non-consensus mempool/wallet dust policy `DUST_FLOOR = 5,000` grains) |
 | Block Version (`BLOCK_VERSION`) | `1` | Strict equality required |
-| Address Versions (`ADDR_VERSION_SQISIGN_L1` / `ADDR_VERSION_MULTISIG_SQISIGN_L1`) | `1` / `2` | `xsl1:<64-hex>` (single-key) · `xsl2:<64-hex>` (M-of-N multisig) |
+| Address Versions (`ADDR_VERSION_SQISIGN_L1` / `ADDR_VERSION_MULTISIG_SQISIGN_L1`) | `1` / `2` | Checksummed Bech32m (`xsl1p...`/`xsl1z...` Mainnet, `txsl1...` Testnet, `dxsl1...` Devnet) & legacy `xsl1:<64-hex>` / `xsl2:<64-hex>` |
 | Max Multisig Keys (`MAX_MULTISIG_KEYS`) | `15` | Upper bound `N` per `v2` multisig output / `TxAuth::Multisig` |
-| Coinbase Maturity | Mainnet: `12` (~1 hr) · Testnet: `6` (~30m) · Devnet: `2` | Spendable when `spend_height >= outpoint.height + coinbase_maturity` |
+| Coinbase Maturity | Mainnet: `24` (~2 hr) · Testnet: `6` (~30m) · Devnet: `2` | Spendable when `spend_height >= outpoint.height + coinbase_maturity` |
 | LWMA Window (`LWMA_WINDOW`) | `60` blocks | Per-block difficulty adjustment |
 | RandomX Epoch Length (`RANDOMX_EPOCH_LENGTH`) | `2,048` blocks | Automatic PoW seed rotation (~7.1 days) |
 | RandomX Epoch Lag (`RANDOMX_EPOCH_LAG`) | `64` blocks | Stabilization window before new seed activates |
-| Max Future Block Time (`MAX_FUTURE_BLOCK_TIME`) | `600` seconds (10 minutes) | Relative to local node wall clock |
+| Max Future Block Time (`MAX_FUTURE_BLOCK_TIME`) | `1,200` seconds (20 minutes) | Relative to local node wall clock |
 | Mainnet Initial / Max Target Bits | `0x1e0fffff` / `0x1f7fffff` | Compact Bitcoin-style `nBits` |
 | Testnet Initial / Max Target Bits | `0x1f0fffff` / `0x207fffff` | Fast public testnet start (~4k RandomX hashes), then LWMA adapts |
 | Devnet Initial / Max Target Bits | `0x200fffff` / `0x207fffff` | Fast local testing target |
@@ -64,6 +64,7 @@ H(domain, data) = BLAKE3(domain || data)
 | `scruple-rx-genesis` | `genesis_seed \|\| genesis_anchor (32 B) \|\| genesis_timestamp (u64_le)` | RandomX Epoch-0 seed hash |
 | `scruple-nostr-announcement-v1` | UTF-8 announcement string | Optional string-to-anchor mapping (`with_announcement`) |
 | `scruple-hd-v1` | `master_seed (64 B) \|\| index (u32_le)` | Deterministic HD child seed derivation (wallet standard) |
+| `scruple-rbf-shrink-v1` | `old_txid (32 B) \|\| new_txid (32 B)` | Non-consensus Ownership-Proven FSS-RBF change-shrink proof (`MSG_TX_BUMP`) |
 
 ### 2.2 SQIsign Round-3 Level 1 (Compressed Format)
 
@@ -75,14 +76,17 @@ Scruple uses pure-Rust NIST Round-3 SQIsign Security Level 1:
 - **Address Derivation (`v1` Single-Key):**
   ```text
   addr_hash = BLAKE3("scruple-addr-v1" || pubkey_83)
-  address   = "xsl1:" || lowercase_hex(addr_hash)
+  bech32m   = bech32m_encode(hrp, witness_ver=1, addr_hash)   // xsl1p... / txsl1p... / dxsl1p...
+  legacy    = "xsl1:" || lowercase_hex(addr_hash)
   ```
 - **Address Derivation (`v2` Native M-of-N Multisig):**
   Requires `1 <= threshold <= N <= 15` (`MAX_MULTISIG_KEYS`) and strictly ascending `pubkeys[0] < pubkeys[1] < ... < pubkeys[N-1]` (lexicographical byte order):
   ```text
   addr_hash = BLAKE3("scruple-addr-v2" || u8(threshold) || u8(N) || pubkeys[0] || ... || pubkeys[N-1])
-  address   = "xsl2:" || lowercase_hex(addr_hash)
+  bech32m   = bech32m_encode(hrp, witness_ver=2, addr_hash)   // xsl1z... / txsl1z... / dxsl1z...
+  legacy    = "xsl2:" || lowercase_hex(addr_hash)
   ```
+  Bech32m (BIP-350) carries a 6-character BCH checksum and network HRP (`xsl` Mainnet, `txsl` Testnet, `dxsl` Devnet) so typos and cross-network sends are rejected client-side; legacy `xsl1:`/`xsl2:` hex remains accepted for backward compatibility.
 - **Non-SUF-CMA Immunity:** Because SQIsign signatures are not strongly unforgeable under chosen message attacks (an observer could potentially transform one valid signature into another valid signature for the same message), Scruple completely excludes the `auth` section from `txid`, while still committing to full signatures via `wtxid` inside the block header's `merkle_root`.
 
 ---
@@ -135,7 +139,7 @@ Ordering of `OutPoint` is lexicographical on `(height, tx_index, out_index)`.
 Output :=
     addr_version : u8          // must be 1 (xsl1 single-key) or 2 (xsl2 M-of-N multisig)
     addr_hash    : [u8; 32]    // scruple-addr-v1 or scruple-addr-v2 commitment
-    amount       : varint(u64) // grains; must be >= 5,000 (DUST_FLOOR)
+    amount       : varint(u64) // grains; consensus >= 1 (mempool/wallet policy >= 5,000)
 ```
 
 Ordering of `Output` is lexicographical on `(addr_version, addr_hash, amount)`.
@@ -254,7 +258,7 @@ Every non-coinbase transaction MUST satisfy all of the following consensus rules
 1. **Size & Bounds:** `encode(tx).len() <= 100,000`; `1 <= inputs.len() <= 1,024`; `1 <= outputs.len() <= 1,024`; `1 <= auth.len() <= inputs.len()`.
 2. **Strict Ascending Inputs:** For all `i`, `inputs[i] < inputs[i+1]`. This guarantees canonical ordering and forbids duplicate inputs in a single pass.
 3. **Non-Decreasing Outputs:** For all `i`, `outputs[i] <= outputs[i+1]`. Eliminates change-position wallet fingerprinting.
-4. **Output Validity:** Every output has `addr_version` in `{1, 2}`, `amount >= 5,000`, and `sum(outputs.amount)` does not overflow `u64`.
+4. **Output Validity:** Every output has `addr_version` in `{1, 2}`, `amount >= 1` (`CONSENSUS_MIN_OUTPUT`), and `sum(outputs.amount)` does not overflow `u64`. (Mempool relay and wallet builders enforce the higher non-consensus policy floor `DUST_FLOOR = 5,000` grains.)
 5. **UTXO Resolution & Maturity:** Every `OutPoint` exists in the active UTXO set; if `utxo.is_coinbase`, then `spend_height >= outpoint.height + coinbase_maturity`; `sum(inputs.amount)` does not overflow `u64` and `sum(inputs.amount) >= sum(outputs.amount)`.
 6. **Deduplicated, Strictly Sorted Auth (Mixed `v1`/`v2` Supported):** Compute the sorted unique set of `(addr_version, addr_hash)` pairs across all spent UTXOs. For every `a` in `tx.auth`, validate its canonical structure (for `v2` multisig: `1 <= threshold <= pubkeys.len() <= 15`, strictly ascending `pubkeys`, `sigs.len() == threshold`, strictly ascending `signer_idx < pubkeys.len()`) and derive `(a.addr_version(), a.addr_hash())`. The resulting list MUST be strictly ascending (`auth_addr[i] < auth_addr[i+1]`) and MUST equal the sorted unique spent `(addr_version, addr_hash)` set 1-to-1. Spending multiple UTXOs belonging to the same `xsl1:` or `xsl2:` address requires only **one** `TxAuth` entry, and a single transaction may cleanly mix `xsl1:` and `xsl2:` inputs.
 7. **SQIsign Verification:** For every `a` in `tx.auth`, verify over `sighash`:
@@ -268,11 +272,11 @@ For a candidate block at `height = parent.height + 1`:
 1. `block.to_bytes().len() <= 1,000,000`.
 2. `header.version == 1`.
 3. `header.prev_hash` refers to a known valid block (`parent`).
-4. **Timestamp:** `header.timestamp > MTP_11(parent)` (where `MTP_11` is the element at `len / 2` of the sorted timestamps of up to 11 consecutive ancestors ending at `parent`), and `header.timestamp <= local_unix_time + 600`.
+4. **Timestamp:** `header.timestamp > MTP_11(parent)` (where `MTP_11` is the element at `len / 2` of the sorted timestamps of up to 11 consecutive ancestors ending at `parent`), and `header.timestamp <= local_unix_time + 1,200`.
 5. **Difficulty:** `header.target_bits == next_target_bits(params, recent_headers(parent, 61))`.
 6. **Proof-of-Work:** `RandomX(seed(height, parent), header[0..85]) <= bits_to_target(header.target_bits)`.
 7. **Merkle Root:** `transactions` is non-empty and `header.merkle_root == Block::compute_merkle_root(&transactions)`.
-8. **Coinbase (`transactions[0]`):** `coinbase_height == Some(height)`, `inputs` and `auth` are empty, `1 <= outputs.len() <= 1,024`, every output has `addr_version` in `{1, 2}` (allowing mining directly to an `xsl2:` multisig vault) and `amount >= 5,000`, and `sum(cb.outputs) <= BLOCK_REWARD + total_fees` (checked `u64`).
+8. **Coinbase (`transactions[0]`):** `coinbase_height == Some(height)`, `inputs` and `auth` are empty, `1 <= outputs.len() <= 1,024`, every output has `addr_version` in `{1, 2}` (allowing mining directly to an `xsl2:` multisig vault) and `amount >= 1` (`CONSENSUS_MIN_OUTPUT`), and `sum(cb.outputs) <= BLOCK_REWARD + total_fees` (checked `u64`).
 9. **Non-Coinbase Transactions (`transactions[1..]`):** Validated sequentially against the pre-block UTXO set at `spend_height = height`. Spent inputs are removed immediately upon validating each transaction (preventing intra-block double spends), while newly created coinbase and transaction outputs are inserted into the UTXO set only **after** all transactions in the block succeed (prohibiting intra-block unconfirmed chaining).
 10. **Fork Choice:** Cumulative work `cum_work(B) = cum_work(parent) + work_from_bits(B.target_bits)` (saturating `U256`). The active chain is the valid chain with strictly greatest `cum_work`.
 
@@ -405,23 +409,29 @@ Any user can independently verify fair launch in under 10 seconds:
 
 The following rules are **local node/network policy** (not consensus-critical, so nodes may tune limits without forking):
 
-- **Mempool Anti-DoS:**
+- **Mempool Anti-DoS, Policy Dust, Ownership-Proven FSS-RBF & 0-Conf Protection:**
   - Minimum relay fee rate: `1 grain / byte` (`MIN_RELAY_FEE_PER_BYTE`).
-  - Bounded mempool memory cap: `50,000,000` bytes (`MAX_MEMPOOL_BYTES`), evicting lowest fee-rate transactions when full.
-- **Persistent Storage, Pruning & Transaction Index:**
-  - Disk-backed embedded database (`redb`) storing headers, height index, cumulative work, active UTXO set, raw block bytes, per-block undo logs (for fast, bounded-RAM restarts and reorgs), and an optional `tx_index` table (`txid [32 B] -> (height u64_le, tx_index u32_le)`).
-  - Optional pruning (`--prune <N>`, CLI/GUI minimum `288` blocks) retains all headers and the full active UTXO set while discarding raw block bodies and undo logs older than the most recent `N` blocks.
+  - Mempool/wallet dust floor: `5,000` grains (`DUST_FLOOR`, `0.00005 XSL`), enforced on mempool acceptance and wallet coin selection while keeping consensus minimum output at `1` grain so fee-market changes never require a consensus fork.
+  - Bounded mempool memory cap: `50,000,000` bytes (`MAX_MEMPOOL_BYTES`), evicting lowest fee-rate transactions when full, plus a 72-hour expiration TTL (`DEFAULT_MEMPOOL_TTL_SECS = 259,200`) and periodic 5-minute rebroadcast of aged unconfirmed transactions.
+  - **Ownership-Proven First-Seen-Safe RBF (`MSG_TX_BUMP = 12`):** Stuck unconfirmed transactions can be fee-bumped without compromising 0-conf commerce. A `TxBump { tx, shrink_proofs }` replaces conflicting mempool transaction(s) iff: (a) `tx` strictly raises both the fee rate (`>= max_old_rate + 1 gr/B`) and total fee (`>= sum_old_fees + new_size * 1 gr/B`); (b) every output of every conflicted mempool transaction is preserved at `>=` its original amount (exact multiset match), EXCEPT any output reduced or removed MUST be accompanied by a valid `TxAuth` signature over `BLAKE3("scruple-rbf-shrink-v1" || old_txid || new_txid)` proving the *output recipient* (i.e. the sender's own change key) authorized shrinking it (capped at `MAX_RBF_SHRINK_PROOFS = 4`). A sender with a single UTXO can shrink their own change to bump the fee, or add extra confirmed UTXOs (0 shrink proofs) for 1-output Send Max txs, while merchants' 0-conf outputs can **never** be reduced, redirected, or removed on honest nodes.
+  - **Zero-Conf Double-Spend Proofs (`MSG_DSPROOF = 13`):** Whenever a node receives a cryptographically valid conflicting transaction that attempts an unauthorized double-spend (without valid FSS-RBF shrink proofs), it rejects the conflict, constructs a compact `DoubleSpendProof { outpoint, original_txid, conflicting_tx }`, broadcasts it to all peers via `MSG_DSPROOF`, and exposes `"double_spend_detected": true` on `get_tx` and the `dsproofs` RPC endpoint.
+- **Persistent Storage, Pruning, Ever-Seen Address Index & Transaction Index:**
+  - Disk-backed embedded database (`redb`) storing headers, height index, cumulative work, active UTXO set, raw block bytes, per-block undo logs (for fast, bounded-RAM restarts and reorgs), a compact `seen_addrs` table (32 B per ever-confirmed `addr_hash`, surviving spends and pruning so HD gap-limit recovery never stops early across 20+ spent addresses), and an optional `tx_index` table (`txid [32 B] -> (height u64_le, tx_index u32_le)`).
+  - Optional pruning (`--prune <N>`, CLI/GUI minimum `288` blocks) retains all headers, the full active UTXO set, and `seen_addrs` while discarding raw block bodies and undo logs older than the most recent `N` blocks.
   - Optional `--txindex` maintains `tx_index` atomically across tip extensions and chain reorganizations (backfilling from unpruned blocks on startup if needed) and is mutually exclusive with `--prune` / pruned databases.
 - **P2P Transport, Discovery & Privacy:**
   - Framed TCP (`[4B p2p_magic][1B kind][4B len_le][payload]`, `MAX_FRAME_LEN = MAX_BLOCK_SIZE + 128`) where `p2p_magic` is per-network (`"XSL1"` Mainnet, `"XSLT"` Testnet, `"XSLD"` Devnet), so peers from different networks reject each other immediately at the 4-byte framing header.
-  - Persistent peer connections with `Ping`/`Pong` keepalives, bounded slots (`MAX_OUTBOUND = 8`, `MAX_INBOUND = 32`), `/16` IPv4 and `/32` IPv6 outbound subnet diversity for all gossiped/DNS/persisted peers (while operator-specified `--peer` / RPC `add_peer` targets bypass subnet diversity to permit home-LAN full-mesh clusters), `GetPeers`/`Peers` gossip, headers-first sync (`GetHeaders` → `Headers` → `GetBlock` → `Block`), and misbehavior ban scoring (threshold `100` → 1-hour IP ban).
+  - Persistent peer connections with `Ping`/`Pong` keepalives, bounded slots (`MAX_OUTBOUND = 8`, `MAX_INBOUND = 32`), `/16` IPv4 and `/32` IPv6 outbound subnet diversity for all gossiped/DNS/persisted peers (while operator-specified `--peer` / RPC `add_peer` targets bypass subnet diversity to permit home-LAN full-mesh clusters), `GetPeers`/`Peers` gossip, headers-first sync with global cross-peer in-flight block deduplication (`GetHeaders` → `Headers` → `GetBlock` → `Block`), and misbehavior ban scoring (threshold `100` → 1-hour IP ban).
   - **External Address Advertisement (`--external-addr`):** Advertises a public numeric `IP:port` (e.g. `<PUBLIC_IP>:18333` on mainnet or `<PUBLIC_IP>:28333` on testnet; numeric IP required for peer gossip) in `MSG_HELLO` instead of the local bind address (essential when binding `0.0.0.0:<port>` on a VPS) and treats the advertised address and its resolved IPs as self in self-dial checks.
   - **DNS Seed Bootstrapping & `peers.json` Persistence:** Built-in DNS seeds (`seed{1,2,3}.scruple.money:18333` on Mainnet, `seed{1,2,3}.testnet.scruple.money:28333` on Testnet, disabled via `--no-dns-seeds`) are resolved asynchronously via `ToSocketAddrs` on startup and periodically when isolated (`0` connected peers), expanding all returned `A`/`AAAA` records into candidate peers; DNS failures log gently and never panic or ban. Healthy non-banned peers are persisted atomically to `<data-dir>/peers.json` (mode `0600`, capped at `256` entries) periodically and on clean shutdown, and reloaded on restart.
-  - **Dandelion++:** Originated transactions enter a stem phase routed along a per-epoch (10-minute) relay peer with an embargo timer (20 seconds) that automatically falls back to fluff broadcast if the transaction is not observed fluffed, protecting against both source-IP snooping and black-hole peers.
+  - **Dandelion++ & Fast-Fluff POS Mode:** Originated transactions enter a stem phase routed along a per-epoch (10-minute) relay peer with an embargo timer (20 seconds) that automatically falls back to fluff broadcast if the transaction is not observed fluffed (and defers flushing while a node has `0` peers so locally submitted transactions are never silently dropped during brief disconnects). Senders may pass `fast_fluff: true` (CLI `--fast-fluff`) on `submit_tx` to bypass stem delay for instant 0-conf POS commerce.
 - **JSON-RPC Authentication & Explorer Endpoints:**
   - Local HTTP JSON-RPC server generates a fresh 32-byte random hex `.cookie` file (Unix mode `0600`) in `--data-dir` on every node startup/restart (replacing any previous token) and requires valid `X-Scruple-Cookie` or HTTP Basic (`__cookie__:<hex>`) authentication using constant-time comparison on every request.
-  - `info` reports chain/mempool/peer status including `txindex: bool`.
-  - `get_tx` (`{"txid": "<64-hex>"}`) returns decoded transaction details, resolved input prevouts (`address`, `amount`), `fee`, `fee_per_byte`, `confirmations`, and `raw_hex` for mempool transactions (always available) and confirmed transactions (requires `--txindex`).
+  - `info` reports chain/mempool/peer status including `txindex: bool`, `clock_skew_warnings: u64`, and `dsproof_count: usize`.
+  - `seen_addresses` (`{"addr_hashes": [...]}`) returns the subset of address hashes ever confirmed on-chain (including spent/pruned outputs) or currently present in the mempool.
+  - `bump_tx` (`{"bump_hex": "<hex>"}`) validates and relays an Ownership-Proven FSS-RBF `TxBump`.
+  - `dsproofs` lists active 0-conf double-spend proofs; `get_tx` also reports `"double_spend_detected": bool`.
+  - `get_tx` (`{"txid": "<64-hex>"}`) returns decoded transaction details, resolved input prevouts (`address`, `amount`), `fee`, `fee_per_byte`, `confirmations`, `double_spend_detected`, and `raw_hex` for mempool transactions (always available) and confirmed transactions (requires `--txindex`).
   - `get_block` (`{"height": <u64>}` or `{"hash": "<64-hex>"}`, optional `"verbose": true`) returns block metadata and raw hex; when `verbose: true`, also includes decoded `"txs"` with resolved inputs, outputs, and fees.
   - `get_headers` (optional `"from_height"`, optional `"count"` defaulting to `100` and capped at `2000`; omitting `from_height` returns the most recent `count` headers ending at tip) returns `{ tip_height, headers }` including per-block PoW `work` (64-char hex), `tx_count`, and `bytes`.
 - **HD Encrypted Wallet Standard:**

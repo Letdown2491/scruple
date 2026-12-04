@@ -482,6 +482,135 @@ impl Transaction {
     }
 }
 
+/// Maximum number of output-ownership shrink proofs allowed in a single off-chain `TxBump`.
+pub const MAX_RBF_SHRINK_PROOFS: usize = 4;
+
+/// Domain-separated sighash for an off-chain Ownership-Proven FSS-RBF output shrink proof:
+/// proves that the private key(s) controlling an output in `old_txid` explicitly authorize
+/// reducing or removing that output in replacement transaction `new_txid`.
+pub fn rbf_shrink_sighash(old_txid: &Hash32, new_txid: &Hash32) -> Hash32 {
+    let mut data = [0u8; 64];
+    data[..32].copy_from_slice(old_txid);
+    data[32..].copy_from_slice(new_txid);
+    blake3_domain(b"scruple-rbf-shrink-v1", &data)
+}
+
+/// Off-chain P2P/RPC authorization proving ownership of a reduced/removed output in `old_txid`
+/// when replacing it with a higher-fee transaction `new_tx` (never stored on-chain in blocks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RbfShrinkProof {
+    pub old_txid: Hash32,
+    pub auth: TxAuth,
+}
+
+impl RbfShrinkProof {
+    pub fn encode(&self, enc: &mut Encoder) {
+        enc.write_bytes(&self.old_txid);
+        self.auth.encode(enc);
+    }
+
+    pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
+        let old_txid = dec.read_array::<32>()?;
+        let auth = TxAuth::decode(dec)?;
+        Ok(Self { old_txid, auth })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut enc = Encoder::with_capacity(32 + self.auth.encoded_len());
+        self.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> CodecResult<Self> {
+        let mut dec = Decoder::new(bytes);
+        let proof = Self::decode(&mut dec)?;
+        dec.ensure_eof()?;
+        Ok(proof)
+    }
+}
+
+/// Off-chain P2P/RPC fee-bump bundle carrying the canonical replacement transaction plus any
+/// output-ownership shrink proofs required for Ownership-Proven FSS-RBF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxBump {
+    pub tx: Transaction,
+    pub shrink_proofs: Vec<RbfShrinkProof>,
+}
+
+impl TxBump {
+    pub fn encode(&self, enc: &mut Encoder) {
+        self.tx.encode(enc);
+        enc.write_varint(self.shrink_proofs.len() as u64);
+        for p in &self.shrink_proofs {
+            p.encode(enc);
+        }
+    }
+
+    pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
+        let tx = Transaction::decode(dec)?;
+        let count = dec.read_varint_usize(MAX_RBF_SHRINK_PROOFS)?;
+        let mut shrink_proofs = Vec::with_capacity(count.min(dec.remaining() / (32 + MIN_TX_AUTH_BYTES)));
+        for _ in 0..count {
+            shrink_proofs.push(RbfShrinkProof::decode(dec)?);
+        }
+        Ok(Self { tx, shrink_proofs })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut enc = Encoder::with_capacity(512);
+        self.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> CodecResult<Self> {
+        let mut dec = Decoder::new(bytes);
+        let bump = Self::decode(&mut dec)?;
+        dec.ensure_eof()?;
+        Ok(bump)
+    }
+}
+
+/// Compact off-chain 0-conf fraud alert proving that a valid, cryptographically signed
+/// transaction attempted an unauthorized double-spend of `outpoint` against `original_txid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoubleSpendProof {
+    pub outpoint: OutPoint,
+    pub original_txid: Hash32,
+    pub conflicting_tx: Transaction,
+}
+
+impl DoubleSpendProof {
+    pub fn encode(&self, enc: &mut Encoder) {
+        self.outpoint.encode(enc);
+        enc.write_bytes(&self.original_txid);
+        self.conflicting_tx.encode(enc);
+    }
+
+    pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
+        let outpoint = OutPoint::decode(dec)?;
+        let original_txid = dec.read_array::<32>()?;
+        let conflicting_tx = Transaction::decode(dec)?;
+        Ok(Self {
+            outpoint,
+            original_txid,
+            conflicting_tx,
+        })
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut enc = Encoder::with_capacity(512);
+        self.encode(&mut enc);
+        enc.into_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> CodecResult<Self> {
+        let mut dec = Decoder::new(bytes);
+        let proof = Self::decode(&mut dec)?;
+        dec.ensure_eof()?;
+        Ok(proof)
+    }
+}
+
 /// Fixed 85-byte block header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {

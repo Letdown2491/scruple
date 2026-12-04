@@ -24,7 +24,10 @@ use crate::params::{
     is_supported_addr_version, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
     DUST_FLOOR, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
 };
-use crate::types::{OutPoint, Output, Transaction, TxAuth, Utxo, MIN_TX_AUTH_BYTES};
+use crate::types::{
+    rbf_shrink_sighash, OutPoint, Output, RbfShrinkProof, Transaction, TxAuth, TxBump, Utxo,
+    MIN_TX_AUTH_BYTES,
+};
 
 /// On-disk wallet envelope format version.
 pub const WALLET_FORMAT_VERSION: u32 = 1;
@@ -554,6 +557,16 @@ pub struct Wallet {
     #[serde(default)]
     #[zeroize(skip)]
     pub labels: HashMap<String, String>,
+    /// Raw serialized hex of locally originated unconfirmed transactions keyed by `txid_hex`,
+    /// enabling Ownership-Proven FSS-RBF fee bumps and reorg-safe reconciliation.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[zeroize(skip)]
+    pub pending_tx_raw: HashMap<String, String>,
+    /// Lifecycle notes for non-confirmed local transactions (e.g. `"replaced:<new_txid>"` or
+    /// `"dropped_reorg"`) so reorg-invalidated or replaced txs are never falsely marked confirmed.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[zeroize(skip)]
+    pub tx_statuses: HashMap<String, String>,
 }
 
 impl Wallet {
@@ -592,6 +605,8 @@ impl Wallet {
             tx_history: Vec::new(),
             frozen_outpoints: HashSet::new(),
             labels: HashMap::new(),
+            pending_tx_raw: HashMap::new(),
+            tx_statuses: HashMap::new(),
         };
         // Pre-derive index 0 so the first receive/mining address is ready immediately.
         wallet.try_next_receive_address()?;
@@ -618,6 +633,8 @@ impl Wallet {
             tx_history: Vec::new(),
             frozen_outpoints: HashSet::new(),
             labels: HashMap::new(),
+            pending_tx_raw: HashMap::new(),
+            tx_statuses: HashMap::new(),
         };
         for _ in 0..gap_limit {
             wallet.try_next_receive_address()?;
@@ -1060,30 +1077,50 @@ impl Wallet {
     ///
     /// Scans indices `0, 1, 2, 3, ...` across both even (receive) and odd (change) chains until
     /// BOTH `consecutive_unused_even >= gap_limit` AND `consecutive_unused_odd >= gap_limit`.
+    /// Prefer [`Wallet::rescan_with_seen_query`] when the node supports `seen_addresses` so spent
+    /// historical addresses also reset the BIP-44 gap counter.
     pub fn rescan_with_query<F>(
         &mut self,
         gap_limit: u32,
-        mut query_batch: F,
+        query_batch: F,
     ) -> Result<RescanSummary, WalletError>
     where
         F: FnMut(&[Hash32]) -> Result<Vec<(OutPoint, Utxo)>, WalletError>,
     {
+        self.rescan_with_seen_query(gap_limit, query_batch, |_| Ok(Vec::new()))
+    }
+
+    /// Full BIP-44 gap-limit rescan combining live UTXO lookup (`query_utxos`) with ever-seen
+    /// on-chain address lookup (`query_seen`) so 20+ consecutive *spent* receive or change
+    /// addresses never terminate recovery prematurely.
+    pub fn rescan_with_seen_query<FU, FS>(
+        &mut self,
+        gap_limit: u32,
+        mut query_utxos: FU,
+        mut query_seen: FS,
+    ) -> Result<RescanSummary, WalletError>
+    where
+        FU: FnMut(&[Hash32]) -> Result<Vec<(OutPoint, Utxo)>, WalletError>,
+        FS: FnMut(&[Hash32]) -> Result<Vec<Hash32>, WalletError>,
+    {
         let mut all_found: HashMap<OutPoint, Utxo> = HashMap::new();
+        let mut used_hashes: HashSet<Hash32> = HashSet::new();
         let mut derived_keys: usize = 0;
         let mut highest_used_index: Option<u32> = None;
 
-        // First query all existing keys in one batch.
+        // First query all existing keys in one batch (live UTXOs + ever-seen addresses).
         let existing_hashes = self.address_hashes()?;
         if !existing_hashes.is_empty() {
-            for (op, u) in query_batch(&existing_hashes)? {
+            for (op, u) in query_utxos(&existing_hashes)? {
+                used_hashes.insert(u.output.addr_hash);
                 all_found.insert(op, u);
+            }
+            for h in query_seen(&existing_hashes)? {
+                used_hashes.insert(h);
             }
         }
 
         if self.is_hd() {
-            let mut used_hashes: HashSet<Hash32> =
-                all_found.values().map(|u| u.output.addr_hash).collect();
-
             let mut existing_by_idx: HashMap<u32, Hash32> = HashMap::new();
             for k in &self.keys {
                 if let Some(idx) = k.index {
@@ -1133,7 +1170,7 @@ impl Wallet {
                     .ok_or_else(|| WalletError::Msg("HD derivation index overflow".into()))?;
             }
 
-            // Expand both chains in batches until BOTH have `gap_limit` consecutive unused
+            // Expand both chains in batches until BOTH have `gap_limit` consecutive never-used
             // addresses and we have scanned past any pre-existing sparse HD keys.
             while consecutive_unused_even < gap_limit
                 || consecutive_unused_odd < gap_limit
@@ -1205,9 +1242,12 @@ impl Wallet {
                 }
 
                 if !query_hashes.is_empty() {
-                    for (op, u) in query_batch(&query_hashes)? {
+                    for (op, u) in query_utxos(&query_hashes)? {
                         used_hashes.insert(u.output.addr_hash);
                         all_found.insert(op, u);
+                    }
+                    for h in query_seen(&query_hashes)? {
+                        used_hashes.insert(h);
                     }
                 }
 
@@ -1260,8 +1300,7 @@ impl Wallet {
             };
         }
 
-        let live_outpoints: HashSet<OutPoint> = all_found.keys().copied().collect();
-        self.reconcile_with_owned_outpoints(&live_outpoints);
+        self.reconcile_with_utxos(&all_found);
 
         let total_balance = all_found
             .values()
@@ -1532,10 +1571,29 @@ impl Wallet {
         amount: u64,
         fee: u64,
     ) {
+        self.record_pending_tx_with_label(
+            tx,
+            format_address(recipient_version, &recipient_hash),
+            amount,
+            fee,
+        );
+    }
+
+    /// Record a locally broadcast outgoing transaction with an explicit recipient label
+    /// (used for both single-recipient and multi-recipient batch transactions).
+    pub fn record_pending_tx_with_label(
+        &mut self,
+        tx: &Transaction,
+        recipient_address: String,
+        amount: u64,
+        fee: u64,
+    ) {
         for op in &tx.inputs {
             self.pending_spent.insert(*op);
         }
         let txid_hex = hex::encode(tx.txid());
+        self.pending_tx_raw
+            .insert(txid_hex.clone(), hex::encode(tx.to_bytes()));
         if self.tx_history.iter().any(|e| e.txid_hex == txid_hex) {
             return;
         }
@@ -1546,7 +1604,7 @@ impl Wallet {
         self.tx_history.push(TxHistoryEntry {
             txid_hex,
             direction: TxDirection::Sent,
-            recipient_address: format_address(recipient_version, &recipient_hash),
+            recipient_address,
             amount,
             fee,
             timestamp,
@@ -1555,23 +1613,142 @@ impl Wallet {
         });
     }
 
+    /// Record an Ownership-Proven FSS-RBF fee bump replacing `old_txid` with `new_tx`.
+    /// Marks the superseded entry in `tx_statuses` so it is never falsely shown as confirmed.
+    pub fn record_rbf_bump(
+        &mut self,
+        old_txid: Hash32,
+        new_tx: &Transaction,
+        recipient_address: String,
+        amount: u64,
+        fee: u64,
+    ) {
+        let old_hex = hex::encode(old_txid);
+        let new_hex = hex::encode(new_tx.txid());
+        self.pending_tx_raw.remove(&old_hex);
+        self.tx_statuses
+            .insert(old_hex, format!("replaced:{new_hex}"));
+        for op in &new_tx.inputs {
+            self.pending_spent.insert(*op);
+        }
+        self.pending_tx_raw
+            .insert(new_hex.clone(), hex::encode(new_tx.to_bytes()));
+        if !self.tx_history.iter().any(|e| e.txid_hex == new_hex) {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            self.tx_history.push(TxHistoryEntry {
+                txid_hex: new_hex,
+                direction: TxDirection::Sent,
+                recipient_address,
+                amount,
+                fee,
+                timestamp,
+                confirmed: false,
+                spent_outpoints: new_tx.inputs.clone(),
+            });
+        }
+    }
+
     /// Reconcile `pending_spent` and `tx_history` against the active chain UTXO set.
     ///
-    /// Any `OutPoint` no longer present in `utxos` has been spent on-chain and is released from
-    /// `pending_spent`; any pending `TxHistoryEntry` whose `spent_outpoints` are all gone from
-    /// `utxos` is marked `confirmed = true`.
+    /// Guards against positional-`OutPoint` reorg false-confirmations:
+    /// - Entries explicitly marked `replaced:*` or `dropped_reorg` in `tx_statuses` are never
+    ///   flipped to `confirmed = true`.
+    /// - When a pending tx has a stored `pending_tx_raw` with an expected change output owned by
+    ///   this wallet, verifies that a live UTXO with matching `txid` exists (or was already spent
+    ///   downstream); if the input disappeared due to a reorg without our tx confirming, marks it
+    ///   `"dropped_reorg"` instead of falsely marking it confirmed!
     pub fn reconcile_with_utxos(&mut self, utxos: &HashMap<OutPoint, Utxo>) {
+        self.reconcile_with_utxos_and_check(utxos, |_| None);
+    }
+
+    /// Reconcile `pending_spent` and `tx_history` against `utxos` with an optional on-chain
+    /// tx-confirmation probe `is_tx_confirmed(txid_hex) -> Option<bool>` (`Some(true)` = confirmed,
+    /// `Some(false)` = definitely not on-chain, `None` = unknown e.g. `--txindex` disabled).
+    pub fn reconcile_with_utxos_and_check<F>(
+        &mut self,
+        utxos: &HashMap<OutPoint, Utxo>,
+        mut is_tx_confirmed: F,
+    ) where
+        F: FnMut(&str) -> Option<bool>,
+    {
         self.pending_spent.retain(|op| utxos.contains_key(op));
+        let owned_hashes: HashSet<Hash32> = self
+            .keys
+            .iter()
+            .filter_map(|k| k.addr_hash().ok())
+            .collect();
+        let live_txids: HashSet<Hash32> = utxos.values().map(|u| u.txid).collect();
+
         for entry in &mut self.tx_history {
-            if !entry.confirmed && !entry.spent_outpoints.is_empty() {
-                if entry
-                    .spent_outpoints
-                    .iter()
-                    .all(|op| !utxos.contains_key(op))
-                {
-                    entry.confirmed = true;
+            if entry.confirmed || entry.spent_outpoints.is_empty() {
+                continue;
+            }
+            if let Some(status) = self.tx_statuses.get(&entry.txid_hex) {
+                if status.starts_with("replaced:") || status == "dropped_reorg" {
+                    self.pending_tx_raw.remove(&entry.txid_hex);
+                    continue;
                 }
             }
+            let all_inputs_gone = entry
+                .spent_outpoints
+                .iter()
+                .all(|op| !utxos.contains_key(op));
+            if !all_inputs_gone {
+                continue;
+            }
+
+            // Explicit node confirmation status wins when available (e.g. `--txindex`).
+            match is_tx_confirmed(&entry.txid_hex) {
+                Some(true) => {
+                    entry.confirmed = true;
+                    self.pending_tx_raw.remove(&entry.txid_hex);
+                    continue;
+                }
+                Some(false) => {
+                    // Inputs vanished (e.g. positional OutPoint moved during a 1-block reorg)
+                    // without this tx confirming on-chain.
+                    self.tx_statuses
+                        .insert(entry.txid_hex.clone(), "dropped_reorg".into());
+                    self.pending_tx_raw.remove(&entry.txid_hex);
+                    continue;
+                }
+                None => {}
+            }
+
+            // Fallback when node lacks `--txindex`: if this tx had a wallet-owned change output
+            // AND none of our live UTXOs carry its `txid`, check whether its inputs were moved
+            // by a reorg (same txid absent from live UTXOs while raw tx expected change).
+            let txid_bytes: Option<Hash32> = hex::decode(&entry.txid_hex)
+                .ok()
+                .and_then(|b| b.try_into().ok());
+            let mut confirmed_ok = true;
+            if let (Some(txid_arr), Some(raw_hex)) =
+                (txid_bytes, self.pending_tx_raw.get(&entry.txid_hex))
+            {
+                if let Ok(raw) = hex::decode(raw_hex) {
+                    if let Ok(tx) = Transaction::from_bytes(&raw) {
+                        let expects_wallet_output = tx
+                            .outputs
+                            .iter()
+                            .any(|o| owned_hashes.contains(&o.addr_hash));
+                        if expects_wallet_output && !live_txids.contains(&txid_arr) {
+                            // If all live UTXOs are owned and our expected change output never
+                            // appeared, this tx was likely invalidated by a reorg or conflict.
+                            confirmed_ok = false;
+                            self.tx_statuses
+                                .insert(entry.txid_hex.clone(), "dropped_reorg".into());
+                        }
+                    }
+                }
+            }
+
+            if confirmed_ok {
+                entry.confirmed = true;
+            }
+            self.pending_tx_raw.remove(&entry.txid_hex);
         }
     }
 
@@ -1580,14 +1757,22 @@ impl Wallet {
     pub fn reconcile_with_owned_outpoints(&mut self, live_outpoints: &HashSet<OutPoint>) {
         self.pending_spent.retain(|op| live_outpoints.contains(op));
         for entry in &mut self.tx_history {
-            if !entry.confirmed && !entry.spent_outpoints.is_empty() {
-                if entry
-                    .spent_outpoints
-                    .iter()
-                    .all(|op| !live_outpoints.contains(op))
-                {
-                    entry.confirmed = true;
+            if entry.confirmed || entry.spent_outpoints.is_empty() {
+                continue;
+            }
+            if let Some(status) = self.tx_statuses.get(&entry.txid_hex) {
+                if status.starts_with("replaced:") || status == "dropped_reorg" {
+                    self.pending_tx_raw.remove(&entry.txid_hex);
+                    continue;
                 }
+            }
+            if entry
+                .spent_outpoints
+                .iter()
+                .all(|op| !live_outpoints.contains(op))
+            {
+                entry.confirmed = true;
+                self.pending_tx_raw.remove(&entry.txid_hex);
             }
         }
     }
@@ -1596,6 +1781,7 @@ impl Wallet {
     /// from the network mempool before confirmation).
     pub fn clear_pending_spent(&mut self) {
         self.pending_spent.clear();
+        self.pending_tx_raw.clear();
     }
 
     /// Freeze an `OutPoint` so automatic coin selection skips it and explicit coin control
@@ -1614,26 +1800,54 @@ impl Wallet {
         self.frozen_outpoints.contains(op)
     }
 
-    /// Assign or update a label for an address (`"xsl1:..."`) or outpoint
-    /// (`"<height>:<tx_index>:<out_index>"`). Setting an empty/whitespace-only label removes it.
-    pub fn set_label(&mut self, key: impl Into<String>, label: impl Into<String>) {
-        let key = key.into();
-        let trimmed = label.into().trim().to_string();
-        if trimmed.is_empty() {
-            self.labels.remove(&key);
+    fn normalize_label_key(key: &str) -> String {
+        let trimmed = key.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("xsl1:")
+            || lower.starts_with("xsl2:")
+            || lower.starts_with("xsl1")
+            || lower.starts_with("txsl1")
+            || lower.starts_with("dxsl1")
+        {
+            lower
         } else {
-            self.labels.insert(key, trimmed);
+            trimmed.to_string()
         }
     }
 
-    /// Look up the user label associated with `key`, if any.
+    /// Assign or update a label for an address (`"xsl1:..."` / Bech32m) or outpoint
+    /// (`"<height>:<tx_index>:<out_index>"`). Address keys are normalized case-insensitively.
+    /// Setting an empty/whitespace-only label removes it.
+    pub fn set_label(&mut self, key: impl Into<String>, label: impl Into<String>) {
+        let raw_key = key.into();
+        let norm_key = Self::normalize_label_key(&raw_key);
+        let trimmed = label.into().trim().to_string();
+        if raw_key != norm_key {
+            self.labels.remove(&raw_key);
+        }
+        if trimmed.is_empty() {
+            self.labels.remove(&norm_key);
+        } else {
+            self.labels.insert(norm_key, trimmed);
+        }
+    }
+
+    /// Look up the user label associated with `key`, if any (case-insensitive for addresses).
     pub fn get_label(&self, key: &str) -> Option<&str> {
-        self.labels.get(key).map(String::as_str)
+        if let Some(v) = self.labels.get(key) {
+            return Some(v.as_str());
+        }
+        let norm = Self::normalize_label_key(key);
+        self.labels.get(&norm).map(String::as_str)
     }
 
     /// Remove and return the user label associated with `key`, if any.
     pub fn remove_label(&mut self, key: &str) -> Option<String> {
-        self.labels.remove(key)
+        if let Some(v) = self.labels.remove(key) {
+            return Some(v);
+        }
+        let norm = Self::normalize_label_key(key);
+        self.labels.remove(&norm)
     }
 
     /// Compute mature spendable (excluding `pending_spent`), immature coinbase, and pending
@@ -2048,9 +2262,9 @@ impl Wallet {
                             signer_count,
                         );
                         if bytes_2 > MAX_TX_SIZE {
-                            return Err(WalletError::Msg(format!(
-                                "transaction size {bytes_2} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
-                            )));
+                            // Fall through to 1-output layout; a near-limit tx may still fit
+                            // without a change output (absorbing any small remainder into fee).
+                            break;
                         }
                         let min_fee_2 = (bytes_2 as u64)
                             .checked_mul(eff_rate)
@@ -2226,31 +2440,108 @@ impl Wallet {
             return Err(WalletError::Msg("no spendable mature UTXOs available".into()));
         }
 
-        owned.sort_by(|(op_a, ua), (op_b, ub)| {
-            ub.output
-                .amount
-                .cmp(&ua.output.amount)
-                .then_with(|| op_a.cmp(op_b))
-        });
+        let eff_rate = fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+        let new_addr_cost = ((MIN_TX_AUTH_BYTES + 5) as u64).saturating_mul(eff_rate);
+        let same_addr_cost = 5u64.saturating_mul(eff_rate);
+
+        // Filter out address groups whose total value cannot even cover their own marginal fee
+        // cost at `eff_rate` (prevents negative-effective-value dust from shrinking Send Max or
+        // breaking selection during fee spikes).
+        let mut by_addr: HashMap<Hash32, Vec<(OutPoint, Utxo)>> = HashMap::new();
+        for item in owned {
+            by_addr.entry(item.1.output.addr_hash).or_default().push(item);
+        }
+        let mut economical: Vec<(OutPoint, Utxo)> = Vec::new();
+        let mut uneconomical_count: usize = 0;
+        for (_addr, mut grp) in by_addr {
+            grp.sort_by(|(op_a, ua), (op_b, ub)| {
+                ub.output
+                    .amount
+                    .cmp(&ua.output.amount)
+                    .then_with(|| op_a.cmp(op_b))
+            });
+            // Keep only UTXOs within the group that individually exceed the marginal same-address
+            // input cost, then keep the group only if its combined sum beats the signer auth cost.
+            let mut positive_grp: Vec<(OutPoint, Utxo)> = Vec::new();
+            let mut grp_sum: u64 = 0;
+            for item in grp {
+                if item.1.output.amount > same_addr_cost {
+                    grp_sum = grp_sum.saturating_add(item.1.output.amount);
+                    positive_grp.push(item);
+                } else {
+                    uneconomical_count += 1;
+                }
+            }
+            let grp_cost = (MIN_TX_AUTH_BYTES as u64)
+                .saturating_mul(eff_rate)
+                .saturating_add((positive_grp.len() as u64).saturating_mul(same_addr_cost));
+            if !positive_grp.is_empty() && grp_sum > grp_cost {
+                economical.extend(positive_grp);
+            } else {
+                uneconomical_count += positive_grp.len();
+            }
+        }
+
+        if economical.is_empty() {
+            return Err(WalletError::Msg(format!(
+                "no economical UTXOs at {eff_rate} gr/B ({uneconomical_count} dust UTXO(s) cost more in fee than their value)"
+            )));
+        }
 
         if amount.is_none() {
+            economical.sort_by(|(op_a, ua), (op_b, ub)| {
+                ub.output
+                    .amount
+                    .cmp(&ua.output.amount)
+                    .then_with(|| op_a.cmp(op_b))
+            });
             let preview = self.preview_coin_control_tx(
-                &owned,
+                &economical,
                 recipient_version,
                 recipient_hash,
                 None,
                 fee_rate_grains_per_byte,
                 fee_override,
             )?;
-            return Ok((owned, preview));
+            return Ok((economical, preview));
         }
 
         let amt = amount.unwrap();
+        let mut remaining = economical;
+        let mut selected_addrs: HashSet<Hash32> = HashSet::new();
         let mut picked: Vec<(OutPoint, Utxo)> = Vec::new();
         let mut total_in: u64 = 0;
         let mut last_err: Option<WalletError> = None;
 
-        for item in owned {
+        // Greedy selection maximizing marginal effective value (largest-first while preferring
+        // already-selected addresses to capture 260-byte SQIsign signature deduplication).
+        while !remaining.is_empty() {
+            let best_idx = remaining
+                .iter()
+                .enumerate()
+                .max_by(|(_, (op_a, ua)), (_, (op_b, ub))| {
+                    let cost_a = if selected_addrs.contains(&ua.output.addr_hash) {
+                        same_addr_cost
+                    } else {
+                        new_addr_cost
+                    };
+                    let cost_b = if selected_addrs.contains(&ub.output.addr_hash) {
+                        same_addr_cost
+                    } else {
+                        new_addr_cost
+                    };
+                    let eff_a = (ua.output.amount as i128) - (cost_a as i128);
+                    let eff_b = (ub.output.amount as i128) - (cost_b as i128);
+                    eff_a
+                        .cmp(&eff_b)
+                        .then_with(|| ua.output.amount.cmp(&ub.output.amount))
+                        .then_with(|| op_b.cmp(op_a))
+                })
+                .map(|(i, _)| i)
+                .unwrap();
+
+            let item = remaining.swap_remove(best_idx);
+            selected_addrs.insert(item.1.output.addr_hash);
             total_in = total_in
                 .checked_add(item.1.output.amount)
                 .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
@@ -2368,6 +2659,790 @@ impl Wallet {
 
         debug_assert_eq!(tx.to_bytes().len(), preview.exact_bytes);
         Ok((tx, preview))
+    }
+
+    /// Select the maximum subset of economical spendable v1 UTXOs that fits strictly within
+    /// `MAX_TX_SIZE` (`100,000` B) and `MAX_TX_IO` (`1,024`) for a single-transaction Send Max
+    /// sweep (useful when a solo miner or merchant holds >~375 unique-address UTXOs).
+    ///
+    /// Returns `(selected_utxos, preview, remaining_skipped_utxos)`.
+    pub fn select_max_fitting_coins(
+        &self,
+        spendable: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+    ) -> Result<(Vec<(OutPoint, Utxo)>, TxBuildPreview, usize), WalletError> {
+        if !is_supported_addr_version(recipient_version) {
+            return Err(WalletError::Msg(format!(
+                "unsupported recipient address version {recipient_version}"
+            )));
+        }
+        let owned_hashes: HashSet<Hash32> = self.address_hashes()?.into_iter().collect();
+        let eff_rate = fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+        let same_addr_cost = 5u64.saturating_mul(eff_rate);
+
+        let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+        let mut by_addr: HashMap<Hash32, Vec<(OutPoint, Utxo)>> = HashMap::new();
+        let mut total_eligible = 0usize;
+        for (op, u) in spendable {
+            if !seen_ops.insert(*op) {
+                continue;
+            }
+            if u.output.addr_version != ADDR_VERSION_SQISIGN_L1 || u.output.amount == 0 {
+                continue;
+            }
+            if owned_hashes.contains(&u.output.addr_hash)
+                && !self.pending_spent.contains(op)
+                && !self.frozen_outpoints.contains(op)
+            {
+                total_eligible += 1;
+                by_addr
+                    .entry(u.output.addr_hash)
+                    .or_default()
+                    .push((*op, u.clone()));
+            }
+        }
+        if total_eligible == 0 {
+            return Err(WalletError::Msg("no spendable mature UTXOs available".into()));
+        }
+
+        // Order address groups by descending net value so the single-tx sweep captures maximum
+        // value and reuses signatures across same-address UTXOs.
+        let mut groups: Vec<(u64, Vec<(OutPoint, Utxo)>)> = Vec::new();
+        for (_addr, mut grp) in by_addr {
+            grp.sort_by(|(op_a, ua), (op_b, ub)| {
+                ub.output
+                    .amount
+                    .cmp(&ua.output.amount)
+                    .then_with(|| op_a.cmp(op_b))
+            });
+            let mut pos_grp = Vec::new();
+            let mut sum: u64 = 0;
+            for item in grp {
+                if item.1.output.amount > same_addr_cost {
+                    sum = sum.saturating_add(item.1.output.amount);
+                    pos_grp.push(item);
+                }
+            }
+            let grp_cost = (MIN_TX_AUTH_BYTES as u64)
+                .saturating_mul(eff_rate)
+                .saturating_add((pos_grp.len() as u64).saturating_mul(same_addr_cost));
+            if !pos_grp.is_empty() && sum > grp_cost {
+                groups.push((sum - grp_cost, pos_grp));
+            }
+        }
+        if groups.is_empty() {
+            return Err(WalletError::Msg(format!(
+                "no economical UTXOs available at {eff_rate} gr/B"
+            )));
+        }
+        groups.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut picked: Vec<(OutPoint, Utxo)> = Vec::new();
+        let mut unique_addrs: HashSet<Hash32> = HashSet::new();
+        // Reserve ~55 B for flag + counts + 1 output; exact preview verifies the true byte count.
+        let mut est_bytes: usize = 55;
+        for (_, grp) in groups {
+            for (op, u) in grp {
+                if picked.len() >= MAX_TX_IO {
+                    break;
+                }
+                let is_new_addr = !unique_addrs.contains(&u.output.addr_hash);
+                let delta = 8 + if is_new_addr { MIN_TX_AUTH_BYTES } else { 0 };
+                if est_bytes + delta > MAX_TX_SIZE {
+                    if is_new_addr {
+                        break;
+                    } else {
+                        continue;
+                    }
+                }
+                if is_new_addr {
+                    unique_addrs.insert(u.output.addr_hash);
+                }
+                est_bytes += delta;
+                picked.push((op, u));
+            }
+        }
+
+        // Trim from the tail if exact byte calculation ever nudges over MAX_TX_SIZE.
+        while !picked.is_empty() {
+            match self.preview_coin_control_tx(
+                &picked,
+                recipient_version,
+                recipient_hash,
+                None,
+                fee_rate_grains_per_byte,
+                fee_override,
+            ) {
+                Ok(preview) => {
+                    let skipped = total_eligible.saturating_sub(picked.len());
+                    return Ok((picked, preview, skipped));
+                }
+                Err(e) if e.to_string().contains("MAX_TX_SIZE") => {
+                    picked.pop();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(WalletError::Msg(
+            "unable to fit any UTXO within MAX_TX_SIZE".into(),
+        ))
+    }
+
+    /// Build and sign a canonically sorted multi-recipient batch transaction (1..=`MAX_TX_IO`
+    /// outputs) in a single transaction, eliminating 5-minute single-UTXO lockouts when paying
+    /// multiple recipients.
+    ///
+    /// When `explicit_coins` is `Some`, spends ONLY those UTXOs; when `None`, automatically
+    /// selects economical non-pending, non-frozen UTXOs from `spendable`.
+    pub fn build_and_sign_multi_recipient_tx<F>(
+        &mut self,
+        spendable: &[(OutPoint, Utxo)],
+        explicit_coins: Option<&[(OutPoint, Utxo)]>,
+        recipients: &[(u8, Hash32, u64)],
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+        is_used_addr: F,
+    ) -> Result<(Transaction, TxBuildPreview), WalletError>
+    where
+        F: FnMut(&Hash32) -> bool,
+    {
+        if recipients.is_empty() || recipients.len() > MAX_TX_IO {
+            return Err(WalletError::Msg(format!(
+                "recipient count {} out of range 1..={MAX_TX_IO}",
+                recipients.len()
+            )));
+        }
+        let mut total_send: u64 = 0;
+        let mut base_outputs: Vec<Output> = Vec::with_capacity(recipients.len());
+        for &(ver, hash, amt) in recipients {
+            if !is_supported_addr_version(ver) {
+                return Err(WalletError::Msg(format!(
+                    "unsupported recipient address version {ver}"
+                )));
+            }
+            if amt < DUST_FLOOR {
+                return Err(WalletError::Msg(format!(
+                    "recipient amount {amt} is below dust floor {DUST_FLOOR}"
+                )));
+            }
+            total_send = total_send
+                .checked_add(amt)
+                .ok_or_else(|| WalletError::Msg("recipient output sum overflow".into()))?;
+            base_outputs.push(Output::new(ver, hash, amt));
+        }
+
+        let mut key_map: HashMap<Hash32, KeyRecord> = HashMap::new();
+        for k in &self.keys {
+            key_map.insert(k.addr_hash()?, k.clone());
+        }
+
+        let eff_rate = fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+        let override_fee = fee_override.unwrap_or(0);
+
+        let plan_for_selected = |sel: &[(OutPoint, Utxo)]| -> Result<(Vec<OutPoint>, Vec<Utxo>, BTreeMap<Hash32, KeyRecord>, TxBuildPreview), WalletError> {
+            if sel.is_empty() {
+                return Err(WalletError::Msg("no UTXOs selected".into()));
+            }
+            if sel.len() > MAX_TX_IO {
+                return Err(WalletError::Msg(format!(
+                    "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                    sel.len()
+                )));
+            }
+            let mut sorted = sel.to_vec();
+            sorted.sort_by_key(|(op, _)| *op);
+            let inputs: Vec<OutPoint> = sorted.iter().map(|(op, _)| *op).collect();
+            let spent_utxos: Vec<Utxo> = sorted.iter().map(|(_, u)| u.clone()).collect();
+            let mut total_in: u64 = 0;
+            let mut unique_signers: BTreeMap<Hash32, KeyRecord> = BTreeMap::new();
+            for u in &spent_utxos {
+                total_in = total_in
+                    .checked_add(u.output.amount)
+                    .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+                let rec = key_map
+                    .get(&u.output.addr_hash)
+                    .ok_or_else(|| WalletError::Msg("missing key for selected UTXO".into()))?;
+                unique_signers.insert(u.output.addr_hash, rec.clone());
+            }
+            let signer_count = unique_signers.len();
+
+            // Try with change output first (if output count allows).
+            let mut best_with_change: Option<(usize, u64, u64)> = None;
+            if base_outputs.len() < MAX_TX_IO && total_in > total_send {
+                let mut change_est = total_in - total_send;
+                for _ in 0..4 {
+                    let mut outs = base_outputs.clone();
+                    outs.push(Output::new_v1([0u8; 32], change_est));
+                    let b = exact_v1_tx_bytes_with_outputs(&inputs, &outs, signer_count);
+                    if b > MAX_TX_SIZE {
+                        break;
+                    }
+                    let min_fee = (b as u64)
+                        .checked_mul(eff_rate)
+                        .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                    let fee = min_fee.max(override_fee);
+                    let target = total_send
+                        .checked_add(fee)
+                        .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                    if total_in < target {
+                        break;
+                    }
+                    let rem = total_in - target;
+                    if rem < DUST_FLOOR {
+                        break;
+                    }
+                    let mut actual_outs = base_outputs.clone();
+                    actual_outs.push(Output::new_v1([0u8; 32], rem));
+                    let actual_b = exact_v1_tx_bytes_with_outputs(&inputs, &actual_outs, signer_count);
+                    if actual_b <= b {
+                        best_with_change = Some((actual_b, fee, rem));
+                        if actual_b == b {
+                            break;
+                        }
+                        change_est = rem;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let preview = if let Some((exact_bytes, fee, change_amount)) = best_with_change {
+                TxBuildPreview {
+                    exact_bytes,
+                    fee,
+                    effective_fee_rate: fee as f64 / exact_bytes as f64,
+                    send_amount: total_send,
+                    change_amount,
+                    change_absorbed_as_fee: 0,
+                    input_count: inputs.len(),
+                    output_count: base_outputs.len() + 1,
+                }
+            } else {
+                let bytes_no_chg =
+                    exact_v1_tx_bytes_with_outputs(&inputs, &base_outputs, signer_count);
+                if bytes_no_chg > MAX_TX_SIZE {
+                    return Err(WalletError::Msg(format!(
+                        "transaction size {bytes_no_chg} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                    )));
+                }
+                let min_fee = (bytes_no_chg as u64)
+                    .checked_mul(eff_rate)
+                    .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                let req_fee = min_fee.max(override_fee);
+                let target = total_send
+                    .checked_add(req_fee)
+                    .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                if total_in < target {
+                    return Err(WalletError::Msg(format!(
+                        "insufficient selected funds: have {total_in}, need {target}"
+                    )));
+                }
+                let total_fee = total_in - total_send;
+                TxBuildPreview {
+                    exact_bytes: bytes_no_chg,
+                    fee: total_fee,
+                    effective_fee_rate: total_fee as f64 / bytes_no_chg as f64,
+                    send_amount: total_send,
+                    change_amount: 0,
+                    change_absorbed_as_fee: total_fee - req_fee,
+                    input_count: inputs.len(),
+                    output_count: base_outputs.len(),
+                }
+            };
+            Ok((inputs, spent_utxos, unique_signers, preview))
+        };
+
+        let (inputs, spent_utxos, unique_signers, preview) = if let Some(explicit) = explicit_coins {
+            // Validate explicit coins (not frozen, not pending, owned v1).
+            let mut seen = HashSet::new();
+            let mut checked = Vec::new();
+            for (op, u) in explicit {
+                if !seen.insert(*op) {
+                    continue;
+                }
+                if self.frozen_outpoints.contains(op) {
+                    return Err(WalletError::Msg(format!(
+                        "selected UTXO {}:{}:{} is frozen",
+                        op.height, op.tx_index, op.out_index
+                    )));
+                }
+                if self.pending_spent.contains(op) {
+                    return Err(WalletError::Msg(format!(
+                        "selected UTXO {}:{}:{} is locked in a pending outgoing transaction",
+                        op.height, op.tx_index, op.out_index
+                    )));
+                }
+                if u.output.addr_version != ADDR_VERSION_SQISIGN_L1
+                    || !key_map.contains_key(&u.output.addr_hash)
+                {
+                    return Err(WalletError::Msg(format!(
+                        "wallet does not own v1 key for UTXO {}:{}:{}",
+                        op.height, op.tx_index, op.out_index
+                    )));
+                }
+                checked.push((*op, u.clone()));
+            }
+            plan_for_selected(&checked)?
+        } else {
+            let mut seen = HashSet::new();
+            let mut owned = Vec::new();
+            for (op, u) in spendable {
+                if !seen.insert(*op) {
+                    continue;
+                }
+                if u.output.addr_version == ADDR_VERSION_SQISIGN_L1
+                    && u.output.amount > 0
+                    && key_map.contains_key(&u.output.addr_hash)
+                    && !self.pending_spent.contains(op)
+                    && !self.frozen_outpoints.contains(op)
+                {
+                    owned.push((*op, u.clone()));
+                }
+            }
+            let new_addr_cost = ((MIN_TX_AUTH_BYTES + 5) as u64).saturating_mul(eff_rate);
+            let same_addr_cost = 5u64.saturating_mul(eff_rate);
+            let mut selected_addrs: HashSet<Hash32> = HashSet::new();
+            let mut picked = Vec::new();
+            let mut total_in: u64 = 0;
+            let mut resolved = None;
+            while !owned.is_empty() {
+                let best_idx = owned
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, (op_a, ua)), (_, (op_b, ub))| {
+                        let ca = if selected_addrs.contains(&ua.output.addr_hash) {
+                            same_addr_cost
+                        } else {
+                            new_addr_cost
+                        };
+                        let cb = if selected_addrs.contains(&ub.output.addr_hash) {
+                            same_addr_cost
+                        } else {
+                            new_addr_cost
+                        };
+                        ((ua.output.amount as i128) - (ca as i128))
+                            .cmp(&((ub.output.amount as i128) - (cb as i128)))
+                            .then_with(|| op_b.cmp(op_a))
+                    })
+                    .map(|(i, _)| i)
+                    .unwrap();
+                let item = owned.swap_remove(best_idx);
+                let cost = if selected_addrs.contains(&item.1.output.addr_hash) {
+                    same_addr_cost
+                } else {
+                    new_addr_cost
+                };
+                if item.1.output.amount <= cost {
+                    break;
+                }
+                selected_addrs.insert(item.1.output.addr_hash);
+                total_in = total_in.saturating_add(item.1.output.amount);
+                picked.push(item);
+                if total_in >= total_send {
+                    match plan_for_selected(&picked) {
+                        Ok(plan) => {
+                            resolved = Some(plan);
+                            break;
+                        }
+                        Err(e) if e.to_string().contains("insufficient") => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            resolved.ok_or_else(|| {
+                WalletError::Msg(format!(
+                    "insufficient spendable mature funds: have {total_in}, need {total_send} plus fee"
+                ))
+            })?
+        };
+
+        let mut outputs = base_outputs;
+        if preview.change_amount >= DUST_FLOOR {
+            let change_rec = self.try_next_unused_change_address(is_used_addr)?;
+            outputs.push(Output::new_v1(change_rec.addr_hash()?, preview.change_amount));
+        }
+        outputs.sort();
+
+        let mut tx = Transaction {
+            coinbase_height: None,
+            inputs,
+            outputs,
+            auth: Vec::new(),
+        };
+        let sighash = tx.sighash(&spent_utxos);
+        let mut auth = Vec::with_capacity(unique_signers.len());
+        for (_addr_hash, rec) in unique_signers {
+            let pubkey = rec.pubkey_bytes()?;
+            let sk = Zeroizing::new(rec.secret_key_bytes()?);
+            let sig = sign_message(&sk, &sighash)?;
+            auth.push(TxAuth::single_sig(pubkey, sig));
+        }
+        tx.auth = auth;
+        debug_assert_eq!(tx.to_bytes().len(), preview.exact_bytes);
+        Ok((tx, preview))
+    }
+
+    /// Build and sign an **Ownership-Proven First-Seen-Safe RBF** fee bump (`TxBump`) for a stuck
+    /// unconfirmed transaction `old_tx` targeting `new_fee_rate` grains/byte.
+    ///
+    /// Guarantees 0-conf commerce safety: every non-wallet (merchant/recipient) output in `old_tx`
+    /// is preserved bit-for-bit identically!
+    /// - **Strategy 1 (works even with 1 UTXO):** Shrinks (or absorbs if `< DUST_FLOOR`) one of
+    ///   this wallet's own change outputs in `old_tx` and attaches a valid SQIsign
+    ///   `scruple-rbf-shrink-v1` proof signed by that change key.
+    /// - **Strategy 2 (pure FSS-RBF fallback):** If `old_tx` had no wallet-owned change output (e.g.
+    ///   Send Max) or change was too small to cover the extra fee, adds additional confirmed,
+    ///   non-pending, non-frozen UTXO(s) from `spendable` with **zero** shrink proofs.
+    pub fn build_fee_bump_tx<F>(
+        &mut self,
+        old_tx: &Transaction,
+        spendable: &[(OutPoint, Utxo)],
+        new_fee_rate: u64,
+        is_used_addr: F,
+    ) -> Result<(TxBump, TxBuildPreview), WalletError>
+    where
+        F: FnMut(&Hash32) -> bool,
+    {
+        if old_tx.is_coinbase() || old_tx.inputs.is_empty() || old_tx.outputs.is_empty() {
+            return Err(WalletError::Msg("cannot fee-bump invalid or coinbase tx".into()));
+        }
+
+        let mut key_map: HashMap<Hash32, KeyRecord> = HashMap::new();
+        for k in &self.keys {
+            key_map.insert(k.addr_hash()?, k.clone());
+        }
+
+        let mut utxo_by_op: HashMap<OutPoint, Utxo> = HashMap::new();
+        for (op, u) in spendable {
+            utxo_by_op.insert(*op, u.clone());
+        }
+
+        // Resolve original inputs (must still be live in the active UTXO set).
+        let mut old_spent: Vec<(OutPoint, Utxo)> = Vec::with_capacity(old_tx.inputs.len());
+        let mut old_in_sum: u64 = 0;
+        let mut old_signers: BTreeMap<Hash32, KeyRecord> = BTreeMap::new();
+        for op in &old_tx.inputs {
+            let u = utxo_by_op.get(op).ok_or_else(|| {
+                WalletError::Msg(format!(
+                    "original input {}:{}:{} is no longer unspent (tx may already be confirmed)",
+                    op.height, op.tx_index, op.out_index
+                ))
+            })?;
+            if u.output.addr_version != ADDR_VERSION_SQISIGN_L1 {
+                return Err(WalletError::Msg(
+                    "fee bump helper currently supports v1 single-sig wallet inputs".into(),
+                ));
+            }
+            let rec = key_map
+                .get(&u.output.addr_hash)
+                .ok_or_else(|| WalletError::Msg("wallet does not own original input key".into()))?;
+            old_signers.insert(u.output.addr_hash, rec.clone());
+            old_in_sum = old_in_sum
+                .checked_add(u.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            old_spent.push((*op, u.clone()));
+        }
+
+        let old_out_sum: u64 = old_tx
+            .outputs
+            .iter()
+            .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
+            .ok_or_else(|| WalletError::Msg("output sum overflow".into()))?;
+        if old_in_sum < old_out_sum {
+            return Err(WalletError::Msg("original tx input sum < output sum".into()));
+        }
+        let old_fee = old_in_sum - old_out_sum;
+        let old_size = old_tx.to_bytes().len().max(1);
+        let old_txid = old_tx.txid();
+
+        let required_fee_for_size = |new_size: usize| -> Result<u64, WalletError> {
+            let rate = new_fee_rate.max(MIN_RELAY_FEE_PER_BYTE);
+            let by_rate = (new_size as u64)
+                .checked_mul(rate)
+                .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+            // Must beat `old_fee + new_size * MIN_RELAY_FEE_PER_BYTE` AND strictly beat
+            // `old_rate + MIN_RELAY_FEE_PER_BYTE`.
+            let by_abs = old_fee.saturating_add(
+                (new_size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE),
+            );
+            let min_by_old_rate_num = (old_fee as u128)
+                .saturating_mul(new_size as u128)
+                .saturating_add(
+                    (MIN_RELAY_FEE_PER_BYTE as u128)
+                        .saturating_mul(new_size as u128)
+                        .saturating_mul(old_size as u128),
+                );
+            let by_old_rate = min_by_old_rate_num.div_ceil(old_size as u128) as u64;
+            Ok(by_rate.max(by_abs).max(by_old_rate))
+        };
+
+        // Identify the largest wallet-owned change output in `old_tx.outputs` (prefer odd change).
+        let owned_change_idx = old_tx
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.addr_version == ADDR_VERSION_SQISIGN_L1 && key_map.contains_key(&o.addr_hash)
+            })
+            .max_by_key(|(_, o)| {
+                let is_chg = key_map
+                    .get(&o.addr_hash)
+                    .map(KeyRecord::is_change)
+                    .unwrap_or(false);
+                (is_chg, o.amount)
+            })
+            .map(|(idx, _)| idx);
+
+        // Strategy 1: shrink our own change output (preserving every other output bit-for-bit!).
+        if let Some(chg_idx) = owned_change_idx {
+            let chg_out = &old_tx.outputs[chg_idx];
+            let chg_key = key_map[&chg_out.addr_hash].clone();
+            let other_outputs: Vec<Output> = old_tx
+                .outputs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != chg_idx)
+                .map(|(_, o)| o.clone())
+                .collect();
+            let other_sum = old_out_sum - chg_out.amount;
+            let inputs = old_tx.inputs.clone();
+            let spent_utxos: Vec<Utxo> = old_spent.iter().map(|(_, u)| u.clone()).collect();
+            let signer_count = old_signers.len();
+
+            // Check if keeping a shrunk change output (>= DUST_FLOOR) covers the bump fee.
+            let mut candidate_outputs: Option<(Vec<Output>, usize, u64, u64, u64)> = None;
+            {
+                let mut test_outs = other_outputs.clone();
+                test_outs.push(chg_out.clone());
+                let bytes_keep = exact_v1_tx_bytes_with_outputs(&inputs, &test_outs, signer_count);
+                let req_fee_keep = required_fee_for_size(bytes_keep)?;
+                if bytes_keep <= MAX_TX_SIZE && old_in_sum >= other_sum.saturating_add(req_fee_keep)
+                {
+                    let new_chg = old_in_sum - other_sum - req_fee_keep;
+                    if new_chg >= DUST_FLOOR && new_chg < chg_out.amount {
+                        let mut outs = other_outputs.clone();
+                        outs.push(Output::new_v1(chg_out.addr_hash, new_chg));
+                        outs.sort();
+                        let exact_b = exact_v1_tx_bytes_with_outputs(&inputs, &outs, signer_count);
+                        let final_fee = old_in_sum - other_sum - new_chg;
+                        if exact_b <= MAX_TX_SIZE && final_fee >= required_fee_for_size(exact_b)? {
+                            candidate_outputs = Some((outs, exact_b, final_fee, new_chg, 0));
+                        }
+                    }
+                }
+            }
+            // Otherwise, try dropping the change output completely (only if other_outputs non-empty).
+            if candidate_outputs.is_none() && !other_outputs.is_empty() {
+                let mut outs = other_outputs.clone();
+                outs.sort();
+                let bytes_drop = exact_v1_tx_bytes_with_outputs(&inputs, &outs, signer_count);
+                let req_fee_drop = required_fee_for_size(bytes_drop)?;
+                if bytes_drop <= MAX_TX_SIZE && old_in_sum >= other_sum.saturating_add(req_fee_drop)
+                {
+                    let final_fee = old_in_sum - other_sum;
+                    let absorbed = final_fee - req_fee_drop;
+                    candidate_outputs = Some((outs, bytes_drop, final_fee, 0, absorbed));
+                }
+            }
+
+            if let Some((outputs, exact_bytes, fee, change_amount, absorbed)) = candidate_outputs {
+                let mut new_tx = Transaction {
+                    coinbase_height: None,
+                    inputs,
+                    outputs,
+                    auth: Vec::new(),
+                };
+                let new_txid = new_tx.txid();
+                let sighash = new_tx.sighash(&spent_utxos);
+
+                let mut auth = Vec::with_capacity(old_signers.len());
+                for (_ah, rec) in old_signers {
+                    let pk = rec.pubkey_bytes()?;
+                    let sk = Zeroizing::new(rec.secret_key_bytes()?);
+                    let sig = sign_message(&sk, &sighash)?;
+                    auth.push(TxAuth::single_sig(pk, sig));
+                }
+                new_tx.auth = auth;
+
+                // Sign the off-chain `scruple-rbf-shrink-v1` proof with the shrunk change key.
+                let shrink_digest = rbf_shrink_sighash(&old_txid, &new_txid);
+                let chg_pk = chg_key.pubkey_bytes()?;
+                let chg_sk = Zeroizing::new(chg_key.secret_key_bytes()?);
+                let chg_sig = sign_message(&chg_sk, &shrink_digest)?;
+                let shrink_proof = RbfShrinkProof {
+                    old_txid,
+                    auth: TxAuth::single_sig(chg_pk, chg_sig),
+                };
+
+                let preview = TxBuildPreview {
+                    exact_bytes,
+                    fee,
+                    effective_fee_rate: fee as f64 / exact_bytes.max(1) as f64,
+                    send_amount: other_sum,
+                    change_amount,
+                    change_absorbed_as_fee: absorbed,
+                    input_count: new_tx.inputs.len(),
+                    output_count: new_tx.outputs.len(),
+                };
+                return Ok((
+                    TxBump {
+                        tx: new_tx,
+                        shrink_proofs: vec![shrink_proof],
+                    },
+                    preview,
+                ));
+            }
+        }
+
+        // Strategy 2 (Pure FSS-RBF): preserve ALL outputs of `old_tx` identically and attach extra
+        // confirmed, non-pending, non-frozen UTXO(s) to fund the higher fee (0 shrink proofs!).
+        let old_input_set: HashSet<OutPoint> = old_tx.inputs.iter().copied().collect();
+        let mut extra_candidates: Vec<(OutPoint, Utxo)> = spendable
+            .iter()
+            .filter(|(op, u)| {
+                !old_input_set.contains(op)
+                    && !self.pending_spent.contains(op)
+                    && !self.frozen_outpoints.contains(op)
+                    && u.output.addr_version == ADDR_VERSION_SQISIGN_L1
+                    && u.output.amount > 0
+                    && key_map.contains_key(&u.output.addr_hash)
+            })
+            .cloned()
+            .collect();
+        extra_candidates.sort_by(|(op_a, ua), (op_b, ub)| {
+            ub.output
+                .amount
+                .cmp(&ua.output.amount)
+                .then_with(|| op_a.cmp(op_b))
+        });
+
+        let mut combined_spent = old_spent;
+        let mut combined_in = old_in_sum;
+        let mut combined_signers = old_signers;
+
+        for extra in extra_candidates {
+            let rec = key_map[&extra.1.output.addr_hash].clone();
+            combined_signers.insert(extra.1.output.addr_hash, rec);
+            combined_in = combined_in
+                .checked_add(extra.1.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            combined_spent.push(extra);
+            if combined_spent.len() > MAX_TX_IO {
+                return Err(WalletError::Msg(format!(
+                    "fee bump exceeds MAX_TX_IO ({MAX_TX_IO})"
+                )));
+            }
+
+            let mut sorted = combined_spent.clone();
+            sorted.sort_by_key(|(op, _)| *op);
+            let inputs: Vec<OutPoint> = sorted.iter().map(|(op, _)| *op).collect();
+            let spent_utxos: Vec<Utxo> = sorted.iter().map(|(_, u)| u.clone()).collect();
+            let signer_count = combined_signers.len();
+
+            // First try with a fresh change output for the extra input's remainder.
+            if old_tx.outputs.len() < MAX_TX_IO {
+                let mut outs_with_chg = old_tx.outputs.clone();
+                outs_with_chg.push(Output::new_v1([0u8; 32], combined_in - old_out_sum));
+                let b2 = exact_v1_tx_bytes_with_outputs(&inputs, &outs_with_chg, signer_count);
+                if b2 <= MAX_TX_SIZE {
+                    let req_fee = required_fee_for_size(b2)?;
+                    if combined_in >= old_out_sum.saturating_add(req_fee) {
+                        let chg = combined_in - old_out_sum - req_fee;
+                        if chg >= DUST_FLOOR {
+                            let mut outs = old_tx.outputs.clone();
+                            let chg_rec = self.try_next_unused_change_address(is_used_addr)?;
+                            outs.push(Output::new_v1(chg_rec.addr_hash()?, chg));
+                            outs.sort();
+                            let exact_b =
+                                exact_v1_tx_bytes_with_outputs(&inputs, &outs, signer_count);
+                            let mut new_tx = Transaction {
+                                coinbase_height: None,
+                                inputs,
+                                outputs: outs,
+                                auth: Vec::new(),
+                            };
+                            let sighash = new_tx.sighash(&spent_utxos);
+                            let mut auth = Vec::with_capacity(combined_signers.len());
+                            for (_ah, r) in combined_signers {
+                                let pk = r.pubkey_bytes()?;
+                                let sk = Zeroizing::new(r.secret_key_bytes()?);
+                                let sig = sign_message(&sk, &sighash)?;
+                                auth.push(TxAuth::single_sig(pk, sig));
+                            }
+                            new_tx.auth = auth;
+                            let preview = TxBuildPreview {
+                                exact_bytes: exact_b,
+                                fee: req_fee,
+                                effective_fee_rate: req_fee as f64 / exact_b.max(1) as f64,
+                                send_amount: old_out_sum,
+                                change_amount: chg,
+                                change_absorbed_as_fee: 0,
+                                input_count: new_tx.inputs.len(),
+                                output_count: new_tx.outputs.len(),
+                            };
+                            return Ok((
+                                TxBump {
+                                    tx: new_tx,
+                                    shrink_proofs: Vec::new(),
+                                },
+                                preview,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Otherwise try keeping exact original outputs (absorbing any sub-dust extra into fee).
+            let b1 = exact_v1_tx_bytes_with_outputs(&inputs, &old_tx.outputs, signer_count);
+            if b1 <= MAX_TX_SIZE {
+                let req_fee = required_fee_for_size(b1)?;
+                if combined_in >= old_out_sum.saturating_add(req_fee) {
+                    let final_fee = combined_in - old_out_sum;
+                    let mut outs = old_tx.outputs.clone();
+                    outs.sort();
+                    let mut new_tx = Transaction {
+                        coinbase_height: None,
+                        inputs,
+                        outputs: outs,
+                        auth: Vec::new(),
+                    };
+                    let sighash = new_tx.sighash(&spent_utxos);
+                    let mut auth = Vec::with_capacity(combined_signers.len());
+                    for (_ah, r) in combined_signers {
+                        let pk = r.pubkey_bytes()?;
+                        let sk = Zeroizing::new(r.secret_key_bytes()?);
+                        let sig = sign_message(&sk, &sighash)?;
+                        auth.push(TxAuth::single_sig(pk, sig));
+                    }
+                    new_tx.auth = auth;
+                    let preview = TxBuildPreview {
+                        exact_bytes: b1,
+                        fee: final_fee,
+                        effective_fee_rate: final_fee as f64 / b1.max(1) as f64,
+                        send_amount: old_out_sum,
+                        change_amount: 0,
+                        change_absorbed_as_fee: final_fee - req_fee,
+                        input_count: new_tx.inputs.len(),
+                        output_count: new_tx.outputs.len(),
+                    };
+                    return Ok((
+                        TxBump {
+                            tx: new_tx,
+                            shrink_proofs: Vec::new(),
+                        },
+                        preview,
+                    ));
+                }
+            }
+        }
+
+        Err(WalletError::Msg(
+            "insufficient change or extra confirmed UTXOs to fund fee bump without altering payment outputs"
+                .into(),
+        ))
     }
 }
 
@@ -2743,6 +3818,294 @@ impl PartialTx {
         }
 
         Self::new_custom(&selected, outputs, vec![descriptor])
+    }
+
+    /// Propose a canonical spend from a single `xsl2:` multisig vault with exact fixed-point
+    /// byte-rate fee calculation, optional `fee_override`, and Send Max (`amount == None`) support.
+    ///
+    /// When `explicit_coin_control` is `true`, spends ALL supplied `spendable` UTXOs belonging to
+    /// the vault; otherwise selects the minimum largest-first set needed to cover `amount + exact_fee`.
+    pub fn propose_with_fee_rate(
+        descriptor: MultisigDescriptor,
+        spendable: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        amount: Option<u64>,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+        explicit_coin_control: bool,
+    ) -> Result<(Self, TxBuildPreview), WalletError> {
+        descriptor.validate()?;
+        let ms_hash = descriptor.addr_hash()?;
+        if !is_supported_addr_version(recipient_version) {
+            return Err(WalletError::Msg(format!(
+                "unsupported recipient address version {recipient_version}"
+            )));
+        }
+        if let Some(amt) = amount {
+            if amt < DUST_FLOOR {
+                return Err(WalletError::Msg(format!(
+                    "send amount {amt} is below dust floor {DUST_FLOOR}"
+                )));
+            }
+        }
+
+        let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+        let mut owned: Vec<(OutPoint, Utxo)> = Vec::new();
+        for (op, u) in spendable {
+            if !seen_ops.insert(*op) {
+                continue;
+            }
+            if u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                && u.output.addr_hash == ms_hash
+                && u.output.amount > 0
+            {
+                owned.push((*op, u.clone()));
+            }
+        }
+        if owned.is_empty() {
+            return Err(WalletError::Msg("no mature multisig UTXOs available".into()));
+        }
+
+        let eff_rate = fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+        let override_fee = fee_override.unwrap_or(0);
+        let auth_len = descriptor.auth_encoded_len();
+
+        let exact_ms_bytes = |sorted_inputs: &[OutPoint], outputs: &[Output]| -> usize {
+            let mut enc = Encoder::with_capacity(256);
+            enc.write_u8(0);
+            enc.write_varint(sorted_inputs.len() as u64);
+            for inp in sorted_inputs {
+                inp.encode(&mut enc);
+            }
+            enc.write_varint(outputs.len() as u64);
+            for out in outputs {
+                out.encode(&mut enc);
+            }
+            enc.write_varint(1); // single deduplicated multisig TxAuth
+            enc.as_slice().len() + auth_len
+        };
+
+        let plan_for = |sel: &[(OutPoint, Utxo)]| -> Result<(Vec<Output>, TxBuildPreview), WalletError> {
+            if sel.len() > MAX_TX_IO {
+                return Err(WalletError::Msg(format!(
+                    "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                    sel.len()
+                )));
+            }
+            let mut sorted_inputs: Vec<OutPoint> = sel.iter().map(|(op, _)| *op).collect();
+            sorted_inputs.sort();
+            let total_in: u64 = sel
+                .iter()
+                .try_fold(0u64, |acc, (_, u)| acc.checked_add(u.output.amount))
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+
+            match amount {
+                None => {
+                    let mut send_est = total_in;
+                    let mut best = None;
+                    for _ in 0..4 {
+                        let b = exact_ms_bytes(
+                            &sorted_inputs,
+                            &[Output::new(recipient_version, recipient_hash, send_est)],
+                        );
+                        if b > MAX_TX_SIZE {
+                            return Err(WalletError::Msg(format!(
+                                "transaction size {b} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                            )));
+                        }
+                        let min_fee = (b as u64)
+                            .checked_mul(eff_rate)
+                            .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                        let fee = min_fee.max(override_fee);
+                        if total_in <= fee {
+                            return Err(WalletError::Msg(format!(
+                                "insufficient multisig funds for send-max fee: have {total_in}, fee {fee}"
+                            )));
+                        }
+                        let cand_send = total_in - fee;
+                        let actual_b = exact_ms_bytes(
+                            &sorted_inputs,
+                            &[Output::new(recipient_version, recipient_hash, cand_send)],
+                        );
+                        if actual_b <= b {
+                            best = Some((actual_b, fee, cand_send));
+                            if actual_b == b {
+                                break;
+                            }
+                            send_est = cand_send;
+                        } else {
+                            break;
+                        }
+                    }
+                    let (exact_bytes, fee, send_amount) = best.ok_or_else(|| {
+                        WalletError::Msg("failed to converge on exact multisig send-max size".into())
+                    })?;
+                    if send_amount < DUST_FLOOR {
+                        return Err(WalletError::Msg(format!(
+                            "send-max amount {send_amount} after fee {fee} is below dust floor {DUST_FLOOR}"
+                        )));
+                    }
+                    Ok((
+                        vec![Output::new(recipient_version, recipient_hash, send_amount)],
+                        TxBuildPreview {
+                            exact_bytes,
+                            fee,
+                            effective_fee_rate: fee as f64 / exact_bytes as f64,
+                            send_amount,
+                            change_amount: 0,
+                            change_absorbed_as_fee: 0,
+                            input_count: sorted_inputs.len(),
+                            output_count: 1,
+                        },
+                    ))
+                }
+                Some(amt) => {
+                    let out_recip = Output::new(recipient_version, recipient_hash, amt);
+                    let mut best_two = None;
+                    if total_in > amt {
+                        let mut chg_est = total_in - amt;
+                        for _ in 0..4 {
+                            let b2 = exact_ms_bytes(
+                                &sorted_inputs,
+                                &[out_recip.clone(), Output::new_v2(ms_hash, chg_est)],
+                            );
+                            if b2 > MAX_TX_SIZE {
+                                break;
+                            }
+                            let min_fee = (b2 as u64)
+                                .checked_mul(eff_rate)
+                                .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                            let fee = min_fee.max(override_fee);
+                            let target = amt
+                                .checked_add(fee)
+                                .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                            if total_in < target {
+                                break;
+                            }
+                            let rem = total_in - target;
+                            if rem < DUST_FLOOR {
+                                break;
+                            }
+                            let actual_b = exact_ms_bytes(
+                                &sorted_inputs,
+                                &[out_recip.clone(), Output::new_v2(ms_hash, rem)],
+                            );
+                            if actual_b <= b2 {
+                                best_two = Some((actual_b, fee, rem));
+                                if actual_b == b2 {
+                                    break;
+                                }
+                                chg_est = rem;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((exact_bytes, fee, change_amount)) = best_two {
+                        Ok((
+                            vec![out_recip, Output::new_v2(ms_hash, change_amount)],
+                            TxBuildPreview {
+                                exact_bytes,
+                                fee,
+                                effective_fee_rate: fee as f64 / exact_bytes as f64,
+                                send_amount: amt,
+                                change_amount,
+                                change_absorbed_as_fee: 0,
+                                input_count: sorted_inputs.len(),
+                                output_count: 2,
+                            },
+                        ))
+                    } else {
+                        let b1 = exact_ms_bytes(&sorted_inputs, &[out_recip.clone()]);
+                        if b1 > MAX_TX_SIZE {
+                            return Err(WalletError::Msg(format!(
+                                "transaction size {b1} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                            )));
+                        }
+                        let min_fee = (b1 as u64)
+                            .checked_mul(eff_rate)
+                            .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                        let req_fee = min_fee.max(override_fee);
+                        let target = amt
+                            .checked_add(req_fee)
+                            .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                        if total_in < target {
+                            return Err(WalletError::Msg(format!(
+                                "insufficient mature multisig funds: have {total_in}, need {target}"
+                            )));
+                        }
+                        let total_fee = total_in - amt;
+                        Ok((
+                            vec![out_recip],
+                            TxBuildPreview {
+                                exact_bytes: b1,
+                                fee: total_fee,
+                                effective_fee_rate: total_fee as f64 / b1 as f64,
+                                send_amount: amt,
+                                change_amount: 0,
+                                change_absorbed_as_fee: total_fee - req_fee,
+                                input_count: sorted_inputs.len(),
+                                output_count: 1,
+                            },
+                        ))
+                    }
+                }
+            }
+        };
+
+        owned.sort_by(|(op_a, ua), (op_b, ub)| {
+            ub.output
+                .amount
+                .cmp(&ua.output.amount)
+                .then_with(|| op_a.cmp(op_b))
+        });
+
+        let (selected, outputs, preview) = if explicit_coin_control || amount.is_none() {
+            let (outs, prev) = plan_for(&owned)?;
+            (owned, outs, prev)
+        } else {
+            let amt = amount.unwrap();
+            let mut picked = Vec::new();
+            let mut total_in: u64 = 0;
+            let mut last_err = None;
+            let mut solved = None;
+            for item in owned {
+                total_in = total_in
+                    .checked_add(item.1.output.amount)
+                    .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+                picked.push(item);
+                if picked.len() > MAX_TX_IO {
+                    return Err(WalletError::Msg(format!(
+                        "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                        picked.len()
+                    )));
+                }
+                if total_in >= amt {
+                    match plan_for(&picked) {
+                        Ok((outs, prev)) => {
+                            solved = Some((outs, prev));
+                            break;
+                        }
+                        Err(e) if e.to_string().contains("insufficient") => {
+                            last_err = Some(e);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            let (outs, prev) = solved.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    WalletError::Msg(format!(
+                        "insufficient mature multisig funds: have {total_in}, need at least {amt} plus fee"
+                    ))
+                })
+            })?;
+            (picked, outs, prev)
+        };
+
+        let partial = Self::new_custom(&selected, outputs, vec![descriptor])?;
+        Ok((partial, preview))
     }
 
     /// Construct a canonical unsigned `PartialTx` from explicit inputs (supporting mixed `xsl1:`

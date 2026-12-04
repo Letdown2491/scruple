@@ -94,15 +94,11 @@ fn dust_floor_5000_and_min_relay_fee_1_grain_per_byte_consensus_and_mempool() {
     alice_utxos.sort_by_key(|(op, _)| *op);
     assert_eq!(alice_utxos.len(), 4);
 
-    // 1. Coinbase with 4,999 grains (DUST_FLOOR - 1) is rejected; exact 5,000 grains is accepted.
+    // 1. Consensus minimum output is 1 grain: 0-grain coinbase is rejected, while 1-grain and 5,000-grain coinbases are consensus-valid.
     let bad_cb_block = seal_block(
         &chain,
         &mut pow,
-        vec![Transaction::new_coinbase(
-            chain.height() + 1,
-            burn_hash,
-            DUST_FLOOR - 1,
-        )],
+        vec![Transaction::new_coinbase(chain.height() + 1, burn_hash, 0)],
     );
     assert!(matches!(
         chain.add_block(bad_cb_block, &mut pow),
@@ -127,7 +123,8 @@ fn dust_floor_5000_and_min_relay_fee_1_grain_per_byte_consensus_and_mempool() {
     };
     assert_eq!(chain.utxos().get(&cb_op).unwrap().output.amount, 5_000);
 
-    // 2. Normal transaction with 4,999-grain output is rejected by BOTH mempool and block validation.
+    // 2. Normal transaction with 4,999-grain output (DUST_FLOOR - 1) is rejected by mempool policy,
+    //    while a 0-grain output is rejected by BOTH mempool and block consensus validation.
     let (op0, u0) = alice_utxos[0].clone();
     let key0 = alice.keys[0].clone();
     let sk0 = key0.secret_key_bytes().unwrap();
@@ -148,19 +145,33 @@ fn dust_floor_5000_and_min_relay_fee_1_grain_per_byte_consensus_and_mempool() {
     dust_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0.clone(), dust_sig)];
 
     assert!(matches!(
-        chain.add_to_mempool(dust_tx.clone()),
+        chain.add_to_mempool(dust_tx),
         Err(ChainError::InvalidTx(_))
     ));
-    let dust_tx_block = seal_block(
+
+    let mut zero_outputs = vec![
+        Output::new_v1(bob_hash, 0),
+        Output::new_v1(alice_hash, BLOCK_REWARD - 1_000),
+    ];
+    zero_outputs.sort();
+    let mut zero_tx = Transaction {
+        coinbase_height: None,
+        inputs: vec![op0],
+        outputs: zero_outputs,
+        auth: Vec::new(),
+    };
+    let zero_sig = scruple::crypto::sign_message(&sk0, &zero_tx.sighash(&[u0.clone()])).unwrap();
+    zero_tx.auth = vec![scruple::types::TxAuth::single_sig(pk0.clone(), zero_sig)];
+    let zero_tx_block = seal_block(
         &chain,
         &mut pow,
         vec![
             Transaction::new_coinbase(chain.height() + 1, burn_hash, BLOCK_REWARD + 1_000),
-            dust_tx,
+            zero_tx,
         ],
     );
     assert!(matches!(
-        chain.add_block(dust_tx_block, &mut pow),
+        chain.add_block(zero_tx_block, &mut pow),
         Err(ChainError::InvalidTx(_))
     ));
 

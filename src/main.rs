@@ -10,18 +10,20 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState};
-use scruple::crypto::{parse_address, Hash32};
+use scruple::crypto::{
+    format_address_bech32m, parse_address, parse_address_for_network, Hash32,
+};
 use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
 use scruple::params::{
-    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, GRAINS_PER_SCRUPLE,
-    MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
+    Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
     call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner_with_payout, start_rpc,
-    ChainInfo, ContinuousMineConfig, SpendableUtxo, RPC_COOKIE_FILENAME,
+    ChainInfo, ContinuousMineConfig, SpendableUtxo, MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME,
 };
-use scruple::types::OutPoint;
+use scruple::types::{OutPoint, Transaction};
 use scruple::wallet::{
     entropy_from_coin_flips, entropy_from_dice_rolls, entropy_from_hex, entropy_from_text,
     estimate_coin_entropy_bits, estimate_dice_entropy_bits, MultisigDescriptor, PartialTx, Wallet,
@@ -155,8 +157,11 @@ enum Commands {
     },
     /// Query live chain status from a running node
     Info {
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Optional network preset for default RPC port (`testnet` -> 28332, `mainnet`/`devnet` -> 18332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -166,8 +171,11 @@ enum Commands {
     },
     /// Mine RandomX blocks on a running node (multi-threaded, Light or 2 GB Full-Memory mode)
     Mine {
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -180,7 +188,7 @@ enum Commands {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Explicit xsl1:... or xsl2:... reward address (overrides --wallet)
+        /// Explicit reward address (Bech32m xsl1.../txsl1.../dxsl1... or legacy xsl1:/xsl2:) (overrides --wallet)
         #[arg(long)]
         to: Option<String>,
         /// Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
@@ -198,8 +206,11 @@ enum Commands {
     },
     /// Show mature, immature, and pending outgoing balances for a wallet
     Balance {
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -212,10 +223,13 @@ enum Commands {
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// Build, sign (SQIsign Round-3), and broadcast a transaction
+    /// Build, sign (SQIsign Round-3), and broadcast a single or multi-recipient batch transaction
     Send {
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -227,15 +241,21 @@ enum Commands {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Recipient address (xsl1:<64-hex> or xsl2:<64-hex>)
-        #[arg(long)]
-        to: String,
-        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max)
+        /// Recipient address (`<addr>` with `--amount`/`--send-max`, OR repeatable `<addr>=<XSL>` for multi-recipient batch sends)
+        #[arg(long = "to", required = true)]
+        to: Vec<String>,
+        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max or --to <addr>=<amount>)
         #[arg(long)]
         amount: Option<String>,
-        /// Sweep all selected (or all mature spendable) UTXOs minus fee into 1 output (zero change)
+        /// Sweep all selected (or all economical mature spendable) UTXOs minus fee into 1 output (zero change)
         #[arg(long, default_value_t = false)]
         send_max: bool,
+        /// With --send-max: if wallet holds >~375 unique-address UTXOs exceeding MAX_TX_SIZE, sweep the maximum batch that fits in 1 tx
+        #[arg(long, default_value_t = false)]
+        fit_max: bool,
+        /// Bypass Dandelion++ stem delay and immediately fluff-broadcast (recommended for 0-conf POS commerce)
+        #[arg(long, default_value_t = false)]
+        fast_fluff: bool,
         /// Fee rate in grains per serialized byte (default 1 = MIN_RELAY_FEE_PER_BYTE)
         #[arg(long, default_value_t = MIN_RELAY_FEE_PER_BYTE)]
         fee_rate: u64,
@@ -245,6 +265,31 @@ enum Commands {
         /// Explicit UTXO(s) to spend (`<height>:<tx_index>:<out_index>`, repeatable coin control)
         #[arg(long = "coin")]
         coins: Vec<String>,
+    },
+    /// Bump the fee of a stuck unconfirmed transaction via Ownership-Proven FSS-RBF (preserves all recipient outputs)
+    BumpFee {
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
+        /// Node data directory (reads <data-dir>/.cookie automatically)
+        #[arg(long, default_value = "./data")]
+        data_dir: PathBuf,
+        /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
+        #[arg(long, alias = "rpc-cookie")]
+        cookie: Option<String>,
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// 64-hex txid of the stuck unconfirmed transaction to bump
+        #[arg(long)]
+        txid: String,
+        /// Target new fee rate in grains per serialized byte (must exceed original rate by >= 1 gr/B)
+        #[arg(long)]
+        fee_rate: u64,
     },
 }
 
@@ -294,10 +339,13 @@ enum WalletAction {
         #[arg(long, default_value_t = DEFAULT_GAP_LIMIT)]
         gap_limit: u32,
     },
-    /// Rescan a running node's active UTXO set to discover all used receive & change HD addresses
+    /// Rescan a running node's UTXO set and ever-seen address index to discover all used receive & change HD addresses
     Rescan {
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -309,12 +357,23 @@ enum WalletAction {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Consecutive unused HD addresses to scan past the highest used index
+        /// Consecutive never-used HD addresses to scan past the highest used index
         #[arg(long, default_value_t = DEFAULT_GAP_LIMIT)]
         gap_limit: u32,
     },
+    /// Clear local pending outgoing UTXO spend locks (escape hatch if a broadcast tx expired or was dropped)
+    ClearPending {
+        #[arg(long, default_value = "./wallet.json")]
+        wallet: PathBuf,
+        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
     /// List addresses stored in a wallet file
     List {
+        /// Optional network to also display checksummed Bech32m addresses (`xsl1...`/`txsl1...`/`dxsl1...`)
+        #[arg(long)]
+        network: Option<Network>,
         #[arg(long, default_value = "./wallet.json")]
         wallet: PathBuf,
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
@@ -336,8 +395,11 @@ enum WalletAction {
 
 #[derive(Subcommand)]
 enum MultisigAction {
-    /// Derive a canonical M-of-N SQIsign multisig address (`xsl2:<64-hex>`) from N cosigner public keys
+    /// Derive a canonical M-of-N SQIsign multisig address from N cosigner public keys
     Address {
+        /// Optional network to emit checksummed Bech32m (`xsl1z...`/`txsl1z...`/`dxsl1z...`) instead of legacy `xsl2:` hex
+        #[arg(long)]
+        network: Option<Network>,
         /// Required signature threshold M (1 <= M <= N <= 15)
         #[arg(long)]
         threshold: u8,
@@ -347,8 +409,11 @@ enum MultisigAction {
     },
     /// Query mature multisig UTXOs from a node and build an unsigned PartialTx JSON file for offline cosigning
     Propose {
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -361,18 +426,27 @@ enum MultisigAction {
         /// 83-byte SQIsign public key hex (166 hex chars; repeat N times)
         #[arg(long = "pubkey", required = true)]
         pubkeys: Vec<String>,
-        /// Recipient address (`xsl1:<64-hex>` or `xsl2:<64-hex>`)
+        /// Recipient address (Bech32m or legacy `xsl1:`/`xsl2:`)
         #[arg(long)]
         to: String,
-        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5)
+        /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max)
         #[arg(long)]
-        amount: String,
-        /// Fee in Scruples (exact decimal XSL; default 0.001 XSL = 100,000 grains)
-        #[arg(long, default_value = "0.001")]
-        fee: String,
+        amount: Option<String>,
+        /// Sweep all selected (or all mature) vault UTXOs minus exact fee into 1 output (zero change)
+        #[arg(long, default_value_t = false)]
+        send_max: bool,
+        /// Fee rate in grains per serialized byte (default 1 = MIN_RELAY_FEE_PER_BYTE)
+        #[arg(long, default_value_t = MIN_RELAY_FEE_PER_BYTE)]
+        fee_rate: u64,
+        /// Optional explicit fee override in Scruples (exact decimal XSL; floored at exact_bytes * --fee-rate)
+        #[arg(long)]
+        fee: Option<String>,
         /// Output path for the unsigned PartialTx JSON file
         #[arg(long)]
         out: PathBuf,
+        /// Explicit vault UTXO(s) to spend (`<height>:<tx_index>:<out_index>`, repeatable coin control)
+        #[arg(long = "coin")]
+        coins: Vec<String>,
         /// Specific outpoint(s) to exclude from coin selection (`<height>:<tx_index>:<out_index>`, repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
@@ -397,14 +471,20 @@ enum MultisigAction {
     },
     /// Verify collected threshold signatures on a PartialTx JSON, assemble the canonical Transaction, and optionally broadcast
     Finalize {
+        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        #[arg(long)]
+        network: Option<Network>,
         /// Input PartialTx JSON path
         #[arg(long = "in")]
         input: PathBuf,
         /// Broadcast the finalized transaction to a running node via `submit_tx` RPC
         #[arg(long, default_value_t = false)]
         broadcast: bool,
-        #[arg(long, default_value = "127.0.0.1:18332")]
-        rpc: String,
+        /// Bypass Dandelion++ stem delay when broadcasting (recommended for 0-conf POS commerce)
+        #[arg(long, default_value_t = false)]
+        fast_fluff: bool,
+        #[arg(long)]
+        rpc: Option<String>,
         /// Node data directory (reads <data-dir>/.cookie automatically when --broadcast is set)
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
@@ -707,6 +787,131 @@ fn resolve_rpc_addr(arg: Option<String>, params: &NetworkParams) -> String {
     arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_rpc_port))
 }
 
+fn resolve_client_rpc_addr(rpc: Option<String>, network: Option<Network>) -> String {
+    if let Some(addr) = rpc {
+        return addr;
+    }
+    let net = network.unwrap_or(Network::Mainnet);
+    format!("127.0.0.1:{}", NetworkParams::for_network(net).default_rpc_port)
+}
+
+/// Fetch UTXOs across arbitrarily many wallet address hashes by chunking requests at
+/// `MAX_ADDR_HASH_FILTER` (1,000 hashes per RPC call).
+fn rpc_fetch_utxos_chunked(
+    rpc: &str,
+    cookie: &str,
+    hashes: &[String],
+) -> Result<Vec<SpendableUtxo>, String> {
+    if hashes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+    for chunk in hashes.chunks(MAX_ADDR_HASH_FILTER) {
+        let val = call_rpc(
+            rpc,
+            "utxos",
+            serde_json::json!({ "addr_hashes": chunk }),
+            Some(cookie),
+        )?;
+        let list: Vec<SpendableUtxo> =
+            serde_json::from_value(val).map_err(|e| e.to_string())?;
+        for item in list {
+            if seen_ops.insert(item.outpoint) {
+                out.push(item);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Query the node's ever-seen address index (`seen_addresses` RPC, including spent outputs and
+/// unconfirmed mempool outputs) in chunks of `MAX_ADDR_HASH_FILTER`.
+/// Returns `Ok(None)` if the connected node is an older build that does not implement `seen_addresses`.
+fn rpc_fetch_seen_addresses_chunked(
+    rpc: &str,
+    cookie: &str,
+    hashes: &[Hash32],
+) -> Result<Option<HashSet<Hash32>>, String> {
+    if hashes.is_empty() {
+        return Ok(Some(HashSet::new()));
+    }
+    let mut seen: HashSet<Hash32> = HashSet::new();
+    for chunk in hashes.chunks(MAX_ADDR_HASH_FILTER) {
+        let hex_hashes: Vec<String> = chunk.iter().map(hex::encode).collect();
+        match call_rpc(
+            rpc,
+            "seen_addresses",
+            serde_json::json!({ "addr_hashes": hex_hashes }),
+            Some(cookie),
+        ) {
+            Ok(val) => {
+                let list: Vec<String> =
+                    serde_json::from_value(val).map_err(|e| e.to_string())?;
+                for h_hex in list {
+                    if let Ok(raw) = hex::decode(&h_hex) {
+                        if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                            seen.insert(arr);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.contains("unknown method") => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(seen))
+}
+
+fn rpc_detect_network(rpc: &str, cookie: &str) -> Option<Network> {
+    let val = call_rpc(rpc, "info", serde_json::json!({}), Some(cookie)).ok()?;
+    let info: ChainInfo = serde_json::from_value(val).ok()?;
+    match info.network.to_ascii_lowercase().as_str() {
+        "mainnet" => Some(Network::Mainnet),
+        "testnet" => Some(Network::Testnet),
+        "devnet" => Some(Network::Devnet),
+        _ => None,
+    }
+}
+
+fn parse_recipient_checked(
+    addr: &str,
+    expected_network: Option<Network>,
+) -> Result<(u8, Hash32), String> {
+    let (ver, hash, is_legacy) = match expected_network {
+        Some(net) => parse_address_for_network(addr, net)?,
+        None => {
+            let (ver, hash) = parse_address(addr)?;
+            let is_legacy = addr.trim().contains(':');
+            (ver, hash, is_legacy)
+        }
+    };
+    if is_legacy {
+        eprintln!(
+            "[warn] recipient {addr} uses legacy unchecksummed hex format; prefer checksummed Bech32m (`xsl1...`/`txsl1...`/`dxsl1...`) to prevent typos"
+        );
+    }
+    Ok((ver, hash))
+}
+
+fn acquire_wallet_lock_with_retry(
+    path: &Path,
+    max_wait: Duration,
+) -> Result<WalletFileLock, String> {
+    let start = std::time::Instant::now();
+    loop {
+        match WalletFileLock::acquire(path) {
+            Ok(lock) => return Ok(lock),
+            Err(WalletError::WalletLocked(_)) if start.elapsed() < max_wait => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 fn collect_dns_seeds(
     cli_seeds: Vec<String>,
     params: &NetworkParams,
@@ -850,6 +1055,9 @@ fn print_mnemonic_backup(mnemonic: &str) {
 /// Check via JSON-RPC whether an address hash has ever been used (either holds live UTXOs,
 /// appears in confirmed on-chain history including spent outputs, or appears in the mempool).
 fn rpc_is_addr_used(rpc: &str, cookie: &str, hash: &Hash32) -> bool {
+    if let Ok(Some(seen)) = rpc_fetch_seen_addresses_chunked(rpc, cookie, &[*hash]) {
+        return seen.contains(hash);
+    }
     let hash_hex = hex::encode(hash);
     if let Ok(val) = call_rpc(
         rpc,
@@ -879,6 +1087,61 @@ fn rpc_is_addr_used(rpc: &str, cookie: &str, hash: &Hash32) -> bool {
         }
     }
     false
+}
+
+/// Batch-prefetch ever-used status for all existing non-change receive keys in `wallet` via
+/// chunked `seen_addresses` RPC (1 round-trip per 1,000 keys instead of 2*N sequential RPCs).
+/// Falls back to per-address queries if the node does not support `seen_addresses`.
+fn resolve_unused_mining_address_rpc(
+    wallet: &mut Wallet,
+    rpc: &str,
+    cookie: &str,
+) -> Result<(String, bool), String> {
+    let existing_hashes: Vec<Hash32> = wallet
+        .keys
+        .iter()
+        .filter(|k| !k.is_change())
+        .filter_map(|k| k.addr_hash().ok())
+        .collect();
+    let existing_set: HashSet<Hash32> = existing_hashes.iter().copied().collect();
+    let prefetched = rpc_fetch_seen_addresses_chunked(rpc, cookie, &existing_hashes)
+        .ok()
+        .flatten();
+    resolve_unused_mining_address(wallet, |h| {
+        if let Some(ref seen) = prefetched {
+            if existing_set.contains(h) {
+                return seen.contains(h);
+            }
+        }
+        rpc_is_addr_used(rpc, cookie, h)
+    })
+}
+
+fn rotate_mining_address_after_block_rpc(
+    wallet: &mut Wallet,
+    mined_addr: &str,
+    height: u64,
+    rpc: &str,
+    cookie: &str,
+) -> Result<String, String> {
+    let existing_hashes: Vec<Hash32> = wallet
+        .keys
+        .iter()
+        .filter(|k| !k.is_change())
+        .filter_map(|k| k.addr_hash().ok())
+        .collect();
+    let existing_set: HashSet<Hash32> = existing_hashes.iter().copied().collect();
+    let prefetched = rpc_fetch_seen_addresses_chunked(rpc, cookie, &existing_hashes)
+        .ok()
+        .flatten();
+    rotate_mining_address_after_block(wallet, mined_addr, height, |h| {
+        if let Some(ref seen) = prefetched {
+            if existing_set.contains(h) {
+                return seen.contains(h);
+            }
+        }
+        rpc_is_addr_used(rpc, cookie, h)
+    })
 }
 
 /// Resolve the active unused even receive address for mining without burning fresh addresses
@@ -1168,6 +1431,7 @@ fn run() -> Result<(), String> {
                 );
             }
             WalletAction::Rescan {
+                network,
                 rpc,
                 data_dir,
                 cookie,
@@ -1175,23 +1439,27 @@ fn run() -> Result<(), String> {
                 passphrase,
                 gap_limit,
             } => {
+                let rpc = resolve_client_rpc_addr(rpc, network);
                 let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
                 let summary = w
-                    .rescan_with_query(gap_limit, |hashes: &[Hash32]| {
-                        let hex_hashes: Vec<String> = hashes.iter().map(hex::encode).collect();
-                        let val = call_rpc(
-                            &rpc,
-                            "utxos",
-                            serde_json::json!({ "addr_hashes": hex_hashes }),
-                            Some(&rpc_cookie),
-                        )
-                        .map_err(WalletError::Msg)?;
-                        let list: Vec<SpendableUtxo> =
-                            serde_json::from_value(val).map_err(WalletError::Json)?;
-                        Ok(list.into_iter().map(|s| (s.outpoint, s.utxo)).collect())
-                    })
+                    .rescan_with_seen_query(
+                        gap_limit,
+                        |hashes: &[Hash32]| {
+                            let hex_hashes: Vec<String> = hashes.iter().map(hex::encode).collect();
+                            let list = rpc_fetch_utxos_chunked(&rpc, &rpc_cookie, &hex_hashes)
+                                .map_err(WalletError::Msg)?;
+                            Ok(list.into_iter().map(|s| (s.outpoint, s.utxo)).collect())
+                        },
+                        |hashes: &[Hash32]| {
+                            let seen = rpc_fetch_seen_addresses_chunked(&rpc, &rpc_cookie, hashes)
+                                .map_err(WalletError::Msg)?;
+                            Ok(seen
+                                .map(|set| set.into_iter().collect())
+                                .unwrap_or_default())
+                        },
+                    )
                     .map_err(|e| e.to_string())?;
                 w.save_with_passphrase(&wallet, pass_str(&save_pass))
                     .map_err(|e| e.to_string())?;
@@ -1208,7 +1476,25 @@ fn run() -> Result<(), String> {
                     println!("  highest_used_index: {hi}");
                 }
             }
-            WalletAction::List { wallet, passphrase } => {
+            WalletAction::ClearPending { wallet, passphrase } => {
+                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
+                let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
+                let cleared_utxos = w.pending_spent.len();
+                let cleared_raw = w.pending_tx_raw.len();
+                w.clear_pending_spent();
+                w.pending_tx_raw.clear();
+                w.save_with_passphrase(&wallet, pass_str(&save_pass))
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "Cleared {cleared_utxos} pending outgoing UTXO lock(s) and {cleared_raw} pending raw tx(s) in {}.",
+                    wallet.display()
+                );
+            }
+            WalletAction::List {
+                network,
+                wallet,
+                passphrase,
+            } => {
                 if !wallet.exists() {
                     println!("Wallet file {} does not exist yet.", wallet.display());
                     return Ok(());
@@ -1231,13 +1517,26 @@ fn run() -> Result<(), String> {
                             Some(idx) => format!("[{idx}] (receive)"),
                             None => format!("[legacy-{i}]"),
                         };
+                        if let Some(net) = network {
+                            if let Ok(h) = k.addr_hash() {
+                                let b32 = format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &h);
+                                println!("  {idx_str} {b32}  (legacy: {})", k.address);
+                                continue;
+                            }
+                        }
                         println!("  {idx_str} {}", k.address);
                     }
                 }
                 if !w.tx_history.is_empty() {
                     println!("Recent local transactions:");
                     for entry in w.tx_history.iter().rev().take(10) {
-                        let status = if entry.confirmed { "confirmed" } else { "pending" };
+                        let status: String = if let Some(s) = w.tx_statuses.get(&entry.txid_hex) {
+                            s.clone()
+                        } else if entry.confirmed {
+                            "confirmed".to_string()
+                        } else {
+                            "pending".to_string()
+                        };
                         println!(
                             "  {}..  {:?}  {SYMBOL}{} {TICKER}  fee={SYMBOL}{}  [{}]",
                             &entry.txid_hex[..entry.txid_hex.len().min(16)],
@@ -1271,13 +1570,26 @@ fn run() -> Result<(), String> {
             }
         },
         Commands::Multisig { action } => match action {
-            MultisigAction::Address { threshold, pubkeys } => {
+            MultisigAction::Address {
+                network,
+                threshold,
+                pubkeys,
+            } => {
                 let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
                     .map_err(|e| e.to_string())?;
-                let addr = desc.address().map_err(|e| e.to_string())?;
-                println!("{addr}");
+                if let Some(net) = network {
+                    let hash = desc.addr_hash().map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        format_address_bech32m(net, ADDR_VERSION_MULTISIG_SQISIGN_L1, &hash)
+                    );
+                } else {
+                    let addr = desc.address().map_err(|e| e.to_string())?;
+                    println!("{addr}");
+                }
             }
             MultisigAction::Propose {
+                network,
                 rpc,
                 data_dir,
                 cookie,
@@ -1285,24 +1597,56 @@ fn run() -> Result<(), String> {
                 pubkeys,
                 to,
                 amount,
+                send_max,
+                fee_rate,
                 fee,
                 out,
+                coins,
                 exclude,
                 ignore_pending,
             } => {
+                let rpc = resolve_client_rpc_addr(rpc, network);
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+                let detected_net = network.or_else(|| rpc_detect_network(&rpc, &rpc_cookie));
                 let desc = MultisigDescriptor::from_hex(threshold, &pubkeys)
                     .map_err(|e| e.to_string())?;
                 let ms_hash = desc.addr_hash().map_err(|e| e.to_string())?;
                 let ms_hash_hex = hex::encode(ms_hash);
                 let ms_addr = desc.address().map_err(|e| e.to_string())?;
-                let (recipient_ver, recipient_hash) = parse_address(&to)?;
-                let amount_grains = parse_scruples(&amount)?;
-                if amount_grains == 0 {
-                    return Err("amount must be greater than zero".into());
+                let (recipient_ver, recipient_hash) = parse_recipient_checked(&to, detected_net)?;
+                if send_max && amount.is_some() {
+                    return Err("cannot combine --send-max with --amount".into());
                 }
-                let fee_grains = parse_scruples(&fee)?;
+                let amount_grains = if send_max {
+                    None
+                } else {
+                    let raw_amt = amount
+                        .as_deref()
+                        .ok_or_else(|| "specify --amount <XSL> or --send-max".to_string())?;
+                    let parsed = parse_scruples(raw_amt)?;
+                    if parsed == 0 {
+                        return Err("amount must be greater than zero".into());
+                    }
+                    Some(parsed)
+                };
+                if fee_rate < MIN_RELAY_FEE_PER_BYTE {
+                    return Err(format!(
+                        "--fee-rate must be >= {MIN_RELAY_FEE_PER_BYTE} grain/byte"
+                    ));
+                }
+                let fee_override = match fee.as_deref() {
+                    Some(f) => Some(parse_scruples(f)?),
+                    None => None,
+                };
 
+                let mut explicit_coins: Vec<OutPoint> = Vec::with_capacity(coins.len());
+                let mut seen_coins: HashSet<OutPoint> = HashSet::new();
+                for raw_op in &coins {
+                    let op = parse_outpoint_arg(raw_op)?;
+                    if seen_coins.insert(op) {
+                        explicit_coins.push(op);
+                    }
+                }
                 let mut excluded: HashSet<OutPoint> = HashSet::new();
                 for raw_op in &exclude {
                     excluded.insert(parse_outpoint_arg(raw_op)?);
@@ -1331,31 +1675,63 @@ fn run() -> Result<(), String> {
 
                 let mut pending_skipped_count: usize = 0;
                 let mut pending_skipped_grains: u64 = 0;
-                let mut mature: Vec<_> = Vec::new();
-                for u in list {
-                    if !u.mature || u.utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
-                    {
-                        continue;
+                let (selected_pool, explicit_mode) = if !explicit_coins.is_empty() {
+                    let mut by_op: std::collections::HashMap<OutPoint, SpendableUtxo> =
+                        list.into_iter().map(|u| (u.outpoint, u)).collect();
+                    let mut picked = Vec::with_capacity(explicit_coins.len());
+                    for op in explicit_coins {
+                        let Some(item) = by_op.remove(&op) else {
+                            return Err(format!(
+                                "selected vault coin {}:{}:{} not found",
+                                op.height, op.tx_index, op.out_index
+                            ));
+                        };
+                        if !item.mature {
+                            return Err(format!(
+                                "selected vault coin {}:{}:{} is immature",
+                                op.height, op.tx_index, op.out_index
+                            ));
+                        }
+                        if item.utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                            return Err(format!(
+                                "selected coin {}:{}:{} is not a multisig output",
+                                op.height, op.tx_index, op.out_index
+                            ));
+                        }
+                        picked.push((item.outpoint, item.utxo));
                     }
-                    if excluded.contains(&u.outpoint) {
-                        continue;
+                    (picked, true)
+                } else {
+                    let mut mature: Vec<_> = Vec::new();
+                    for u in list {
+                        if !u.mature
+                            || u.utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
+                        {
+                            continue;
+                        }
+                        if excluded.contains(&u.outpoint) {
+                            continue;
+                        }
+                        if tracked_pending.contains(&u.outpoint) {
+                            pending_skipped_count += 1;
+                            pending_skipped_grains =
+                                pending_skipped_grains.saturating_add(u.utxo.output.amount);
+                            continue;
+                        }
+                        mature.push((u.outpoint, u.utxo));
                     }
-                    if tracked_pending.contains(&u.outpoint) {
-                        pending_skipped_count += 1;
-                        pending_skipped_grains =
-                            pending_skipped_grains.saturating_add(u.utxo.output.amount);
-                        continue;
-                    }
-                    mature.push((u.outpoint, u.utxo));
-                }
+                    (mature, false)
+                };
 
-                let partial = PartialTx::propose(
+                let (partial, preview) = PartialTx::propose_with_fee_rate(
                     desc,
-                    &mature,
+                    &selected_pool,
                     recipient_ver,
                     recipient_hash,
                     amount_grains,
-                    fee_grains,
+                    fee_rate,
+                    fee_override,
+                    explicit_mode,
                 )
                 .map_err(|e| {
                     if pending_skipped_count > 0 {
@@ -1367,6 +1743,14 @@ fn run() -> Result<(), String> {
                         e.to_string()
                     }
                 })?;
+                if preview.change_absorbed_as_fee > 0 {
+                    eprintln!(
+                        "[warn] sub-dust change ({} grains / {SYMBOL}{} {TICKER}) was absorbed into the miner fee (total fee = {} grains)",
+                        preview.change_absorbed_as_fee,
+                        format_scruples(preview.change_absorbed_as_fee),
+                        preview.fee
+                    );
+                }
                 partial.save(&out).map_err(|e| e.to_string())?;
 
                 let selected_inputs = partial.inputs();
@@ -1381,6 +1765,18 @@ fn run() -> Result<(), String> {
                 );
                 println!("  vault:   {ms_addr}");
                 println!("  txid:    {}", hex::encode(partial.txid()));
+                println!(
+                    "  amount:  {SYMBOL}{} {TICKER} ({} grains)",
+                    format_scruples(preview.send_amount),
+                    preview.send_amount
+                );
+                println!(
+                    "  fee:     {SYMBOL}{} {TICKER} ({} grains, {} bytes, {:.2} gr/B)",
+                    format_scruples(preview.fee),
+                    preview.fee,
+                    preview.exact_bytes,
+                    preview.effective_fee_rate
+                );
                 println!("  inputs:  {}", partial.spent_inputs.len());
                 for op in &selected_inputs {
                     println!("    - {}:{}:{}", op.height, op.tx_index, op.out_index);
@@ -1400,7 +1796,8 @@ fn run() -> Result<(), String> {
                 passphrase,
                 out,
             } => {
-                let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
+                // Purely read-only on the wallet file: do not take an exclusive wallet lock so
+                // offline cosigning can run concurrently with GUI / mining / other tools.
                 let mut partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
                 let (w, _, _) = load_existing_wallet(&wallet, passphrase)?;
                 let added = partial.sign_with_wallet(&w).map_err(|e| e.to_string())?;
@@ -1417,8 +1814,10 @@ fn run() -> Result<(), String> {
                 }
             }
             MultisigAction::Finalize {
+                network,
                 input,
                 broadcast,
+                fast_fluff,
                 rpc,
                 data_dir,
                 cookie,
@@ -1428,11 +1827,12 @@ fn run() -> Result<(), String> {
                 let raw = tx.to_bytes();
                 let tx_hex = hex::encode(&raw);
                 if broadcast {
+                    let rpc = resolve_client_rpc_addr(rpc, network);
                     let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                     let res = call_rpc(
                         &rpc,
                         "submit_tx",
-                        serde_json::json!({ "tx_hex": tx_hex }),
+                        serde_json::json!({ "tx_hex": tx_hex, "fast_fluff": fast_fluff }),
                         Some(&rpc_cookie),
                     )?;
                     match PendingMultisigStore::load(&data_dir) {
@@ -1604,10 +2004,12 @@ fn run() -> Result<(), String> {
             println!("genesis_bytes:        {} bytes", raw.len());
         }
         Commands::Info {
+            network,
             rpc,
             data_dir,
             cookie,
         } => {
+            let rpc = resolve_client_rpc_addr(rpc, network);
             let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let val = call_rpc(&rpc, "info", serde_json::json!({}), Some(&rpc_cookie))?;
             let info: ChainInfo = serde_json::from_value(val).map_err(|e| e.to_string())?;
@@ -1633,8 +2035,18 @@ fn run() -> Result<(), String> {
                 info.peers
             );
             println!("banned_ips:      {}", info.ban_count);
+            if info.dsproof_count > 0 {
+                println!("dsproofs:        {} (0-conf double-spend alerts)", info.dsproof_count);
+            }
+            if info.clock_skew_warnings > 0 {
+                eprintln!(
+                    "[warn] {} peer block(s) rejected for future timestamps — check system clock / NTP sync",
+                    info.clock_skew_warnings
+                );
+            }
         }
         Commands::Mine {
+            network,
             rpc,
             data_dir,
             cookie,
@@ -1646,11 +2058,12 @@ fn run() -> Result<(), String> {
             threads,
             full_mem,
         } => {
+            let rpc = resolve_client_rpc_addr(rpc, network);
             struct ActiveMiningWallet {
                 path: PathBuf,
                 wallet: Wallet,
                 save_pass: Option<Zeroizing<String>>,
-                _lock: WalletFileLock,
+                lock: Option<WalletFileLock>,
             }
 
             let (rpc_cookie, mut current_address, mut mining_wallet): (
@@ -1658,8 +2071,9 @@ fn run() -> Result<(), String> {
                 String,
                 Option<ActiveMiningWallet>,
             ) = if let Some(addr) = to {
-                parse_address(&addr)?;
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+                let detected_net = network.or_else(|| rpc_detect_network(&rpc, &rpc_cookie));
+                parse_recipient_checked(&addr, detected_net)?;
                 (rpc_cookie, addr, None)
             } else {
                 let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
@@ -1672,9 +2086,8 @@ fn run() -> Result<(), String> {
                     let save_pass = new_wallet_passphrase(passphrase, false)?;
                     let (mut w, mnemonic) = Wallet::create_new();
                     let mnemonic = Zeroizing::new(mnemonic);
-                    let (addr, _derived) = resolve_unused_mining_address(&mut w, |h| {
-                        rpc_is_addr_used(&rpc, &rpc_cookie, h)
-                    })?;
+                    let (addr, _derived) =
+                        resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_cookie)?;
                     w.save_with_passphrase(&path, pass_str(&save_pass))
                         .map_err(|e| e.to_string())?;
                     if save_pass.is_none() {
@@ -1694,15 +2107,14 @@ fn run() -> Result<(), String> {
                             path,
                             wallet: w,
                             save_pass,
-                            _lock: wallet_lock,
+                            lock: Some(wallet_lock),
                         }),
                     )
                 } else {
                     let (mut w, _was_encrypted, save_pass) =
                         load_existing_wallet(&path, passphrase)?;
-                    let (addr, derived) = resolve_unused_mining_address(&mut w, |h| {
-                        rpc_is_addr_used(&rpc, &rpc_cookie, h)
-                    })?;
+                    let (addr, derived) =
+                        resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_cookie)?;
                     if derived {
                         w.save_with_passphrase(&path, pass_str(&save_pass))
                             .map_err(|e| e.to_string())?;
@@ -1715,13 +2127,19 @@ fn run() -> Result<(), String> {
                             path,
                             wallet: w,
                             save_pass,
-                            _lock: wallet_lock,
+                            lock: Some(wallet_lock),
                         }),
                     )
                 }
             };
             let thread_count = threads.max(1);
             if continuous {
+                // Release the wallet file lock while hashing so concurrent `scruple send` /
+                // `scruple balance` / GUI operations are not blocked; briefly re-acquire + reload
+                // only when a block is found and the payout address rotates.
+                if let Some(mw) = mining_wallet.as_mut() {
+                    mw.lock = None;
+                }
                 signals::install_stop_handlers();
                 let stop = Arc::new(AtomicBool::new(false));
                 let bridge_done = Arc::new(AtomicBool::new(false));
@@ -1755,11 +2173,18 @@ fn run() -> Result<(), String> {
                         let Some(mw) = mining_wallet.as_mut() else {
                             return Ok(None);
                         };
-                        let next_addr = rotate_mining_address_after_block(
+                        let _rotate_lock =
+                            acquire_wallet_lock_with_retry(&mw.path, Duration::from_secs(5))?;
+                        // Reload from disk so any concurrent sends/labels are preserved.
+                        if let Ok(fresh) = Wallet::load(&mw.path, pass_str(&mw.save_pass)) {
+                            mw.wallet = fresh;
+                        }
+                        let next_addr = rotate_mining_address_after_block_rpc(
                             &mut mw.wallet,
                             used_addr,
                             accepted_h,
-                            |h| rpc_is_addr_used(&rpc_cb, &cookie_cb, h),
+                            &rpc_cb,
+                            &cookie_cb,
                         )?;
                         mw.wallet
                             .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
@@ -1807,11 +2232,12 @@ fn run() -> Result<(), String> {
                                 all_mined.push(entry.clone());
                             }
                         }
-                        current_address = rotate_mining_address_after_block(
+                        current_address = rotate_mining_address_after_block_rpc(
                             &mut mw.wallet,
                             &current_address,
                             accepted_h,
-                            |h| rpc_is_addr_used(&rpc, &rpc_cookie, h),
+                            &rpc,
+                            &rpc_cookie,
                         )?;
                         mw.wallet
                             .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
@@ -1840,12 +2266,14 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::Balance {
+            network,
             rpc,
             data_dir,
             cookie,
             wallet,
             passphrase,
         } => {
+            let rpc = resolve_client_rpc_addr(rpc, network);
             let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
             let hashes: Vec<String> = w.keys.iter().map(|k| k.addr_hash_hex.clone()).collect();
@@ -1853,19 +2281,18 @@ fn run() -> Result<(), String> {
                 println!("Wallet has no addresses yet.");
                 return Ok(());
             }
-            let val = call_rpc(
-                &rpc,
-                "utxos",
-                serde_json::json!({ "addr_hashes": hashes }),
-                Some(&rpc_cookie),
-            )?;
-            let list: Vec<SpendableUtxo> =
-                serde_json::from_value(val).map_err(|e| e.to_string())?;
+            let list = rpc_fetch_utxos_chunked(&rpc, &rpc_cookie, &hashes)?;
 
-            let live_outpoints: HashSet<OutPoint> = list.iter().map(|u| u.outpoint).collect();
+            let live_utxos: std::collections::HashMap<OutPoint, scruple::types::Utxo> =
+                list.iter().map(|u| (u.outpoint, u.utxo.clone())).collect();
             let prev_pending = w.pending_spent.len();
-            w.reconcile_with_owned_outpoints(&live_outpoints);
-            if w.pending_spent.len() != prev_pending {
+            let prev_statuses = w.tx_statuses.len();
+            let prev_raw = w.pending_tx_raw.len();
+            w.reconcile_with_utxos(&live_utxos);
+            if w.pending_spent.len() != prev_pending
+                || w.tx_statuses.len() != prev_statuses
+                || w.pending_tx_raw.len() != prev_raw
+            {
                 match WalletFileLock::acquire(&wallet) {
                     Ok(_wallet_lock) => {
                         if let Err(e) = w.save_with_passphrase(&wallet, pass_str(&save_pass)) {
@@ -1928,6 +2355,7 @@ fn run() -> Result<(), String> {
             }
         }
         Commands::Send {
+            network,
             rpc,
             data_dir,
             cookie,
@@ -1936,27 +2364,14 @@ fn run() -> Result<(), String> {
             to,
             amount,
             send_max,
+            fit_max,
+            fast_fluff,
             fee_rate,
             fee,
             coins,
         } => {
+            let rpc = resolve_client_rpc_addr(rpc, network);
             let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
-            let (recipient_ver, recipient_hash) = parse_address(&to)?;
-            if send_max && amount.is_some() {
-                return Err("cannot combine --send-max with --amount".into());
-            }
-            let amount_grains = if send_max {
-                None
-            } else {
-                let raw_amt = amount
-                    .as_deref()
-                    .ok_or_else(|| "specify --amount <XSL> or --send-max".to_string())?;
-                let parsed = parse_scruples(raw_amt)?;
-                if parsed == 0 {
-                    return Err("amount must be greater than zero".into());
-                }
-                Some(parsed)
-            };
             if fee_rate < MIN_RELAY_FEE_PER_BYTE {
                 return Err(format!(
                     "--fee-rate must be >= {MIN_RELAY_FEE_PER_BYTE} grain/byte"
@@ -1976,21 +2391,35 @@ fn run() -> Result<(), String> {
             }
 
             let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+            let detected_net = network.or_else(|| rpc_detect_network(&rpc, &rpc_cookie));
+
+            // Distinguish multi-recipient batch (`--to <addr>=<XSL>`) vs single-recipient mode.
+            let is_batch_mode = to.len() > 1 || to.iter().any(|s| s.contains('='));
+            if is_batch_mode {
+                if amount.is_some() || send_max || fit_max {
+                    return Err(
+                        "multi-recipient `--to <addr>=<XSL>` cannot be combined with --amount, --send-max, or --fit-max"
+                            .into(),
+                    );
+                }
+            } else {
+                if send_max && amount.is_some() {
+                    return Err("cannot combine --send-max with --amount".into());
+                }
+                if fit_max && !send_max {
+                    return Err("--fit-max requires --send-max".into());
+                }
+            }
+
             let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
-
             let hashes: Vec<String> = w.keys.iter().map(|k| k.addr_hash_hex.clone()).collect();
-            let val = call_rpc(
-                &rpc,
-                "utxos",
-                serde_json::json!({ "addr_hashes": hashes }),
-                Some(&rpc_cookie),
-            )?;
-            let list: Vec<SpendableUtxo> =
-                serde_json::from_value(val).map_err(|e| e.to_string())?;
-            let live_outpoints: HashSet<OutPoint> = list.iter().map(|u| u.outpoint).collect();
-            w.reconcile_with_owned_outpoints(&live_outpoints);
+            let list = rpc_fetch_utxos_chunked(&rpc, &rpc_cookie, &hashes)?;
+            let live_utxos: std::collections::HashMap<OutPoint, scruple::types::Utxo> =
+                list.iter().map(|u| (u.outpoint, u.utxo.clone())).collect();
+            w.reconcile_with_utxos(&live_utxos);
 
-            let selected_utxos = if !explicit_coins.is_empty() {
+            let mut explicit_pool: Option<Vec<(OutPoint, scruple::types::Utxo)>> = None;
+            let mature: Vec<(OutPoint, scruple::types::Utxo)> = if !explicit_coins.is_empty() {
                 let mut by_op: std::collections::HashMap<OutPoint, SpendableUtxo> =
                     list.into_iter().map(|u| (u.outpoint, u)).collect();
                 let mut picked = Vec::with_capacity(explicit_coins.len());
@@ -2009,74 +2438,122 @@ fn run() -> Result<(), String> {
                     }
                     picked.push((item.outpoint, item.utxo));
                 }
+                explicit_pool = Some(picked.clone());
                 picked
             } else {
-                let mature: Vec<_> = list
-                    .into_iter()
+                list.into_iter()
                     .filter(|u| u.mature)
                     .map(|u| (u.outpoint, u.utxo))
-                    .collect();
-                let (picked, _preview) = w
-                    .select_coins_for_fee_rate(
+                    .collect()
+            };
+
+            let (tx, preview, recipient_summary, remaining_fit_utxos) = if is_batch_mode {
+                let mut recipients: Vec<(u8, Hash32, u64)> = Vec::with_capacity(to.len());
+                for spec in &to {
+                    let Some((addr_part, amt_part)) = spec.split_once('=') else {
+                        return Err(format!(
+                            "invalid batch recipient {spec:?}: expected <address>=<XSL>"
+                        ));
+                    };
+                    let (ver, hash) = parse_recipient_checked(addr_part.trim(), detected_net)?;
+                    let amt = parse_scruples(amt_part.trim())?;
+                    if amt == 0 {
+                        return Err(format!("recipient amount for {addr_part} must be > 0"));
+                    }
+                    recipients.push((ver, hash, amt));
+                }
+                let (tx, preview) = w
+                    .build_and_sign_multi_recipient_tx(
+                        &mature,
+                        explicit_pool.as_deref(),
+                        &recipients,
+                        fee_rate,
+                        fee_override,
+                        |candidate: &Hash32| rpc_is_addr_used(&rpc, &rpc_cookie, candidate),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let label = format!("batch ({} recipients)", recipients.len());
+                (tx, preview, label, 0usize)
+            } else {
+                let (recipient_ver, recipient_hash) =
+                    parse_recipient_checked(&to[0], detected_net)?;
+                let amount_grains = if send_max {
+                    None
+                } else {
+                    let raw_amt = amount
+                        .as_deref()
+                        .ok_or_else(|| "specify --amount <XSL> or --send-max".to_string())?;
+                    let parsed = parse_scruples(raw_amt)?;
+                    if parsed == 0 {
+                        return Err("amount must be greater than zero".into());
+                    }
+                    Some(parsed)
+                };
+
+                let (selected_utxos, remaining) = if let Some(picked) = explicit_pool {
+                    (picked, 0usize)
+                } else if send_max && fit_max {
+                    let (picked, _prev, rem) = w
+                        .select_max_fitting_coins(
+                            &mature,
+                            recipient_ver,
+                            recipient_hash,
+                            fee_rate,
+                            fee_override,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    (picked, rem)
+                } else {
+                    match w.select_coins_for_fee_rate(
                         &mature,
                         recipient_ver,
                         recipient_hash,
                         amount_grains,
                         fee_rate,
                         fee_override,
+                    ) {
+                        Ok((picked, _prev)) => (picked, 0usize),
+                        Err(e) if send_max && e.to_string().contains("MAX_TX") => {
+                            return Err(format!(
+                                "{e} (tip: re-run with `--send-max --fit-max` to sweep the maximum batch of UTXOs that fits in one transaction)"
+                            ));
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                };
+
+                let (tx, preview) = w
+                    .build_and_sign_tx_coin_control(
+                        &selected_utxos,
+                        recipient_ver,
+                        recipient_hash,
+                        amount_grains,
+                        fee_rate,
+                        fee_override,
+                        |candidate: &Hash32| rpc_is_addr_used(&rpc, &rpc_cookie, candidate),
                     )
                     .map_err(|e| e.to_string())?;
-                picked
+                let label = scruple::crypto::format_address(recipient_ver, &recipient_hash);
+                (tx, preview, label, remaining)
             };
 
-            let mut rpc_check_err: Option<String> = None;
-            let (tx, preview) = w
-                .build_and_sign_tx_coin_control(
-                    &selected_utxos,
-                    recipient_ver,
-                    recipient_hash,
-                    amount_grains,
-                    fee_rate,
-                    fee_override,
-                    |candidate: &Hash32| {
-                        if rpc_check_err.is_some() {
-                            return false;
-                        }
-                        match call_rpc(
-                            &rpc,
-                            "utxos",
-                            serde_json::json!({ "addr_hashes": [hex::encode(candidate)] }),
-                            Some(&rpc_cookie),
-                        ) {
-                            Ok(val) => match serde_json::from_value::<Vec<SpendableUtxo>>(val) {
-                                Ok(utxos) => !utxos.is_empty(),
-                                Err(e) => {
-                                    rpc_check_err = Some(format!(
-                                        "failed to parse utxos RPC response for change check: {e}"
-                                    ));
-                                    false
-                                }
-                            },
-                            Err(e) => {
-                                rpc_check_err = Some(e);
-                                false
-                            }
-                        }
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            if let Some(e) = rpc_check_err {
-                return Err(e);
+            if preview.change_absorbed_as_fee > 0 {
+                eprintln!(
+                    "[warn] sub-dust change ({} grains / {SYMBOL}{} {TICKER}) was absorbed into the miner fee (total fee = {} grains)",
+                    preview.change_absorbed_as_fee,
+                    format_scruples(preview.change_absorbed_as_fee),
+                    preview.fee
+                );
             }
 
             // Persist pending spend & derived change key BEFORE broadcasting so a crash
             // right after broadcast cannot lose the double-spend lock; roll back on RPC error.
             let prev_pending = w.pending_spent.clone();
+            let prev_raw = w.pending_tx_raw.clone();
             let prev_history_len = w.tx_history.len();
-            w.record_pending_tx_to(
+            w.record_pending_tx_with_label(
                 &tx,
-                recipient_ver,
-                recipient_hash,
+                recipient_summary,
                 preview.send_amount,
                 preview.fee,
             );
@@ -2088,12 +2565,13 @@ fn run() -> Result<(), String> {
             let res = match call_rpc(
                 &rpc,
                 "submit_tx",
-                serde_json::json!({ "tx_hex": hex::encode(&raw) }),
+                serde_json::json!({ "tx_hex": hex::encode(&raw), "fast_fluff": fast_fluff }),
                 Some(&rpc_cookie),
             ) {
                 Ok(r) => r,
                 Err(e) => {
                     w.pending_spent = prev_pending;
+                    w.pending_tx_raw = prev_raw;
                     w.tx_history.truncate(prev_history_len);
                     let _ = w.save_with_passphrase(&wallet, pass_str(&save_pass));
                     return Err(e);
@@ -2106,6 +2584,136 @@ fn run() -> Result<(), String> {
                 preview.input_count,
                 preview.output_count,
                 format_scruples(preview.send_amount),
+                format_scruples(preview.fee),
+                preview.fee,
+                preview.effective_fee_rate,
+            );
+            if remaining_fit_utxos > 0 {
+                println!(
+                    "  note: {remaining_fit_utxos} additional UTXO(s) remain in wallet; run `--send-max --fit-max` again after confirmation to sweep the rest."
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        }
+        Commands::BumpFee {
+            network,
+            rpc,
+            data_dir,
+            cookie,
+            wallet,
+            passphrase,
+            txid,
+            fee_rate,
+        } => {
+            let rpc = resolve_client_rpc_addr(rpc, network);
+            let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
+            if fee_rate < MIN_RELAY_FEE_PER_BYTE {
+                return Err(format!(
+                    "--fee-rate must be >= {MIN_RELAY_FEE_PER_BYTE} grain/byte"
+                ));
+            }
+            let txid_norm = txid.trim().to_ascii_lowercase();
+            let raw_txid_bytes =
+                hex::decode(&txid_norm).map_err(|e| format!("invalid --txid hex: {e}"))?;
+            let old_txid: Hash32 = raw_txid_bytes
+                .try_into()
+                .map_err(|_| "--txid must be 32 bytes (64 hex chars)".to_string())?;
+
+            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+            let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
+
+            // Locate the original unconfirmed transaction from local wallet storage or node mempool.
+            let old_raw_hex = if let Some(stored) = w.pending_tx_raw.get(&txid_norm) {
+                stored.clone()
+            } else {
+                let info = call_rpc(
+                    &rpc,
+                    "get_tx",
+                    serde_json::json!({ "txid": &txid_norm }),
+                    Some(&rpc_cookie),
+                )?;
+                let status = info.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status != "mempool" {
+                    return Err(format!(
+                        "transaction {txid_norm} is already {status}; only unconfirmed mempool transactions can be fee-bumped"
+                    ));
+                }
+                info.get("raw_hex")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "node get_tx response missing raw_hex".to_string())?
+                    .to_string()
+            };
+            let old_raw = hex::decode(&old_raw_hex)
+                .map_err(|e| format!("corrupt raw tx hex for {txid_norm}: {e}"))?;
+            let old_tx = Transaction::from_bytes(&old_raw)
+                .map_err(|e| format!("failed to decode original tx {txid_norm}: {e}"))?;
+            if old_tx.txid() != old_txid {
+                return Err("decoded transaction txid does not match --txid".into());
+            }
+
+            let hashes: Vec<String> = w.keys.iter().map(|k| k.addr_hash_hex.clone()).collect();
+            let list = rpc_fetch_utxos_chunked(&rpc, &rpc_cookie, &hashes)?;
+            let mature: Vec<(OutPoint, scruple::types::Utxo)> = list
+                .into_iter()
+                .filter(|u| u.mature)
+                .map(|u| (u.outpoint, u.utxo))
+                .collect();
+
+            let (bump, preview) = w
+                .build_fee_bump_tx(&old_tx, &mature, fee_rate, |candidate: &Hash32| {
+                    rpc_is_addr_used(&rpc, &rpc_cookie, candidate)
+                })
+                .map_err(|e| e.to_string())?;
+
+            let recipient_label = w
+                .tx_history
+                .iter()
+                .find(|e| e.txid_hex == txid_norm)
+                .map(|e| e.recipient_address.clone())
+                .unwrap_or_else(|| "rbf-bump".to_string());
+
+            let prev_pending = w.pending_spent.clone();
+            let prev_raw = w.pending_tx_raw.clone();
+            let prev_statuses = w.tx_statuses.clone();
+            let prev_history_len = w.tx_history.len();
+
+            w.record_rbf_bump(
+                old_txid,
+                &bump.tx,
+                recipient_label,
+                preview.send_amount,
+                preview.fee,
+            );
+            w.save_with_passphrase(&wallet, pass_str(&save_pass)).map_err(|e| {
+                format!("failed to persist RBF fee bump to wallet before broadcast: {e}")
+            })?;
+
+            let bump_raw = bump.to_bytes();
+            let res = match call_rpc(
+                &rpc,
+                "bump_tx",
+                serde_json::json!({ "bump_hex": hex::encode(&bump_raw) }),
+                Some(&rpc_cookie),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    w.pending_spent = prev_pending;
+                    w.pending_tx_raw = prev_raw;
+                    w.tx_statuses = prev_statuses;
+                    w.tx_history.truncate(prev_history_len);
+                    let _ = w.save_with_passphrase(&wallet, pass_str(&save_pass));
+                    return Err(e);
+                }
+            };
+
+            let strategy = if bump.shrink_proofs.is_empty() {
+                "extra-input (0 shrink proofs)"
+            } else {
+                "ownership-proven change shrink"
+            };
+            println!(
+                "Broadcasted Ownership-Proven FSS-RBF fee bump ({strategy}, {} bytes, fee {SYMBOL}{} {TICKER} / {} grains, {:.2} gr/B):",
+                bump.tx.to_bytes().len(),
                 format_scruples(preview.fee),
                 preview.fee,
                 preview.effective_fee_rate,
@@ -2296,8 +2904,14 @@ mod tests {
         .unwrap();
         match cli_addr.command {
             Commands::Multisig {
-                action: MultisigAction::Address { threshold, pubkeys },
+                action:
+                    MultisigAction::Address {
+                        network,
+                        threshold,
+                        pubkeys,
+                    },
             } => {
+                assert!(network.is_none());
                 assert_eq!(threshold, 2);
                 assert_eq!(pubkeys.len(), 2);
             }
@@ -2329,6 +2943,8 @@ mod tests {
                         threshold,
                         pubkeys,
                         amount,
+                        send_max,
+                        fee_rate,
                         fee,
                         out,
                         ..
@@ -2336,12 +2952,57 @@ mod tests {
             } => {
                 assert_eq!(threshold, 2);
                 assert_eq!(pubkeys.len(), 2);
-                assert_eq!(amount, "0.5");
-                assert_eq!(fee, "0.001");
+                assert_eq!(amount.as_deref(), Some("0.5"));
+                assert!(!send_max);
+                assert_eq!(fee_rate, MIN_RELAY_FEE_PER_BYTE);
+                assert!(fee.is_none());
                 assert_eq!(out, PathBuf::from("partial.json"));
             }
             _ => panic!("expected Multisig Propose"),
         }
+
+        // Verify bump-fee, --network testnet RPC resolution, batch send, and wallet clear-pending.
+        assert_eq!(
+            resolve_client_rpc_addr(None, Some(Network::Testnet)),
+            "127.0.0.1:28332"
+        );
+        assert_eq!(
+            resolve_client_rpc_addr(None, None),
+            "127.0.0.1:18332"
+        );
+        let cli_bump = Cli::try_parse_from([
+            "scruple",
+            "bump-fee",
+            "--network",
+            "testnet",
+            "--txid",
+            &"aa".repeat(32),
+            "--fee-rate",
+            "5",
+        ])
+        .unwrap();
+        match cli_bump.command {
+            Commands::BumpFee {
+                network,
+                txid,
+                fee_rate,
+                ..
+            } => {
+                assert_eq!(network, Some(Network::Testnet));
+                assert_eq!(txid, "aa".repeat(32));
+                assert_eq!(fee_rate, 5);
+            }
+            _ => panic!("expected BumpFee"),
+        }
+        let cli_clear =
+            Cli::try_parse_from(["scruple", "wallet", "clear-pending", "--wallet", "w1.json"])
+                .unwrap();
+        assert!(matches!(
+            cli_clear.command,
+            Commands::Wallet {
+                action: WalletAction::ClearPending { .. }
+            }
+        ));
 
         let cli_sign = Cli::try_parse_from([
             "scruple",

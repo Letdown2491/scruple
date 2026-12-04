@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
 use crate::crypto::{format_address, parse_address, Hash32};
-use crate::p2p::NodeContext;
+use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
 use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
 use crate::pow::{work_from_bits, RandomXMiner, RandomXMode, U256};
-use crate::types::{Block, OutPoint, Output, Transaction, Utxo};
+use crate::types::{Block, OutPoint, Output, Transaction, TxBump, Utxo};
 
 pub const RPC_COOKIE_FILENAME: &str = ".cookie";
 
@@ -83,6 +83,12 @@ pub struct ChainInfo {
     /// Whether the persistent transaction index (`--txindex`) is enabled.
     #[serde(default)]
     pub txindex: bool,
+    /// Number of peer headers/blocks rejected as too far in the future (non-zero indicates clock skew).
+    #[serde(default)]
+    pub clock_skew_warnings: u64,
+    /// Number of active 0-conf double-spend fraud proofs currently tracked.
+    #[serde(default)]
+    pub dsproof_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -655,12 +661,14 @@ fn err_resp(msg: impl Into<String>) -> RpcResponse {
     }
 }
 
-/// Replay the active chain (and optionally the mempool) and return every transaction
-/// touching any of the supplied address hashes.
+/// Scan the mempool and active chain **newest-to-oldest** using persisted `BlockUndo` prevouts
+/// and return paginated transactions touching any of the supplied address hashes.
 ///
-/// This is intentionally implemented as a bounded, on-demand scan so the node does not
-/// need a persistent per-address transaction index. It is ideal for local wallet UIs and
-/// small/medium chains; pruned nodes may miss history for blocks below their prune height.
+/// Compared to a genesis-forward replay, reverse scanning:
+/// - Terminates early once `offset + limit` matching transactions are collected (O(matched), not O(chain)).
+/// - Resolves spent inputs accurately on pruned nodes for all unpruned blocks via `BlockUndo`
+///   (never misreporting Sent txs spending pre-prune UTXOs as `"received"`).
+/// - Uses zero global UTXO RAM map and checks `tip_hash` consistency against mid-scan reorgs.
 fn build_address_history(
     ctx: &Arc<NodeContext>,
     addr_hashes: &[Hash32],
@@ -673,184 +681,27 @@ fn build_address_history(
     }
 
     let wanted: HashSet<Hash32> = addr_hashes.iter().copied().collect();
-    let tip = ctx.chain.lock().unwrap().height();
-    let mut outpoint_map: HashMap<OutPoint, (Hash32, u64, bool)> = HashMap::new();
-    let mut entries: Vec<AddressHistoryEntry> = Vec::new();
+    let target_len = offset.saturating_add(limit);
 
-    let mut start_h: u64 = 0;
-    loop {
-        if ctx.is_shutdown() {
-            return Err("node is shutting down".into());
-        }
-        let end_h = start_h
-            .saturating_add(ADDRESS_HISTORY_LOCK_BATCH - 1)
-            .min(tip);
-
-        // Hold the chain mutex only long enough to fetch a bounded batch of blocks, then
-        // release it before scanning/serializing transactions so P2P validation and mining
-        // are never stalled across long chain histories.
-        let batch: Vec<(u64, Block)> = {
-            let c = ctx.chain.lock().unwrap();
-            let mut blocks = Vec::with_capacity((end_h - start_h + 1) as usize);
-            for height in start_h..=end_h {
-                if let Some(block) = c.get_block_by_height(height) {
-                    blocks.push((height, block));
-                }
-            }
-            blocks
-        };
-
-        for (height, block) in batch {
-            for (tx_index, tx) in block.transactions.iter().enumerate() {
-                let coinbase = tx.is_coinbase();
-                let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
-                let mut input_total: u64 = 0;
-                let mut all_inputs_resolved = true;
-
-                for op in &tx.inputs {
-                    match outpoint_map.remove(op) {
-                        Some((addr_hash, amount, _)) => {
-                            input_total = input_total.saturating_add(amount);
-                            if wanted.contains(&addr_hash) {
-                                wallet_inputs.push(HistoryInput {
-                                    outpoint: *op,
-                                    addr_hash: hex::encode(addr_hash),
-                                    amount,
-                                });
-                            }
-                        }
-                        None => all_inputs_resolved = false,
-                    }
-                }
-
-                let mut wallet_outputs: Vec<HistoryOutput> = Vec::new();
-                let mut external_outputs: Vec<HistoryOutput> = Vec::new();
-                let mut output_total: u64 = 0;
-                for (out_index, out) in tx.outputs.iter().enumerate() {
-                    output_total = output_total.saturating_add(out.amount);
-                    let item = HistoryOutput {
-                        out_index: out_index as u32,
-                        addr_hash: hex::encode(out.addr_hash),
-                        amount: out.amount,
-                    };
-                    if wanted.contains(&out.addr_hash) {
-                        wallet_outputs.push(item);
-                    } else {
-                        external_outputs.push(item);
-                    }
-                }
-
-                let wallet_in_sum: u64 = wallet_inputs.iter().map(|i| i.amount).sum();
-                let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
-
-                let direction = if coinbase {
-                    if wallet_outputs.is_empty() {
-                        None
-                    } else {
-                        Some("mined")
-                    }
-                } else if !wallet_inputs.is_empty() {
-                    if external_outputs.is_empty() {
-                        Some("self")
-                    } else {
-                        Some("sent")
-                    }
-                } else if !wallet_outputs.is_empty() {
-                    Some("received")
-                } else {
-                    None
-                };
-
-                if let Some(direction) = direction {
-                    let amount: i64 = match direction {
-                        "mined" | "received" => {
-                            i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
-                        }
-                        _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
-                            .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-                    };
-                    let fee = if coinbase || !all_inputs_resolved {
-                        0
-                    } else {
-                        input_total.saturating_sub(output_total)
-                    };
-                    entries.push(AddressHistoryEntry {
-                        txid: hex::encode(tx.txid()),
-                        direction: direction.to_string(),
-                        amount,
-                        fee,
-                        block_height: Some(height),
-                        timestamp: Some(block.header.timestamp),
-                        confirmations: tip.saturating_sub(height).saturating_add(1),
-                        coinbase,
-                        wallet_outputs,
-                        wallet_inputs,
-                        external_outputs,
-                        raw_hex: hex::encode(tx.to_bytes()),
-                    });
-                }
-
-                // Insert outputs only after the transaction is classified. Intra-block
-                // chaining is forbidden by consensus, so this cannot hide valid spends.
-                for (out_index, out) in tx.outputs.iter().enumerate() {
-                    outpoint_map.insert(
-                        OutPoint {
-                            height,
-                            tx_index: tx_index as u32,
-                            out_index: out_index as u32,
-                        },
-                        (out.addr_hash, out.amount, coinbase),
-                    );
-                }
-            }
-        }
-
-        if end_h >= tip {
-            break;
-        }
-        start_h = end_h + 1;
-    }
-
+    // 1. Collect matching unconfirmed mempool entries first (always sorted to the top).
+    let mut mempool_entries: Vec<AddressHistoryEntry> = Vec::new();
     if include_mempool {
-        // Snapshot mempool entries and look up only the missing spent UTXOs under a short lock.
-        let (mem_entries, extra_utxos) = {
-            let c = ctx.chain.lock().unwrap();
-            let mem_entries = c.mempool_entries();
-            let mut extra: HashMap<OutPoint, Utxo> = HashMap::new();
-            for mem in &mem_entries {
-                for op in &mem.tx.inputs {
-                    if !outpoint_map.contains_key(op) && !extra.contains_key(op) {
-                        if let Some(u) = c.get_utxo(op) {
-                            extra.insert(*op, u);
-                        }
-                    }
-                }
-            }
-            (mem_entries, extra)
-        };
-        for mem in mem_entries {
+        let mem_snapshot = ctx.chain.lock().unwrap().mempool_entries();
+        for mem in mem_snapshot {
             let tx = &mem.tx;
             let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
             let mut input_total: u64 = 0;
             let mut all_inputs_resolved = true;
 
-            for op in &tx.inputs {
-                let info = outpoint_map
-                    .get(op)
-                    .map(|(h, a, _)| (*h, *a))
-                    .or_else(|| {
-                        extra_utxos
-                            .get(op)
-                            .map(|u| (u.output.addr_hash, u.output.amount))
-                    });
-                match info {
-                    Some((addr_hash, amount)) => {
-                        input_total = input_total.saturating_add(amount);
-                        if wanted.contains(&addr_hash) {
+            for (i, op) in tx.inputs.iter().enumerate() {
+                match mem.spent_utxos.get(i) {
+                    Some(u) => {
+                        input_total = input_total.saturating_add(u.output.amount);
+                        if wanted.contains(&u.output.addr_hash) {
                             wallet_inputs.push(HistoryInput {
                                 outpoint: *op,
-                                addr_hash: hex::encode(addr_hash),
-                                amount,
+                                addr_hash: hex::encode(u.output.addr_hash),
+                                amount: u.output.amount,
                             });
                         }
                     }
@@ -901,7 +752,7 @@ fn build_address_history(
                 } else {
                     input_total.saturating_sub(output_total)
                 };
-                entries.push(AddressHistoryEntry {
+                mempool_entries.push(AddressHistoryEntry {
                     txid: hex::encode(tx.txid()),
                     direction: direction.to_string(),
                     amount,
@@ -917,17 +768,180 @@ fn build_address_history(
                 });
             }
         }
+        mempool_entries.sort_by(|a, b| a.txid.cmp(&b.txid));
     }
 
-    // Newest first, with unconfirmed mempool entries at the top.
-    entries.sort_by(|a, b| match (a.block_height, b.block_height) {
-        (None, None) => b.timestamp.cmp(&a.timestamp).then_with(|| a.txid.cmp(&b.txid)),
-        (None, Some(_)) => std::cmp::Ordering::Less,
-        (Some(_), None) => std::cmp::Ordering::Greater,
-        (Some(ah), Some(bh)) => bh.cmp(&ah),
-    });
+    if mempool_entries.len() >= target_len {
+        return Ok(mempool_entries.into_iter().skip(offset).take(limit).collect());
+    }
 
-    Ok(entries.into_iter().skip(offset).take(limit).collect())
+    // 2. Scan confirmed blocks newest-to-oldest using BlockUndo prevouts, verifying tip_hash
+    // consistency across lock batches (retry up to 2 times if a reorg occurred mid-scan).
+    let mut confirmed_entries: Vec<AddressHistoryEntry> = Vec::new();
+    for _attempt in 0..3 {
+        confirmed_entries.clear();
+        let (tip, tip_hash, min_h) = {
+            let c = ctx.chain.lock().unwrap();
+            (c.height(), c.tip_hash(), c.pruned_below_height())
+        };
+
+        let mut cur_high = tip;
+        let mut tip_changed = false;
+        loop {
+            if ctx.is_shutdown() {
+                return Err("node is shutting down".into());
+            }
+            let cur_low = cur_high
+                .saturating_sub(ADDRESS_HISTORY_LOCK_BATCH - 1)
+                .max(min_h);
+
+            let batch: Option<Vec<(u64, Block, HashMap<OutPoint, Output>)>> = {
+                let c = ctx.chain.lock().unwrap();
+                if c.tip_hash() != tip_hash {
+                    None
+                } else {
+                    let mut blocks = Vec::with_capacity((cur_high - cur_low + 1) as usize);
+                    for height in (cur_low..=cur_high).rev() {
+                        if let Some(block) = c.get_block_by_height(height) {
+                            let prevouts = if block.transactions.len() > 1 {
+                                c.resolve_block_prevouts(&block)
+                            } else {
+                                HashMap::new()
+                            };
+                            blocks.push((height, block, prevouts));
+                        }
+                    }
+                    Some(blocks)
+                }
+            };
+
+            let Some(batch) = batch else {
+                tip_changed = true;
+                break;
+            };
+
+            for (height, block, prevouts) in batch {
+                for tx in block.transactions.iter().rev() {
+                    let coinbase = tx.is_coinbase();
+                    let mut wallet_inputs: Vec<HistoryInput> = Vec::new();
+                    let mut input_total: u64 = 0;
+                    let mut all_inputs_resolved = true;
+
+                    for op in &tx.inputs {
+                        match prevouts.get(op) {
+                            Some(prev) => {
+                                input_total = input_total.saturating_add(prev.amount);
+                                if wanted.contains(&prev.addr_hash) {
+                                    wallet_inputs.push(HistoryInput {
+                                        outpoint: *op,
+                                        addr_hash: hex::encode(prev.addr_hash),
+                                        amount: prev.amount,
+                                    });
+                                }
+                            }
+                            None => all_inputs_resolved = false,
+                        }
+                    }
+
+                    let mut wallet_outputs: Vec<HistoryOutput> = Vec::new();
+                    let mut external_outputs: Vec<HistoryOutput> = Vec::new();
+                    let mut output_total: u64 = 0;
+                    for (out_index, out) in tx.outputs.iter().enumerate() {
+                        output_total = output_total.saturating_add(out.amount);
+                        let item = HistoryOutput {
+                            out_index: out_index as u32,
+                            addr_hash: hex::encode(out.addr_hash),
+                            amount: out.amount,
+                        };
+                        if wanted.contains(&out.addr_hash) {
+                            wallet_outputs.push(item);
+                        } else {
+                            external_outputs.push(item);
+                        }
+                    }
+
+                    let wallet_in_sum: u64 = wallet_inputs.iter().map(|i| i.amount).sum();
+                    let wallet_out_sum: u64 = wallet_outputs.iter().map(|o| o.amount).sum();
+
+                    let direction = if coinbase {
+                        if wallet_outputs.is_empty() {
+                            None
+                        } else {
+                            Some("mined")
+                        }
+                    } else if !wallet_inputs.is_empty() {
+                        if external_outputs.is_empty() {
+                            Some("self")
+                        } else {
+                            Some("sent")
+                        }
+                    } else if !wallet_outputs.is_empty() {
+                        Some("received")
+                    } else {
+                        None
+                    };
+
+                    if let Some(direction) = direction {
+                        let amount: i64 = match direction {
+                            "mined" | "received" => {
+                                i64::try_from(wallet_out_sum).unwrap_or(i64::MAX)
+                            }
+                            _ => (wallet_out_sum as i128 - wallet_in_sum as i128)
+                                .clamp(i64::MIN as i128, i64::MAX as i128)
+                                as i64,
+                        };
+                        let fee = if coinbase || !all_inputs_resolved {
+                            0
+                        } else {
+                            input_total.saturating_sub(output_total)
+                        };
+                        let idx = mempool_entries.len() + confirmed_entries.len();
+                        let raw_hex = if idx >= offset {
+                            hex::encode(tx.to_bytes())
+                        } else {
+                            String::new()
+                        };
+                        confirmed_entries.push(AddressHistoryEntry {
+                            txid: hex::encode(tx.txid()),
+                            direction: direction.to_string(),
+                            amount,
+                            fee,
+                            block_height: Some(height),
+                            timestamp: Some(block.header.timestamp),
+                            confirmations: tip.saturating_sub(height).saturating_add(1),
+                            coinbase,
+                            wallet_outputs,
+                            wallet_inputs,
+                            external_outputs,
+                            raw_hex,
+                        });
+                        if mempool_entries.len() + confirmed_entries.len() >= target_len {
+                            break;
+                        }
+                    }
+                }
+                if mempool_entries.len() + confirmed_entries.len() >= target_len {
+                    break;
+                }
+            }
+
+            if mempool_entries.len() + confirmed_entries.len() >= target_len || cur_low <= min_h {
+                break;
+            }
+            cur_high = cur_low - 1;
+        }
+
+        if !tip_changed {
+            break;
+        }
+    }
+
+    mempool_entries.extend(confirmed_entries);
+    Ok(mempool_entries
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect())
 }
 
 fn parse_addr_hash_filter(params: &serde_json::Value) -> Result<Option<Vec<Hash32>>, String> {
@@ -1091,8 +1105,30 @@ fn dispatch_rpc(
                 block_reward: BLOCK_REWARD,
                 dust_floor: DUST_FLOOR,
                 txindex: c.txindex_enabled(),
+                clock_skew_warnings: c.clock_skew_warnings(),
+                dsproof_count: c.dsproofs().len(),
             };
             ok_resp(serde_json::to_value(info).unwrap())
+        }
+
+        "seen_addresses" => {
+            let filter = match parse_addr_hash_filter(&req.params) {
+                Ok(Some(v)) => {
+                    if v.is_empty() {
+                        return ok_resp(serde_json::json!([]));
+                    }
+                    v
+                }
+                Ok(None) => {
+                    return err_resp(
+                        "missing required 'addr_hashes' array (pass an explicit list of 64-char hex address hashes)",
+                    );
+                }
+                Err(e) => return err_resp(e),
+            };
+            let seen = ctx.chain.lock().unwrap().seen_addresses(&filter);
+            let out: Vec<String> = seen.into_iter().map(hex::encode).collect();
+            ok_resp(serde_json::to_value(out).unwrap())
         }
 
         "utxos" => {
@@ -1224,6 +1260,7 @@ fn dispatch_rpc(
                         "bytes": res.bytes,
                         "fee": res.fee,
                         "fee_per_byte": fee_per_byte,
+                        "double_spend_detected": res.in_mempool && c.has_dsproof_for_tx(&txid),
                         "inputs": inputs,
                         "outputs": outputs,
                         "raw_hex": hex::encode(raw),
@@ -1455,6 +1492,13 @@ fn dispatch_rpc(
                 Some(s) => s,
                 None => return err_resp("missing tx_hex"),
             };
+            let fast_fluff = match req.params.get("fast_fluff") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return err_resp("'fast_fluff' must be a boolean"),
+                },
+            };
             if tx_hex.len() > MAX_TX_SIZE * 2 {
                 return err_resp(format!(
                     "tx_hex exceeds MAX_TX_SIZE ({MAX_TX_SIZE} bytes)"
@@ -1474,19 +1518,92 @@ fn dispatch_rpc(
                 Ok(t) => t,
                 Err(e) => return err_resp(format!("decode tx failed: {e}")),
             };
-            let res = ctx.chain.lock().unwrap().add_to_mempool(tx.clone());
+            let (res, dsproofs) = {
+                let mut c = ctx.chain.lock().unwrap();
+                let res = c.add_to_mempool(tx.clone());
+                let dsproofs = c.take_pending_dsproofs();
+                (res, dsproofs)
+            };
+            for proof in dsproofs {
+                ctx.broadcast_dsproof(&proof, None);
+            }
             match res {
                 Ok((txid, fee)) => {
-                    // Originate transactions in Dandelion++ stem phase with embargo timer.
-                    ctx.relay_tx(&tx, true);
+                    // Originate in Dandelion++ stem phase by default, or immediate fluff for 0-conf POS.
+                    ctx.relay_tx(&tx, !fast_fluff);
                     ok_resp(serde_json::json!({
                         "txid": hex::encode(txid),
                         "fee": fee,
                         "bytes": raw.len(),
+                        "fast_fluff": fast_fluff,
                     }))
                 }
                 Err(e) => err_resp(e.to_string()),
             }
+        }
+
+        "bump_tx" => {
+            let bump_hex = match req.params.get("bump_hex").and_then(|v| v.as_str()) {
+                Some(s) => s,
+                None => return err_resp("missing bump_hex"),
+            };
+            if bump_hex.len() > MAX_TX_BUMP_LEN * 2 {
+                return err_resp(format!(
+                    "bump_hex exceeds MAX_TX_BUMP_LEN ({MAX_TX_BUMP_LEN} bytes)"
+                ));
+            }
+            let raw = match hex::decode(bump_hex) {
+                Ok(b) => b,
+                Err(e) => return err_resp(format!("bad bump hex: {e}")),
+            };
+            if raw.len() > MAX_TX_BUMP_LEN {
+                return err_resp(format!(
+                    "bump exceeds MAX_TX_BUMP_LEN ({} > {MAX_TX_BUMP_LEN})",
+                    raw.len()
+                ));
+            }
+            let bump = match TxBump::from_bytes(&raw) {
+                Ok(b) => b,
+                Err(e) => return err_resp(format!("decode TxBump failed: {e}")),
+            };
+            let tx_bytes = bump.tx.to_bytes().len();
+            let (res, dsproofs) = {
+                let mut c = ctx.chain.lock().unwrap();
+                let res = c.add_rbf_bump(bump.clone());
+                let dsproofs = c.take_pending_dsproofs();
+                (res, dsproofs)
+            };
+            for proof in dsproofs {
+                ctx.broadcast_dsproof(&proof, None);
+            }
+            match res {
+                Ok((txid, fee, replaced)) => {
+                    ctx.relay_tx_bump(&bump, &replaced, None);
+                    let replaced_hex: Vec<String> = replaced.into_iter().map(hex::encode).collect();
+                    ok_resp(serde_json::json!({
+                        "txid": hex::encode(txid),
+                        "fee": fee,
+                        "bytes": tx_bytes,
+                        "replaced_txids": replaced_hex,
+                    }))
+                }
+                Err(e) => err_resp(e.to_string()),
+            }
+        }
+
+        "dsproofs" => {
+            let proofs = ctx.chain.lock().unwrap().dsproofs();
+            let list: Vec<serde_json::Value> = proofs
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "outpoint": format!("{}:{}:{}", p.outpoint.height, p.outpoint.tx_index, p.outpoint.out_index),
+                        "original_txid": hex::encode(p.original_txid),
+                        "conflicting_txid": hex::encode(p.conflicting_tx.txid()),
+                    })
+                })
+                .collect();
+            ok_resp(serde_json::to_value(list).unwrap())
         }
 
         "mine" => {
@@ -1941,7 +2058,9 @@ where
             break;
         }
 
-        // Background tip watcher: polls `info` every `poll_interval` and checks `stop` every 100ms.
+        // Background tip & template-freshness watcher: polls `info` every `poll_interval`,
+        // checks `stop` every 100ms, and refreshes templates every 45s to pick up new mempool fees
+        // and keep block timestamps fresh during long mining rounds.
         let template_cancel = Arc::new(AtomicBool::new(false));
         let stale_flag = Arc::new(AtomicBool::new(false));
         let watcher_done = Arc::new(AtomicBool::new(false));
@@ -1954,9 +2073,15 @@ where
             let cookie_w = config.cookie.clone();
             let expected_tip = prev_hash_hex.clone();
             thread::spawn(move || {
+                let template_started = Instant::now();
+                let refresh_interval = Duration::from_secs(45);
                 let mut last_poll = Instant::now();
                 while !done_w.load(Ordering::Relaxed) {
                     if stop_w.load(Ordering::Relaxed) {
+                        cancel_w.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    if template_started.elapsed() >= refresh_interval {
                         cancel_w.store(true, Ordering::SeqCst);
                         break;
                     }
