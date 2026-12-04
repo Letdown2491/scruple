@@ -2108,7 +2108,6 @@ fn bug_repro_forged_dsproof_spoofs_double_spend_on_unrelated_victim_tx() {
 /// On dual-stack `[::]` listeners, a banned IPv4 peer reconnects inbound as `::ffff:a.b.c.d` and
 /// bypasses the ban completely (and vice versa for outbound dials).
 #[test]
-#[ignore = "BUG: IPv4-mapped IPv6 bypasses P2P IP ban enforcement on dual-stack listeners"]
 fn bug_repro_ipv4_mapped_ipv6_bypasses_ban_enforcement() {
     let params = NetworkParams::for_network(Network::Devnet);
     let magic = params.p2p_magic;
@@ -2157,7 +2156,6 @@ fn bug_repro_ipv4_mapped_ipv6_bypasses_ban_enforcement() {
 /// send a forged/empty body for a known future header H2, receive 0 misbehavior points, silently
 /// cause the honest peer's valid H2 to be dropped, and stall out-of-order chain assembly!
 #[test]
-#[ignore = "BUG: unverified out-of-order MSG_BLOCK poisons pending_blocks and silently drops honest block"]
 fn bug_repro_corrupt_out_of_order_block_poisons_pending_blocks() {
     let params = NetworkParams::for_network(Network::Devnet);
     let magic = params.p2p_magic;
@@ -2223,7 +2221,6 @@ fn bug_repro_corrupt_out_of_order_block_poisons_pending_blocks() {
 /// Devnet/Testnet/Mainnet silently accepts Bech32m addresses belonging to a DIFFERENT network
 /// (e.g., `xsl1p...` Mainnet or `txsl1p...` Testnet passed to a Devnet node).
 #[test]
-#[ignore = "BUG: RPC get_block_template and mine accept wrong-network Bech32m addresses"]
 fn bug_repro_rpc_gbt_and_mine_accept_wrong_network_bech32m_address() {
     let dir = temp_dir("bug4_wrong_net_addr");
     let params = NetworkParams::for_network(Network::Devnet);
@@ -2272,7 +2269,6 @@ fn bug_repro_rpc_gbt_and_mine_accept_wrong_network_bech32m_address() {
 /// cookie encodes to 88 base64 chars ending in `==`, appending arbitrary 4-byte-aligned trailing
 /// garbage (even non-base64 chars like `"!!!!"`) still passes HTTP Basic authentication!
 #[test]
-#[ignore = "BUG: RPC Basic Auth decode_base64 ignores trailing garbage after padding"]
 fn bug_repro_rpc_basic_auth_base64_ignores_trailing_garbage_after_padding() {
     let dir = temp_dir("bug5_b64_padding");
     let params = NetworkParams::for_network(Network::Devnet);
@@ -2310,7 +2306,6 @@ fn bug_repro_rpc_basic_auth_base64_ignores_trailing_garbage_after_padding() {
 /// banned (unlike lines 2888-2892 which DO filter banned IPs from `known_addrs`). As a result, a
 /// banned IP advertised by an unbanned peer session continues to be gossiped in `MSG_PEERS`.
 #[test]
-#[ignore = "BUG: MSG_GET_PEERS gossips banned IP when advertised by another unbanned peer session"]
 fn bug_repro_get_peers_gossips_banned_ip_from_session_advertised_addr() {
     let params = NetworkParams::for_network(Network::Devnet);
     let magic = params.p2p_magic;

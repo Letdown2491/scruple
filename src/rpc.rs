@@ -13,7 +13,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
-use crate::crypto::{format_address, parse_address, Hash32};
+use crate::crypto::{format_address, parse_address, parse_address_for_network, Hash32};
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
 use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
 use crate::pow::{work_from_bits, RandomXMiner, RandomXMode, U256};
@@ -224,23 +224,31 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
 
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    let total_chunks = clean.len() / 4;
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
         if chunk[2] == b'=' {
-            if chunk[3] != b'=' {
+            if !is_last || chunk[3] != b'=' || (b & 0x0f) != 0 {
                 return None;
             }
+            out.push((a << 2) | (b >> 4));
             break;
         }
         let c = val(chunk[2])?;
-        out.push((b << 4) | (c >> 2));
         if chunk[3] == b'=' {
+            if !is_last || (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
             break;
         }
         let d = val(chunk[3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
         out.push((c << 6) | d);
     }
     Some(out)
@@ -1423,7 +1431,8 @@ fn dispatch_rpc(
                 Some(s) => s,
                 None => return err_resp("missing address"),
             };
-            let (ver, reward_hash) = match parse_address(addr_str) {
+            let active_net = ctx.chain.lock().unwrap().params.network;
+            let (ver, reward_hash, _) = match parse_address_for_network(addr_str, active_net) {
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
@@ -1611,7 +1620,8 @@ fn dispatch_rpc(
                 Some(s) => s,
                 None => return err_resp("missing address"),
             };
-            let (ver, reward_hash) = match parse_address(addr_str) {
+            let active_net = ctx.chain.lock().unwrap().params.network;
+            let (ver, reward_hash, _) = match parse_address_for_network(addr_str, active_net) {
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
