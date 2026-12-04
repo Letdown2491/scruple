@@ -5,7 +5,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 - **Name:** Scruple · **Ticker:** `XSL` · **Symbol:** `℈` (U+2108)
 - **Base Unit:** `grains` (`1 ℈` = `1 XSL` = `100,000,000 grains`)
 - **Addresses:** `xsl1:<64-hex>` (v1 single-key SQIsign) and `xsl2:<64-hex>` (v2 native M-of-N SQIsign multisig, up to 15 keys, zero Script VM)
-- **Protocol Specification:** See [SPEC.md](./SPEC.md) for the frozen consensus rules, wire format, LWMA math, RandomX epoch rotation, and Nostr fair-launch proof.
+- **Protocol Specification:** See [SPEC.md](./SPEC.md) for the frozen consensus rules, wire format, LWMA math, RandomX epoch rotation, and deterministic genesis derivation.
 
 ---
 
@@ -29,31 +29,20 @@ cargo build --release --workspace
 ```
 
 This builds two binaries:
-- `./target/release/scruple` — headless full node, rotating-address solo miner controller, wallet CLI, and Nostr genesis verifier (zero GUI dependencies)
+- `./target/release/scruple` — headless full node, rotating-address solo miner controller, wallet CLI, and genesis inspector (zero GUI dependencies)
 - `./target/release/scruple-gui` — unified Sparrow-grade pure-Rust `eframe`/`egui` desktop wallet, embedded full node, multi-wallet manager (`--wallets` / `--open` / `--wallet`), BYOE seed wizard, coin control, QR receive, `xsl2:` multisig cosigner, and multi-threaded RandomX solo miner with per-block rotating payout addresses
 
 ---
 
-## Nostr Fair-Launch Verification & Mainnet Launch
+## Mainnet Launch & Solo Mining
 
-Scruple launches directly on mainnet with **no premine and no private early mining**. Both `scruple node` and `scruple-gui` default to `--network mainnet` (with localhost-safe `--p2p 127.0.0.1:18333` and `--rpc 127.0.0.1:18332`) and **refuse to start mainnet on the pre-launch all-zero placeholder anchor** — both `--nostr-anchor <64-hex>` and `--genesis-time <unix>` are required on mainnet (use `--network devnet` for local testing). At launch time, the founder publishes a signed Nostr announcement note containing a recent external entropy beacon (e.g., latest Bitcoin block hash). Its 32-byte Nostr `event_id` and `created_at` Unix timestamp cryptographically anchor both the **Genesis Block** (`Block 0`) and the **RandomX Epoch-0 Seed** (`Heights 1..=2111`), making it mathematically impossible to pre-mine Block 1 before the announcement.
-
-### 1. Verify the Launch Genesis Proof
-
-Anyone can independently verify the exact genesis hash and RandomX Epoch-0 seed for a Nostr announcement event ID:
+Both `scruple node` and `scruple-gui` default to `--network mainnet` (with localhost-safe `--p2p 127.0.0.1:18333` and `--rpc 127.0.0.1:18332`; use `--network testnet` or `--network devnet` for testing). Each network uses a deterministic built-in genesis block and RandomX Epoch-0 seed (`Heights 1..=2111`), which you can inspect at any time:
 
 ```bash
-./target/release/scruple genesis \
-  --network mainnet \
-  --nostr-event <64-HEX-NOSTR-EVENT-ID> \
-  --timestamp <NOSTR-CREATED-AT-UNIX-TS>
+./target/release/scruple genesis --network mainnet
 ```
 
-Check that:
-1. The Nostr event's Schnorr signature and SHA-256 `event_id` validate across multiple public Nostr relays.
-2. `genesis_hash` and `randomx_epoch0_seed` printed above match `scruple info` (and Block 1's `prev_hash == genesis_hash`).
-
-### 2. Launch a Mainnet Node & Solo Miner
+### Launch a Mainnet Node & Solo Miner
 
 ```bash
 # 1. Create a 24-word HD SQIsign wallet (prompts without echo for a passphrase)
@@ -62,14 +51,12 @@ Check that:
   --encrypt
 # -> Write down the printed 24-word recovery phrase offline!
 
-# 2. Start your mainnet node anchored to the Nostr launch event
+# 2. Start your mainnet node
 #    (--p2p defaults to 127.0.0.1:18333; pass 0.0.0.0:18333 to accept inbound P2P,
 #    and pass numeric --external-addr <PUBLIC_IP>:18333 on a VPS for peer gossip)
 ./target/release/scruple node \
   --network mainnet \
   --data-dir ./mainnet-data \
-  --nostr-anchor <64-HEX-NOSTR-EVENT-ID> \
-  --genesis-time <NOSTR-CREATED-AT-UNIX-TS> \
   --p2p 0.0.0.0:18333 \
   --rpc 127.0.0.1:18332 \
   --seed <SEED-HOST:18333> \
@@ -98,18 +85,16 @@ Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scrupl
   --network mainnet \
   --data-dir ./mainnet-data \
   --wallet ./mainnet-wallet.json \
-  --nostr-anchor <64-HEX-NOSTR-EVENT-ID> \
-  --genesis-time <NOSTR-CREATED-AT-UNIX-TS> \
   --seed <SEED-HOST:18333>
 ```
 
-`scruple-gui` embeds the full validating node in-process (`P2P`, cookie-auth `JSON-RPC`, `redb`, optional `--prune` / `--txindex` / `--rpc-cookie`) and provides eight Sparrow-grade tabs: **Overview & Miner** (live RandomX solo miner with per-block rotating payout address), **Activity** (chain-synced tx history + full Tx Detail modal), **Addresses** (even receive / odd change separation + inline labels), **Coins** (UTXO freeze/unfreeze, labels, multi-select Coin Control), **Send** (live mempool fee presets, `Send Max`, exact `TxBuildPreview`, two-step confirmation), **Receive** (fresh unused even address + QR code), **Multisig / Cosign** (`xsl2:` vault derivation & `PartialTx` sign/merge/finalize/broadcast), and **Node & Peers** (genesis anchor, recent blocks, mempool, active peers, ban list).
+`scruple-gui` embeds the full validating node in-process (`P2P`, cookie-auth `JSON-RPC`, `redb`, optional `--prune` / `--txindex` / `--rpc-cookie`) and provides eight Sparrow-grade tabs: **Overview & Miner** (live RandomX solo miner with per-block rotating payout address), **Activity** (chain-synced tx history + full Tx Detail modal), **Addresses** (even receive / odd change separation + inline labels), **Coins** (UTXO freeze/unfreeze, labels, multi-select Coin Control), **Send** (live mempool fee presets, `Send Max`, exact `TxBuildPreview`, two-step confirmation), **Receive** (fresh unused even address + QR code), **Multisig / Cosign** (`xsl2:` vault derivation & `PartialTx` sign/merge/finalize/broadcast), and **Node & Peers** (genesis info, recent blocks, mempool, active peers, ban list).
 
 ---
 
 ## Public Testnet, VPS Seed & Home-LAN Cluster
 
-Scruple ships with a dedicated public **Testnet** (`--network testnet`) isolated from Mainnet and Devnet by its own 4-byte P2P magic (`XSLT`), genesis anchor (`scruple-testnet-v1-scruple.money`), default ports (`P2P 28333`, `RPC 28332`), `coinbase_maturity = 6`, and fast-start LWMA difficulty (`initial_target_bits = 0x1f0fffff`, ~4k RandomX hashes).
+Scruple ships with a dedicated public **Testnet** (`--network testnet`) isolated from Mainnet and Devnet by its own 4-byte P2P magic (`XSLT`), genesis seed (`scruple-testnet-genesis-v1`), default ports (`P2P 28333`, `RPC 28332`), `coinbase_maturity = 6`, and fast-start LWMA difficulty (`initial_target_bits = 0x1f0fffff`, ~4k RandomX hashes).
 
 ### 1. DNS Seed Records (`scruple.money`)
 
@@ -287,7 +272,6 @@ Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` 
 
 ## Production Security Checklist
 
-- [ ] **Verify Nostr Launch Anchor:** `scruple node` and `scruple-gui` refuse to start mainnet on the all-zero placeholder anchor (`is_placeholder_anchor == true`). Always cross-check the Nostr event ID across multiple relays and verify `scruple genesis` output before starting your node.
 - [ ] **Back Up Your 24-Word Phrase Offline:** Write down your BIP-39 recovery phrase on paper/metal before receiving or mining coins; never store it in cloud notes, clipboard history, or screenshots.
 - [ ] **Encrypt Wallets at Rest:** Use `--encrypt` (or `$SCRUPLE_PASSPHRASE`, or **Encrypt Wallet** in the GUI) instead of `--passphrase` on the command line so your passphrase stays out of shell history and `ps`; your SQIsign private keys and HD master seed are protected with Argon2id + ChaCha20-Poly1305 (`0600` file permissions).
 - [ ] **Keep JSON-RPC Bound to Localhost:** Bind `--rpc 127.0.0.1:18332` (the default; never `0.0.0.0` on an untrusted network) and protect `<data-dir>/.cookie` (`0600`). Remember `.cookie` is freshly regenerated on every node restart, so external RPC clients should always read it dynamically from disk.

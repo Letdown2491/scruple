@@ -105,7 +105,7 @@ enum Commands {
     },
     /// Run a full validating node (redb storage + RandomX PoW + SQIsign + P2P + cookie-auth JSON-RPC)
     Node {
-        /// mainnet refuses to start on the all-zero placeholder anchor; use testnet or devnet for testing
+        /// Network preset (mainnet, testnet, or devnet)
         #[arg(long, default_value = "mainnet")]
         network: Network,
         #[arg(long, default_value = "./data")]
@@ -134,26 +134,14 @@ enum Commands {
         /// Maintain a persistent txid -> (height, tx_index) index in redb for `get_tx` RPC queries (mutually exclusive with --prune)
         #[arg(long, default_value_t = false)]
         txindex: bool,
-        /// Nostr fair-launch 32-byte event ID (64 hex chars) anchoring genesis & RandomX epoch-0 seed
-        #[arg(long)]
-        nostr_anchor: Option<String>,
-        /// Genesis Unix timestamp (the Nostr launch announcement `created_at`; required with --nostr-anchor on mainnet)
-        #[arg(long)]
-        genesis_time: Option<u64>,
         /// Optional extra path to write the generated RPC .cookie file (mode 0600); <data-dir>/.cookie is always written
         #[arg(long)]
         rpc_cookie: Option<PathBuf>,
     },
-    /// Inspect and verify the deterministic Nostr fair-launch Genesis block & RandomX Epoch-0 seed
+    /// Inspect the deterministic Genesis block & RandomX Epoch-0 seed for a network
     Genesis {
         #[arg(long, default_value = "mainnet")]
         network: Network,
-        /// 32-byte Nostr launch announcement event ID (64 hex chars)
-        #[arg(long, alias = "nostr-anchor")]
-        nostr_event: Option<String>,
-        /// Announcement Unix timestamp (seconds)
-        #[arg(long, alias = "genesis-time")]
-        timestamp: Option<u64>,
     },
     /// Query live chain status from a running node
     Info {
@@ -735,46 +723,6 @@ fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("failed to chmod RPC cookie {}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
-fn build_network_params(
-    network: Network,
-    nostr_anchor: Option<&str>,
-    genesis_time: Option<u64>,
-) -> Result<NetworkParams, String> {
-    if nostr_anchor.is_none() && genesis_time.is_some() {
-        return Err(
-            "--genesis-time / --timestamp requires --nostr-anchor / --nostr-event (refusing to silently override the network genesis timestamp)"
-                .into(),
-        );
-    }
-    let params = match nostr_anchor {
-        Some(anchor_hex) => {
-            // On mainnet the anchor and its announcement timestamp jointly define genesis; silently
-            // falling back to the compiled-in timestamp would fork the node off the real chain.
-            if network == Network::Mainnet && genesis_time.is_none() {
-                return Err(
-                    "--nostr-anchor / --nostr-event on mainnet requires --genesis-time / --timestamp <Nostr created_at unix ts>"
-                        .into(),
-                );
-            }
-            let ts = genesis_time.unwrap_or_else(|| NetworkParams::for_network(network).genesis_timestamp);
-            NetworkParams::with_nostr_anchor(network, anchor_hex, ts)?
-        }
-        None => NetworkParams::for_network(network),
-    };
-    Ok(params)
-}
-
-/// Refuse to run a mainnet node on the all-zero pre-launch placeholder anchor.
-fn ensure_launchable(params: &NetworkParams) -> Result<(), String> {
-    if params.is_placeholder_anchor() {
-        return Err("refusing to start mainnet on the pre-launch placeholder genesis anchor: pass \
-             --nostr-anchor <64-hex event id> --genesis-time <unix ts> from the published Nostr \
-             launch note (verify with `scruple genesis` first), or use --network testnet / --network devnet"
-            .into());
     }
     Ok(())
 }
@@ -1887,13 +1835,9 @@ fn run() -> Result<(), String> {
             no_dns_seeds,
             prune,
             txindex,
-            nostr_anchor,
-            genesis_time,
             rpc_cookie,
         } => {
-            let params =
-                build_network_params(network, nostr_anchor.as_deref(), genesis_time)?;
-            ensure_launchable(&params)?;
+            let params = NetworkParams::for_network(network);
             check_storage_flags(prune, txindex)?;
             let p2p = resolve_p2p_addr(p2p, &params);
             let rpc = resolve_rpc_addr(rpc, &params);
@@ -1911,12 +1855,11 @@ fn run() -> Result<(), String> {
             let genesis_hex = hex::encode(chain.genesis_hash());
             let tip_hex = hex::encode(chain.tip_hash());
             eprintln!(
-                "[node] started ({network:?}) height={} header_height={} tip={}.. genesis={}.. anchor={}.. prune={:?} txindex={}",
+                "[node] started ({network:?}) height={} header_height={} tip={}.. genesis={}.. prune={:?} txindex={}",
                 chain.height(),
                 chain.header_height(),
                 &tip_hex[..12],
                 &genesis_hex[..12],
-                &params.genesis_anchor_hex()[..12],
                 prune,
                 chain.txindex_enabled(),
             );
@@ -1977,24 +1920,15 @@ fn run() -> Result<(), String> {
             eprintln!("[node] shutdown signal received; saving peers and stopping...");
             ctx.shutdown();
         }
-        Commands::Genesis {
-            network,
-            nostr_event,
-            timestamp,
-        } => {
-            let params = build_network_params(network, nostr_event.as_deref(), timestamp)?;
+        Commands::Genesis { network } => {
+            let params = NetworkParams::for_network(network);
             let gen = genesis_block(&params);
             let commitment = genesis_commitment(&params);
             let gen_hash = gen.header.block_hash();
             let rx_seed = genesis_randomx_seed(&params);
             let raw = gen.to_bytes();
 
-            if params.is_placeholder_anchor() {
-                eprintln!("[warn] mainnet placeholder anchor: this is NOT the launch genesis (`scruple node` refuses to run on it)");
-            }
             println!("network:              {network:?}");
-            println!("nostr_event_anchor:   {}", params.genesis_anchor_hex());
-            println!("placeholder_anchor:   {}", params.is_placeholder_anchor());
             println!("genesis_timestamp:    {}", params.genesis_timestamp);
             println!("initial_target_bits:  0x{:08x}", params.initial_target_bits);
             println!("genesis_commitment:   {}", hex::encode(commitment));
@@ -2799,7 +2733,6 @@ mod tests {
             } => {
                 assert_eq!(network, Network::Testnet);
                 let params = NetworkParams::for_network(network);
-                assert!(ensure_launchable(&params).is_ok());
                 assert_eq!(resolve_p2p_addr(p2p, &params), "127.0.0.1:28333");
                 assert_eq!(resolve_rpc_addr(rpc, &params), "127.0.0.1:28332");
                 assert_eq!(
@@ -2838,24 +2771,10 @@ mod tests {
             _ => panic!("expected Mine"),
         }
 
-        let placeholder = build_network_params(Network::Mainnet, None, None).unwrap();
-        assert!(ensure_launchable(&placeholder).is_err());
-
-        let testnet = build_network_params(Network::Testnet, None, None).unwrap();
-        assert!(ensure_launchable(&testnet).is_ok());
-
-        let devnet = build_network_params(Network::Devnet, None, None).unwrap();
-        assert!(ensure_launchable(&devnet).is_ok());
-
-        let anchor = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        assert!(build_network_params(Network::Mainnet, Some(anchor), None).is_err());
-        // M-5: --genesis-time without --nostr-anchor must be rejected on all networks.
-        assert!(build_network_params(Network::Mainnet, None, Some(1_800_000_000)).is_err());
-        assert!(build_network_params(Network::Testnet, None, Some(1_800_000_000)).is_err());
-        assert!(build_network_params(Network::Devnet, None, Some(1_800_000_000)).is_err());
-        let mainnet =
-            build_network_params(Network::Mainnet, Some(anchor), Some(1_800_000_000)).unwrap();
-        assert!(ensure_launchable(&mainnet).is_ok());
+        assert!(Cli::try_parse_from(["scruple", "node", "--nostr-anchor", "00"]).is_err());
+        assert!(Cli::try_parse_from(["scruple", "node", "--genesis-time", "1800000000"]).is_err());
+        assert!(Cli::try_parse_from(["scruple", "genesis", "--network", "mainnet"]).is_ok());
+        assert!(Cli::try_parse_from(["scruple", "genesis", "--timestamp", "1800000000"]).is_err());
 
         assert!(check_prune(Some(0)).is_err());
         assert!(check_prune(Some(MIN_PRUNE_KEEP - 1)).is_err());

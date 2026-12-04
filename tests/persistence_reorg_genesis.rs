@@ -173,15 +173,10 @@ fn disk_persistence_pruning_restart_and_deep_undo_reorg() {
         ));
     }
 
-    // 7. Reopening persisted DB with wrong Nostr anchor MUST fail cleanly with GenesisMismatch.
-    let wrong_anchor = NetworkParams::with_nostr_anchor(
-        Network::Devnet,
-        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
-        params.genesis_timestamp,
-    )
-    .unwrap();
+    // 7. Reopening persisted DB with wrong network genesis MUST fail cleanly with GenesisMismatch.
+    let wrong_network = NetworkParams::for_network(Network::Testnet);
     assert!(matches!(
-        ChainState::open(wrong_anchor, &dir_a, &mut pow),
+        ChainState::open(wrong_network, &dir_a, &mut pow),
         Err(ChainError::Storage(StorageError::GenesisMismatch { .. }))
     ));
 
@@ -190,78 +185,55 @@ fn disk_persistence_pruning_restart_and_deep_undo_reorg() {
 }
 
 #[test]
-fn nostr_fair_launch_genesis_proof_blocks_premining() {
-    // Mainnet default is clearly marked as a placeholder until launch day.
-    assert!(NetworkParams::for_network(Network::Mainnet).is_placeholder_anchor());
-    assert!(!NetworkParams::for_network(Network::Devnet).is_placeholder_anchor());
+fn distinct_network_genesis_and_cross_network_block_rejection() {
+    let params_main = NetworkParams::for_network(Network::Mainnet);
+    let params_test = NetworkParams::for_network(Network::Testnet);
+    let params_dev = NetworkParams::for_network(Network::Devnet);
 
-    // 0x prefix is accepted cleanly and matches raw hex.
-    let ev_a = "1111111111111111111111111111111111111111111111111111111111111111";
-    let ev_b = "1111111111111111111111111111111111111111111111111111111111111110"; // 1 bit flipped!
-    let ts = 1_796_256_000u64;
+    // Each network produces distinct genesis commitments, block hashes, merkle roots, and
+    // RandomX epoch-0 seeds.
+    for (a, b) in [
+        (&params_main, &params_test),
+        (&params_test, &params_dev),
+        (&params_main, &params_dev),
+    ] {
+        assert_ne!(genesis_commitment(a), genesis_commitment(b));
+        assert_ne!(
+            genesis_block(a).header.block_hash(),
+            genesis_block(b).header.block_hash()
+        );
+        assert_ne!(
+            genesis_block(a).header.merkle_root,
+            genesis_block(b).header.merkle_root
+        );
+        assert_ne!(genesis_randomx_seed(a), genesis_randomx_seed(b));
+    }
 
-    let params_a = NetworkParams::with_nostr_anchor(Network::Devnet, &format!("0x{ev_a}"), ts)
-        .expect("0x-prefixed hex");
-    let params_a_plain = NetworkParams::with_nostr_anchor(Network::Devnet, ev_a, ts).unwrap();
-    assert_eq!(params_a, params_a_plain);
-
-    let params_b = NetworkParams::with_nostr_anchor(Network::Devnet, ev_b, ts).unwrap();
-    let params_ts = NetworkParams::with_nostr_anchor(Network::Devnet, ev_a, ts + 1).unwrap();
-    let params_ann =
-        NetworkParams::with_announcement(Network::Mainnet, "Scruple Fair Launch #1", ts);
-    assert!(!params_ann.is_placeholder_anchor());
-
-    // Flipping a single bit of the Nostr event ID or timestamp changes:
-    // 1. genesis_commitment
-    // 2. genesis block hash & merkle root
-    // 3. RandomX epoch-0 seed!
-    assert_ne!(genesis_commitment(&params_a), genesis_commitment(&params_b));
-    assert_ne!(
-        genesis_block(&params_a).header.block_hash(),
-        genesis_block(&params_b).header.block_hash()
-    );
-    assert_ne!(
-        genesis_block(&params_a).header.merkle_root,
-        genesis_block(&params_b).header.merkle_root
-    );
-    assert_ne!(
-        genesis_randomx_seed(&params_a),
-        genesis_randomx_seed(&params_b)
-    );
-    assert_ne!(
-        genesis_block(&params_a).header.block_hash(),
-        genesis_block(&params_ts).header.block_hash()
-    );
-    assert_ne!(
-        genesis_randomx_seed(&params_a),
-        genesis_randomx_seed(&params_ts)
-    );
-
-    // Pre-mined Block 1 against anchor A must be rejected by a node anchored to anchor B.
+    // Block 1 mined on Devnet must be rejected by a Testnet node.
     let mut pow = RandomXEngine::new();
-    let mut chain_a = ChainState::new_in_memory(params_a);
-    let (block1_a, h1, _) = chain_a.mine_one_block([0x33; 32], &mut pow).unwrap();
+    let mut chain_dev = ChainState::new_in_memory(params_dev);
+    let (block1_dev, h1, _) = chain_dev.mine_one_block([0x33; 32], &mut pow).unwrap();
     assert_eq!(h1, 1);
 
-    let mut chain_b = ChainState::new_in_memory(params_b);
+    let mut chain_test = ChainState::new_in_memory(params_test);
     assert!(matches!(
-        chain_b.add_block(block1_a.clone(), &mut pow),
+        chain_test.add_block(block1_dev.clone(), &mut pow),
         Err(ChainError::UnknownParent)
     ));
 
-    // Even if an attacker mutates prev_hash to match anchor B's genesis hash without re-mining
-    // under anchor B's RandomX epoch-0 seed, PoW fails cleanly (InvalidPow)!
-    let mut forged = block1_a;
-    forged.header.prev_hash = genesis_block(&params_b).header.block_hash();
-    // Keep retrying a couple nonces only if by astronomical 1/16 chance devnet hash happened to pass.
+    // Even if an attacker mutates prev_hash & target_bits to match Testnet without re-mining
+    // under Testnet's RandomX epoch-0 seed, PoW fails cleanly (InvalidPow)!
+    let mut forged = block1_dev;
+    forged.header.prev_hash = genesis_block(&params_test).header.block_hash();
+    forged.header.target_bits = params_test.initial_target_bits;
     if pow
-        .verify_header(genesis_randomx_seed(&params_b), &forged.header)
+        .verify_header(genesis_randomx_seed(&params_test), &forged.header)
         .unwrap()
     {
         forged.header.nonce = forged.header.nonce.wrapping_add(1);
     }
     assert!(matches!(
-        chain_b.add_block(forged, &mut pow),
+        chain_test.add_block(forged, &mut pow),
         Err(ChainError::InvalidPow)
     ));
 }

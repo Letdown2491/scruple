@@ -1302,12 +1302,7 @@ mod tests {
     #[test]
     fn storage_genesis_init_and_mismatch_detection() {
         let p1 = NetworkParams::for_network(Network::Devnet);
-        let p2 = NetworkParams::with_nostr_anchor(
-            Network::Devnet,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            p1.genesis_timestamp,
-        )
-        .unwrap();
+        let p2 = NetworkParams::for_network(Network::Testnet);
         let gen1 = genesis_block(&p1);
         let gen2 = genesis_block(&p2);
 
@@ -1320,7 +1315,7 @@ mod tests {
         let meta2 = store.ensure_initialized(&gen1).unwrap();
         assert_eq!(meta, meta2);
 
-        // Re-initializing with a different Nostr-anchored genesis fails cleanly.
+        // Re-initializing with a different network's genesis fails cleanly.
         assert!(matches!(
             store.ensure_initialized(&gen2),
             Err(StorageError::GenesisMismatch { .. })

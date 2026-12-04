@@ -63,7 +63,7 @@ const MUTED: Color32 = Color32::from_rgb(150, 150, 158);
     about = "Scruple (XSL / ℈) — Sparrow-grade desktop wallet, embedded full node, and solo miner"
 )]
 struct Args {
-    /// mainnet refuses to start on the all-zero placeholder anchor; use testnet or devnet for testing
+    /// Network preset (mainnet, testnet, or devnet)
     #[arg(long, default_value = "mainnet")]
     network: Network,
     /// Node data directory (redb chainstate, peers.json, .cookie, and default wallets/ dir)
@@ -105,12 +105,6 @@ struct Args {
     /// Maintain a persistent txid -> (height, tx_index) index in redb for `get_tx` RPC queries (mutually exclusive with --prune)
     #[arg(long, default_value_t = false)]
     txindex: bool,
-    /// Nostr fair-launch 32-byte event ID (64 hex chars) anchoring genesis & RandomX epoch-0 seed
-    #[arg(long)]
-    nostr_anchor: Option<String>,
-    /// Genesis Unix timestamp (required with --nostr-anchor on mainnet)
-    #[arg(long)]
-    genesis_time: Option<u64>,
     /// Optional extra path to mirror the generated RPC .cookie file (mode 0600); <data-dir>/.cookie is always written
     #[arg(long)]
     rpc_cookie: Option<PathBuf>,
@@ -397,8 +391,6 @@ impl AddrFilter {
 #[derive(Clone)]
 struct StaticChainInfo {
     genesis_hash: String,
-    anchor_hex: String,
-    is_placeholder_anchor: bool,
     genesis_ts: u64,
     epoch0_seed: String,
     prune_keep: Option<u64>,
@@ -592,8 +584,6 @@ impl ScrupleApp {
             let c = ctx.chain.lock().unwrap();
             StaticChainInfo {
                 genesis_hash: hex::encode(c.genesis_hash()),
-                anchor_hex: c.params.genesis_anchor_hex(),
-                is_placeholder_anchor: c.params.is_placeholder_anchor(),
                 genesis_ts: c.params.genesis_timestamp,
                 epoch0_seed: hex::encode(genesis_randomx_seed(&c.params)),
                 prune_keep: c.prune_keep_blocks(),
@@ -3632,11 +3622,11 @@ impl ScrupleApp {
         egui::ScrollArea::vertical()
             .id_salt("node_tab_scroll")
             .show(ui, |ui| {
-                // 1. NODE, STORAGE & NOSTR GENESIS ANCHOR
+                // 1. NODE, STORAGE & GENESIS
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new("NODE, STORAGE & NOSTR FAIR-LAUNCH GENESIS")
+                        RichText::new("NODE, STORAGE & GENESIS")
                             .small()
                             .strong()
                             .color(MUTED),
@@ -3662,15 +3652,6 @@ impl ScrupleApp {
                                 if ui.small_button("Copy").clicked() {
                                     ui.ctx().copy_text(self.static_info.genesis_hash.clone());
                                     self.set_ok("Genesis hash copied.");
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label("Nostr Anchor:");
-                            ui.horizontal(|ui| {
-                                ui.monospace(&self.static_info.anchor_hex);
-                                if self.static_info.is_placeholder_anchor {
-                                    badge(ui, "PLACEHOLDER", YELLOW);
                                 }
                             });
                             ui.end_row();
@@ -4874,41 +4855,6 @@ impl eframe::App for ScrupleApp {
 
 // ---------------------------------------------------------------- launch & CLI helpers
 
-fn build_params(args: &Args) -> Result<NetworkParams, String> {
-    if args.nostr_anchor.is_none() && args.genesis_time.is_some() {
-        return Err(
-            "--genesis-time requires --nostr-anchor (refusing to silently override the network genesis timestamp)"
-                .into(),
-        );
-    }
-    let params = match &args.nostr_anchor {
-        Some(anchor) => {
-            if args.network == Network::Mainnet && args.genesis_time.is_none() {
-                return Err(
-                    "--nostr-anchor on mainnet requires --genesis-time <Nostr created_at unix ts>"
-                        .into(),
-                );
-            }
-            let ts = args
-                .genesis_time
-                .unwrap_or_else(|| NetworkParams::for_network(args.network).genesis_timestamp);
-            NetworkParams::with_nostr_anchor(args.network, anchor, ts)?
-        }
-        None => NetworkParams::for_network(args.network),
-    };
-    Ok(params)
-}
-
-fn ensure_launchable(params: &NetworkParams) -> Result<(), String> {
-    if params.is_placeholder_anchor() {
-        return Err("refusing to start mainnet on the pre-launch placeholder genesis anchor: pass \
-             --nostr-anchor <64-hex event id> --genesis-time <unix ts> from the published Nostr \
-             launch note (verify with `scruple genesis` first), or use --network testnet / --network devnet"
-            .into());
-    }
-    Ok(())
-}
-
 fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams) -> String {
     arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_p2p_port))
 }
@@ -4975,8 +4921,7 @@ fn parse_tab(tab_str: &str) -> Tab {
 
 fn run_gui() -> Result<(), String> {
     let args = Args::parse();
-    let params = build_params(&args)?;
-    ensure_launchable(&params)?;
+    let params = NetworkParams::for_network(args.network);
     check_storage_flags(args.prune, args.txindex)?;
     let p2p_addr = resolve_p2p_addr(args.p2p, &params);
     let rpc_addr = resolve_rpc_addr(args.rpc, &params);
@@ -5170,8 +5115,7 @@ mod tests {
         assert!(args.wallets.is_none());
         assert!(args.open.is_none());
         assert!(args.rpc_cookie.is_none());
-        let params = build_params(&args).unwrap();
-        assert!(ensure_launchable(&params).is_err());
+        let params = NetworkParams::for_network(args.network);
         assert_eq!(resolve_p2p_addr(args.p2p, &params), "127.0.0.1:18333");
         assert_eq!(resolve_rpc_addr(args.rpc, &params), "127.0.0.1:18332");
         assert!(check_prune(Some(10)).is_err());
@@ -5206,8 +5150,7 @@ mod tests {
         assert_eq!(args_multi.rpc_cookie, Some(PathBuf::from("./extra.cookie")));
         assert!(args_multi.txindex);
         assert!(args_multi.no_dns_seeds);
-        let test_params = build_params(&args_multi).unwrap();
-        assert!(ensure_launchable(&test_params).is_ok());
+        let test_params = NetworkParams::for_network(args_multi.network);
         assert_eq!(
             resolve_p2p_addr(args_multi.p2p, &test_params),
             "127.0.0.1:28333"
@@ -5222,15 +5165,8 @@ mod tests {
             3
         );
 
-        let args_bad_ts = Args::try_parse_from([
-            "scruple-gui",
-            "--network",
-            "testnet",
-            "--genesis-time",
-            "1800000000",
-        ])
-        .unwrap();
-        assert!(build_params(&args_bad_ts).is_err());
+        assert!(Args::try_parse_from(["scruple-gui", "--nostr-anchor", "00"]).is_err());
+        assert!(Args::try_parse_from(["scruple-gui", "--genesis-time", "1800000000"]).is_err());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use scruple::p2p::{
 };
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, DEVNET_P2P_MAGIC, P2P_MAGIC,
-    TESTNET_GENESIS_ANCHOR, TESTNET_P2P_MAGIC,
+    TESTNET_P2P_MAGIC,
 };
 use scruple::pow::genesis_randomx_seed;
 use scruple::rpc::{
@@ -109,12 +109,7 @@ fn detect_local_non_loopback_ipv4() -> Option<Ipv4Addr> {
 fn cross_network_isolation_testnet_devnet_mainnet() {
     let testnet_params = NetworkParams::for_network(Network::Testnet);
     let devnet_params = NetworkParams::for_network(Network::Devnet);
-    let mainnet_params = NetworkParams::with_nostr_anchor(
-        Network::Mainnet,
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        1_800_000_000,
-    )
-    .unwrap();
+    let mainnet_params = NetworkParams::for_network(Network::Mainnet);
 
     assert_eq!(testnet_params.p2p_magic, *b"XSLT");
     assert_eq!(testnet_params.p2p_magic, TESTNET_P2P_MAGIC);
@@ -749,7 +744,7 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Testnet CLI default ports (28333/28332), genesis verification, & M-5 guard
+// 6. Testnet CLI default ports (28333/28332) & genesis inspection
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -759,7 +754,6 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
     let expected_gen = genesis_block(&params);
     let expected_gen_hash = hex::encode(expected_gen.header.block_hash());
     let expected_rx_seed = hex::encode(genesis_randomx_seed(&params));
-    let expected_anchor = hex::encode(TESTNET_GENESIS_ANCHOR);
 
     // 6a. `scruple genesis --network testnet` outputs exact Testnet genesis & RandomX seed.
     let gen_out = Command::new(bin)
@@ -773,27 +767,23 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
     );
     let gen_stdout = String::from_utf8_lossy(&gen_out.stdout);
     assert!(gen_stdout.contains("network:              Testnet"), "{gen_stdout}");
-    assert!(gen_stdout.contains(&expected_anchor), "{gen_stdout}");
-    assert!(gen_stdout.contains("placeholder_anchor:   false"), "{gen_stdout}");
     assert!(gen_stdout.contains("initial_target_bits:  0x1f0fffff"), "{gen_stdout}");
     assert!(gen_stdout.contains(&expected_gen_hash), "{gen_stdout}");
     assert!(gen_stdout.contains(&expected_rx_seed), "{gen_stdout}");
 
-    // 6b. M-5 guard: `--genesis-time` without `--nostr-anchor` is rejected by CLI.
-    let bad_ts = Command::new(bin)
-        .args([
-            "genesis",
-            "--network",
-            "testnet",
-            "--timestamp",
-            "1800000000",
-        ])
+    // 6b. `scruple genesis --network mainnet` succeeds directly with deterministic mainnet genesis.
+    let main_gen_out = Command::new(bin)
+        .args(["genesis", "--network", "mainnet"])
         .output()
-        .expect("run scruple genesis --timestamp without anchor");
+        .expect("run scruple genesis --network mainnet");
     assert!(
-        !bad_ts.status.success(),
-        "scruple genesis --timestamp without --nostr-event must fail"
+        main_gen_out.status.success(),
+        "scruple genesis --network mainnet failed: {}",
+        String::from_utf8_lossy(&main_gen_out.stderr)
     );
+    let main_stdout = String::from_utf8_lossy(&main_gen_out.stdout);
+    assert!(main_stdout.contains("network:              Mainnet"), "{main_stdout}");
+    assert!(main_stdout.contains("initial_target_bits:  0x1e0fffff"), "{main_stdout}");
 
     // 6c. Live `scruple node --network testnet` WITHOUT `--p2p` or `--rpc` binds default
     //     ports 28333 (P2P, magic XSLT) and 28332 (RPC), serves Testnet genesis, and writes

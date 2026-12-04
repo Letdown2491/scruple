@@ -60,9 +60,8 @@ H(domain, data) = BLAKE3(domain || data)
 | `scruple-merkle-node` | `left_32 \|\| right_32` (64 B) | Binary Merkle tree internal node |
 | `scruple-block-root-v1` | `tx_root_32 \|\| wt_root_32` (64 B) | Dual Merkle root committed in block header |
 | `scruple-header-v1` | `header_bytes` (85 B) | Canonical 32-byte block hash / identifier |
-| `scruple-genesis-anchor-v1` | `genesis_seed \|\| genesis_anchor (32 B) \|\| genesis_timestamp (u64_le)` | Genesis block `prev_hash` commitment |
-| `scruple-rx-genesis` | `genesis_seed \|\| genesis_anchor (32 B) \|\| genesis_timestamp (u64_le)` | RandomX Epoch-0 seed hash |
-| `scruple-nostr-announcement-v1` | UTF-8 announcement string | Optional string-to-anchor mapping (`with_announcement`) |
+| `scruple-genesis-v1` | `genesis_seed \|\| genesis_timestamp (u64_le)` | Genesis block `prev_hash` commitment & burn output |
+| `scruple-rx-genesis` | `genesis_seed \|\| genesis_timestamp (u64_le)` | RandomX Epoch-0 seed hash |
 | `scruple-hd-v1` | `master_seed (64 B) \|\| index (u32_le)` | Deterministic HD child seed derivation (wallet standard) |
 | `scruple-rbf-shrink-v1` | `old_txid (32 B) \|\| new_txid (32 B)` | Non-consensus Ownership-Proven FSS-RBF change-shrink proof (`MSG_TX_BUMP`) |
 
@@ -352,34 +351,23 @@ All arithmetic is exact unsigned integer math (`u64` / `U256`) with zero floatin
 
 ---
 
-## 7. Nostr Fair-Launch Genesis Proof
+## 7. Deterministic Genesis Block & Epoch-0 Seed
 
-Scruple launches directly to mainnet with **no premine, no ICO, and no private early mining**. To make fair launch cryptographically verifiable by anyone on Earth, the Genesis block and RandomX Epoch-0 seed both commit to a public, signed **Nostr Event ID** published at launch time.
+Each network (`mainnet`, `testnet`, `devnet`) derives a deterministic, hardcoded Genesis Block (`Height 0`) and RandomX Epoch-0 Seed (`Heights 1..=2111`) directly from its network seed and genesis timestamp with zero external dependencies.
 
-### 7.1 Why a Nostr Event ID Prevents Pre-Mining
+### 7.1 Genesis Commitment & Epoch-0 Seed Derivation
 
-A Nostr event ID (`event_id`) is the 32-byte SHA-256 hash of `[0, pubkey, created_at, kind, tags, content]`, signed with the author's Schnorr key and broadcast across independent public Nostr relays (which timestamp and archive it).
-
-1. **Before announcement:** Nobody knows the exact 32-byte `event_id` (especially when the announcement note also cites a fresh external entropy beacon such as the latest Bitcoin block hash published minutes earlier).
-2. **At launch:** The launch note is published to Nostr relays, fixing `(event_id_hex, genesis_timestamp)`.
-3. **Cryptographic binding:**
-   - The **Genesis Block (Height 0)** commits to `event_id` (and `genesis_timestamp`), fixing `genesis_block_hash` (which is Block 1's `prev_hash`).
-   - The **RandomX Epoch-0 Seed** (`genesis_randomx_seed`) commits to `event_id`, fixing the entire RandomX VM program key for Heights `1..=2111`.
-4. **Impossible to pre-mine:** Any miner attempting to mine Block 1 before the Nostr announcement cannot know either `Block1.prev_hash` (`genesis_block_hash`) or the RandomX Epoch-0 key (`genesis_randomx_seed`). Any block mined against a different or placeholder anchor fails both parent lookup and RandomX verification.
-
-### 7.2 Exact Genesis Commitment & Epoch-0 Seed Derivation
-
-Let `genesis_seed` be the network seed (`"scruple-mainnet-genesis-v1"` for Mainnet, `"scruple-testnet-genesis-v1"` for Testnet, `"scruple-devnet-genesis-v1"` for Devnet), `genesis_anchor` be the 32-byte genesis anchor (the published Nostr event ID on Mainnet, `"scruple-testnet-v1-scruple.money"` on Testnet, `"scruple-devnet-nostr-anchor-v1!!"` on Devnet), and `genesis_timestamp` be the `u64` Unix timestamp (little-endian; default `1796256000` on Testnet/Devnet):
+Let `genesis_seed` be the ASCII network seed (`"scruple-mainnet-genesis-v1"` for Mainnet, `"scruple-testnet-genesis-v1"` for Testnet, `"scruple-devnet-genesis-v1"` for Devnet) and `genesis_timestamp` be the `u64` Unix timestamp (little-endian; `1796256000`):
 
 ```text
-anchor_preimage      = genesis_seed || genesis_anchor (32 B) || genesis_timestamp (u64_le)
+genesis_preimage     = genesis_seed || genesis_timestamp (u64_le)
 
-genesis_commitment   = BLAKE3("scruple-genesis-anchor-v1" || anchor_preimage)
-genesis_randomx_seed = BLAKE3("scruple-rx-genesis"        || anchor_preimage)
+genesis_commitment   = BLAKE3("scruple-genesis-v1" || genesis_preimage)
+genesis_randomx_seed = BLAKE3("scruple-rx-genesis" || genesis_preimage)
 ```
 
 The deterministic **Genesis Block (Height 0)** is constructed as:
-- `transactions = [Transaction::new_coinbase(height=0, reward_addr=genesis_anchor, amount=100_000_000)]` (unspendable burn output; never inserted into the active UTXO set)
+- `transactions = [Transaction::new_coinbase(height=0, reward_addr=genesis_commitment, amount=100_000_000)]` (unspendable burn output; never inserted into the active UTXO set)
 - `header.version = 1`
 - `header.prev_hash = genesis_commitment`
 - `header.merkle_root = Block::compute_merkle_root(&transactions)`
@@ -388,20 +376,15 @@ The deterministic **Genesis Block (Height 0)** is constructed as:
 - `header.nonce = 0`
 - `genesis_hash = header.block_hash() = BLAKE3("scruple-header-v1" || header[0..85])`
 
-### 7.3 Public Verification Procedure
+### 7.2 Inspecting the Genesis Block
 
-Any user can independently verify fair launch in under 10 seconds:
+Run the deterministic genesis inspector locally for any network:
 
-1. Fetch the launch announcement note from multiple independent Nostr relays and verify:
-   - The Schnorr signature over `event_id` is valid.
-   - `event_id == sha256(canonical_nostr_serialization)`.
-   - The note's `created_at` timestamp (and any embedded recent Bitcoin block hash in the note content) proves the event could not have been created earlier.
-2. Run the deterministic genesis inspector locally:
-   ```bash
-   scruple genesis --network mainnet --nostr-event <64-hex-event-id> --timestamp <unix-ts>
-   ```
-3. Confirm that the printed `genesis_hash` and `randomx_epoch0_seed` match the running mainnet node (`scruple info`) bit-for-bit.
-4. Confirm that Block 1's `prev_hash == genesis_hash`, Block 1's `timestamp > genesis_timestamp`, and Block 1 passes RandomX verification under `randomx_epoch0_seed`.
+```bash
+scruple genesis --network mainnet
+```
+
+Confirm that the printed `genesis_hash` and `randomx_epoch0_seed` match the running node (`scruple info`) bit-for-bit.
 
 ---
 

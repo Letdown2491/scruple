@@ -162,23 +162,18 @@ pub fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-/// Cryptographic commitment to the network seed, 32-byte Nostr fair-launch anchor, and genesis timestamp.
+/// Cryptographic commitment to the network genesis seed and genesis timestamp.
 pub fn genesis_commitment(params: &NetworkParams) -> Hash32 {
-    let mut data = Vec::with_capacity(params.genesis_seed.len() + 32 + 8);
+    let mut data = Vec::with_capacity(params.genesis_seed.len() + 8);
     data.extend_from_slice(params.genesis_seed);
-    data.extend_from_slice(&params.genesis_anchor);
     data.extend_from_slice(&params.genesis_timestamp.to_le_bytes());
-    blake3_domain(b"scruple-genesis-anchor-v1", &data)
+    blake3_domain(b"scruple-genesis-v1", &data)
 }
 
 /// Deterministic genesis block (height 0, unspendable burn output, no PoW required).
-///
-/// Cryptographically commits to `params.genesis_anchor` (Nostr event ID) in both
-/// `header.prev_hash` (`genesis_commitment`) and the height-0 unspendable coinbase output
-/// (`params.genesis_anchor`), proving Block 1 was mined strictly after the Nostr announcement.
 pub fn genesis_block(params: &NetworkParams) -> Block {
     let commitment = genesis_commitment(params);
-    let coinbase = Transaction::new_coinbase(0, params.genesis_anchor, BLOCK_REWARD);
+    let coinbase = Transaction::new_coinbase(0, commitment, BLOCK_REWARD);
     let txs = vec![coinbase];
     let merkle_root = Block::compute_merkle_root(&txs);
     let header = BlockHeader {
@@ -2890,34 +2885,29 @@ mod tests {
     }
 
     #[test]
-    fn nostr_genesis_anchor_prevents_premine() {
-        let p1 = NetworkParams::with_nostr_anchor(
-            Network::Devnet,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            1_796_256_000,
-        )
-        .unwrap();
-        let p2 = NetworkParams::with_nostr_anchor(
-            Network::Devnet,
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            1_796_256_000,
-        )
-        .unwrap();
+    fn distinct_networks_have_distinct_genesis_and_reject_cross_network_blocks() {
+        let p_main = NetworkParams::for_network(Network::Mainnet);
+        let p_test = NetworkParams::for_network(Network::Testnet);
+        let p_dev = NetworkParams::for_network(Network::Devnet);
 
-        let g1 = genesis_block(&p1);
-        let g2 = genesis_block(&p2);
-        assert_ne!(g1.header.block_hash(), g2.header.block_hash());
-        assert_ne!(genesis_randomx_seed(&p1), genesis_randomx_seed(&p2));
+        let g_main = genesis_block(&p_main);
+        let g_test = genesis_block(&p_test);
+        let g_dev = genesis_block(&p_dev);
+        assert_ne!(g_main.header.block_hash(), g_test.header.block_hash());
+        assert_ne!(g_test.header.block_hash(), g_dev.header.block_hash());
+        assert_ne!(g_main.header.block_hash(), g_dev.header.block_hash());
+        assert_ne!(genesis_randomx_seed(&p_main), genesis_randomx_seed(&p_test));
+        assert_ne!(genesis_randomx_seed(&p_test), genesis_randomx_seed(&p_dev));
 
         let mut pow = RandomXEngine::new();
-        let mut chain1 = ChainState::new_in_memory(p1);
-        let (block1, h1, _) = chain1.mine_one_block([0x11; 32], &mut pow).unwrap();
+        let mut chain_dev = ChainState::new_in_memory(p_dev);
+        let (block1, h1, _) = chain_dev.mine_one_block([0x11; 32], &mut pow).unwrap();
         assert_eq!(h1, 1);
 
-        // Pre-mined block against anchor p1 must be rejected by node anchored to p2.
-        let mut chain2 = ChainState::new_in_memory(p2);
+        // Block mined on devnet must be rejected by testnet.
+        let mut chain_test = ChainState::new_in_memory(p_test);
         assert!(matches!(
-            chain2.add_block(block1, &mut pow),
+            chain_test.add_block(block1, &mut pow),
             Err(ChainError::UnknownParent)
         ));
     }
@@ -2973,13 +2963,8 @@ mod tests {
             assert_eq!(chain.recent_blocks(10).len(), 3); // blocks 6, 5, 4
         }
 
-        // Opening the same data dir with a DIFFERENT Nostr anchor must fail cleanly.
-        let wrong_params = NetworkParams::with_nostr_anchor(
-            Network::Devnet,
-            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            params.genesis_timestamp,
-        )
-        .unwrap();
+        // Opening the same data dir with a DIFFERENT network genesis must fail cleanly.
+        let wrong_params = NetworkParams::for_network(Network::Testnet);
         assert!(matches!(
             ChainState::open(wrong_params, &dir, &mut pow),
             Err(ChainError::Storage(StorageError::GenesisMismatch { .. }))

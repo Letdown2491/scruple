@@ -279,15 +279,10 @@ pub fn randomx_seed_height(height: u64) -> Option<u64> {
     }
 }
 
-/// Epoch-0 RandomX seed key, cryptographically anchored to the network seed,
-/// the Nostr fair-launch `genesis_anchor` (32-byte event ID), and `genesis_timestamp`.
-///
-/// Changing the Nostr announcement event ID changes this seed completely, making it
-/// impossible to pre-mine Block 1 before the founder publishes the launch event.
+/// Epoch-0 RandomX seed key, derived from the network genesis seed and genesis timestamp.
 pub fn genesis_randomx_seed(params: &NetworkParams) -> Hash32 {
-    let mut data = Vec::with_capacity(params.genesis_seed.len() + 32 + 8);
+    let mut data = Vec::with_capacity(params.genesis_seed.len() + 8);
     data.extend_from_slice(params.genesis_seed);
-    data.extend_from_slice(&params.genesis_anchor);
     data.extend_from_slice(&params.genesis_timestamp.to_le_bytes());
     blake3_domain(b"scruple-rx-genesis", &data)
 }
@@ -837,27 +832,20 @@ mod tests {
     }
 
     #[test]
-    fn nostr_anchor_changes_genesis_randomx_seed() {
-        let p1 = NetworkParams::with_nostr_anchor(
-            Network::Mainnet,
-            "1111111111111111111111111111111111111111111111111111111111111111",
-            1_800_000_000,
-        )
-        .unwrap();
-        let p2 = NetworkParams::with_nostr_anchor(
-            Network::Mainnet,
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            1_800_000_000,
-        )
-        .unwrap();
-        let p3 = NetworkParams::with_nostr_anchor(
-            Network::Mainnet,
-            "1111111111111111111111111111111111111111111111111111111111111111",
-            1_800_000_001,
-        )
-        .unwrap();
-        assert_ne!(genesis_randomx_seed(&p1), genesis_randomx_seed(&p2));
-        assert_ne!(genesis_randomx_seed(&p1), genesis_randomx_seed(&p3));
+    fn distinct_networks_have_distinct_genesis_randomx_seeds() {
+        let p_main = NetworkParams::for_network(Network::Mainnet);
+        let p_test = NetworkParams::for_network(Network::Testnet);
+        let p_dev = NetworkParams::for_network(Network::Devnet);
+        let mut p_main_ts = p_main;
+        p_main_ts.genesis_timestamp += 1;
+
+        assert_ne!(genesis_randomx_seed(&p_main), genesis_randomx_seed(&p_test));
+        assert_ne!(genesis_randomx_seed(&p_test), genesis_randomx_seed(&p_dev));
+        assert_ne!(genesis_randomx_seed(&p_main), genesis_randomx_seed(&p_dev));
+        assert_ne!(
+            genesis_randomx_seed(&p_main),
+            genesis_randomx_seed(&p_main_ts)
+        );
     }
 
     #[test]
