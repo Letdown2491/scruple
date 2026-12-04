@@ -343,6 +343,14 @@ enum SubnetKey {
     V6([u8; 4]),
 }
 
+/// Canonicalize an IP address by unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to `IpAddr::V4`.
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+    }
+}
+
 fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -919,6 +927,7 @@ impl P2pState {
     /// Check whether `ip` is currently banned in O(1), lazily removing `ip` if expired.
     /// Full expired-ban table sweeps run periodically in `maintain_peers` and when approaching capacity.
     fn is_banned(&mut self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         let Some(entry) = self.banned_ips.get(&ip) else {
             return false;
         };
@@ -945,6 +954,7 @@ impl P2pState {
     }
 
     fn can_accept_inbound(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         if self.inbound_count() >= MAX_INBOUND {
             return false;
         }
@@ -952,7 +962,10 @@ impl P2pState {
             let per_ip = self
                 .sessions
                 .values()
-                .filter(|s| s.direction == PeerDirection::Inbound && s.remote_addr.ip() == ip)
+                .filter(|s| {
+                    s.direction == PeerDirection::Inbound
+                        && canonical_ip(s.remote_addr.ip()) == ip
+                })
                 .count();
             if per_ip >= MAX_INBOUND_PER_IP {
                 return false;
@@ -968,6 +981,7 @@ impl P2pState {
     }
 
     fn is_explicit_peer(&self, addr: Option<&str>, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         addr.map(|a| self.explicit_peers.contains(a)).unwrap_or(false)
             || self.explicit_peer_ips.contains(&ip)
     }
@@ -1035,7 +1049,7 @@ impl P2pState {
         // 1. Currently connected peers' routable addresses (advertised HELLO addr or dial addr).
         let mut active_addrs: Vec<String> = Vec::new();
         for sess in self.sessions.values() {
-            if self.banned_ips.contains_key(&sess.remote_addr.ip()) {
+            if self.banned_ips.contains_key(&canonical_ip(sess.remote_addr.ip())) {
                 continue;
             }
             if let Some(ref adv) = sess.advertised_addr {
@@ -1051,7 +1065,7 @@ impl P2pState {
             }
             let sock = addr.parse::<SocketAddr>().ok();
             let banned = sock
-                .map(|sa| self.banned_ips.contains_key(&sa.ip()))
+                .map(|sa| self.banned_ips.contains_key(&canonical_ip(sa.ip())))
                 .unwrap_or(false);
             if !banned
                 && is_valid_persisted_peer_addr(&addr)
@@ -1076,7 +1090,7 @@ impl P2pState {
             }
             let sock = addr.parse::<SocketAddr>().ok();
             let banned = sock
-                .map(|sa| self.banned_ips.contains_key(&sa.ip()))
+                .map(|sa| self.banned_ips.contains_key(&canonical_ip(sa.ip())))
                 .unwrap_or(false);
             if !banned
                 && is_valid_persisted_peer_addr(&addr)
@@ -1291,7 +1305,7 @@ impl NodeContext {
             }
             state.explicit_peers.insert(trimmed.clone());
             if let Some(sa) = sock {
-                state.explicit_peer_ips.insert(sa.ip());
+                state.explicit_peer_ips.insert(canonical_ip(sa.ip()));
             }
             state.add_known_addr(trimmed.clone(), true);
             if seen_seeds.insert(trimmed.clone()) {
@@ -1600,7 +1614,7 @@ impl NodeContext {
                 best_height: s.best_height,
                 misbehavior_score: st
                     .ip_scores
-                    .get(&s.remote_addr.ip())
+                    .get(&canonical_ip(s.remote_addr.ip()))
                     .map(|(score, _)| *score)
                     .unwrap_or(0),
                 connected_secs: now.duration_since(s.connected_at).as_secs(),
@@ -1642,7 +1656,7 @@ impl NodeContext {
                 return Err("outbound peer slot limit reached".into());
             }
             st.explicit_peers.insert(addr.clone());
-            st.explicit_peer_ips.insert(sock.ip());
+            st.explicit_peer_ips.insert(canonical_ip(sock.ip()));
             st.add_known_addr(addr.clone(), true);
         }
         self.spawn_outbound_connect(addr);
@@ -1651,6 +1665,7 @@ impl NodeContext {
 
     /// Add a misbehavior penalty to an IP. Returns `true` if the IP is now banned.
     pub fn record_misbehavior(&self, ip: IpAddr, delta: u32, reason: &str) -> bool {
+        let ip = canonical_ip(ip);
         let mut st = self.state.lock().unwrap();
         // Lazily clear expired ban & stale score for this IP in O(1); only sweep the full
         // ban table when approaching capacity.
@@ -1712,7 +1727,7 @@ impl NodeContext {
             let to_drop: Vec<u64> = st
                 .sessions
                 .iter()
-                .filter(|(_, s)| s.remote_addr.ip() == ip)
+                .filter(|(_, s)| canonical_ip(s.remote_addr.ip()) == ip)
                 .map(|(id, _)| *id)
                 .collect();
             for id in to_drop {
@@ -1730,12 +1745,14 @@ impl NodeContext {
     }
 
     pub fn misbehavior_score(&self, ip: IpAddr) -> u32 {
+        let ip = canonical_ip(ip);
         let mut st = self.state.lock().unwrap();
         let _ = st.is_banned(ip);
         st.ip_scores.get(&ip).map(|(s, _)| *s).unwrap_or(0)
     }
 
     pub fn unban_ip(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
         let mut st = self.state.lock().unwrap();
         st.ip_scores.remove(&ip);
         st.banned_ips.remove(&ip).is_some()
@@ -2403,7 +2420,7 @@ fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
             return Ok(());
         }
         if st.explicit_peers.contains(addr) {
-            st.explicit_peer_ips.insert(sock.ip());
+            st.explicit_peer_ips.insert(canonical_ip(sock.ip()));
         }
         if !st.can_add_outbound(Some(addr), sock.ip()) {
             return Err("outbound slot or subnet diversity limit".into());
@@ -2556,7 +2573,7 @@ fn register_session(
     // Reader thread.
     let reader_ctx = Arc::clone(&ctx);
     let reader_magic = ctx.p2p_magic;
-    let remote_ip = remote_addr.ip();
+    let remote_ip = canonical_ip(remote_addr.ip());
     thread::spawn(move || {
         loop {
             if reader_ctx.is_shutdown() {
@@ -2869,14 +2886,20 @@ fn handle_frame(
                 let mut set = HashSet::new();
                 for s in st.sessions.values() {
                     if let Some(addr) = &s.advertised_addr {
+                        let sock = addr.parse::<SocketAddr>().ok();
                         let peer_banned = st
                             .banned_ips
-                            .get(&s.remote_addr.ip())
+                            .get(&canonical_ip(s.remote_addr.ip()))
+                            .map(|b| now < b.expires_at)
+                            .unwrap_or(false);
+                        let adv_banned = sock
+                            .and_then(|sa| st.banned_ips.get(&canonical_ip(sa.ip())))
                             .map(|b| now < b.expires_at)
                             .unwrap_or(false);
                         if is_valid_gossip_addr(addr, remote_ip)
-                            && !st.is_self_target(addr, addr.parse::<SocketAddr>().ok())
+                            && !st.is_self_target(addr, sock)
                             && !peer_banned
+                            && !adv_banned
                         {
                             set.insert(addr.clone());
                         }
@@ -2886,7 +2909,7 @@ fn handle_frame(
                     let sock = a.parse::<SocketAddr>().ok();
                     if is_valid_gossip_addr(a, remote_ip) && !st.is_self_target(a, sock) {
                         let banned = sock
-                            .and_then(|sa| st.banned_ips.get(&sa.ip()))
+                            .and_then(|sa| st.banned_ips.get(&canonical_ip(sa.ip())))
                             .map(|b| now < b.expires_at)
                             .unwrap_or(false);
                         if !banned {
@@ -3117,9 +3140,29 @@ fn handle_frame(
                 }
                 Err(ChainError::UnknownParent) => {
                     // If the header is already consensus-validated (out-of-order block delivery),
-                    // buffer it until its parent arrives; otherwise request headers-first sync.
-                    let header_known = ctx.chain.lock().unwrap().get_header(&block_hash).is_some();
-                    if header_known {
+                    // verify context-free body integrity (exact header match, non-empty txs, size
+                    // bound, unique txids, and matching dual merkle_root) BEFORE buffering so a
+                    // peer cannot poison `pending_blocks` and shadow honest blocks; otherwise
+                    // request headers-first sync.
+                    let known_header = ctx.chain.lock().unwrap().get_header(&block_hash);
+                    if let Some(expected_hdr) = known_header {
+                        let valid_body_shape = expected_hdr == block.header
+                            && !block.transactions.is_empty()
+                            && block.to_bytes().len() <= MAX_BLOCK_SIZE
+                            && Block::compute_merkle_root(&block.transactions)
+                                == block.header.merkle_root
+                            && {
+                                let mut seen = HashSet::with_capacity(block.transactions.len());
+                                block.transactions.iter().all(|t| seen.insert(t.txid()))
+                            };
+                        if !valid_body_shape {
+                            ctx.record_misbehavior(
+                                remote_ip,
+                                SCORE_INVALID_BLOCK,
+                                "invalid out-of-order block body for known header",
+                            );
+                            return;
+                        }
                         ctx.state.lock().unwrap().buffer_pending_block(
                             block_hash,
                             PendingBlockEntry {
