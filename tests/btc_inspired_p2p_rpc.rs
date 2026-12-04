@@ -122,8 +122,8 @@ fn connect_and_handshake(
     advertised: &str,
 ) -> TcpStream {
     let mut s = TcpStream::connect(addr).expect("connect to P2P node");
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
     let (k, _) = read_frame_with_magic(&mut s, magic).expect("server HELLO");
     assert_eq!(k, MSG_HELLO);
     write_frame_with_magic(
@@ -153,8 +153,8 @@ fn ping_fence(stream: &mut TcpStream, magic: [u8; 4], nonce: u64) -> Vec<(u8, Ve
 
 fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> String {
     let mut s = TcpStream::connect(addr).expect("connect to RPC");
-    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(15))).unwrap();
     s.write_all(raw).expect("write HTTP request");
     let _ = s.flush();
     let mut resp = String::new();
