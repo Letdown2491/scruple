@@ -669,7 +669,8 @@ impl ScrupleApp {
                     let total = bal
                         .spendable
                         .saturating_add(snap.frozen_balance)
-                        .saturating_add(bal.immature);
+                        .saturating_add(bal.immature)
+                        .saturating_add(snap.unconfirmed_in_grains);
 
                     card(ui, p, |ui| {
                         ui.horizontal(|ui| {
@@ -683,6 +684,18 @@ impl ScrupleApp {
                                         if *enc {
                                             pill_badge(ui, p, "Encrypted", p.info);
                                         }
+                                    }
+                                    if snap.unconfirmed_in_grains > 0 {
+                                        status_pill(
+                                            ui,
+                                            p,
+                                            &format!(
+                                                "Unconfirmed +{SYMBOL}{}",
+                                                fmt_xsl(snap.unconfirmed_in_grains)
+                                            ),
+                                            p.warning,
+                                            true,
+                                        );
                                     }
                                 });
                                 ui.horizontal(|ui| {
@@ -742,7 +755,13 @@ impl ScrupleApp {
                         ui.add_space(16.0);
 
                         // Metric tiles strip
-                        let cols = if snap.frozen_count > 0 { 5 } else { 4 };
+                        let mut cols = 4usize;
+                        if snap.unconfirmed_in_grains > 0 {
+                            cols += 1;
+                        }
+                        if snap.frozen_count > 0 {
+                            cols += 1;
+                        }
                         let gap = 10.0;
                         let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
                             / cols as f32)
@@ -759,6 +778,26 @@ impl ScrupleApp {
                                 p.success,
                                 tile_w,
                             );
+                            if snap.unconfirmed_in_grains > 0 {
+                                let unconf_sub = match (
+                                    snap.unconfirmed_change_grains > 0,
+                                    snap.unconfirmed_received_grains > 0,
+                                ) {
+                                    (true, true) => "change + incoming in mempool",
+                                    (true, false) => "change returning in mempool",
+                                    (false, true) => "incoming in mempool",
+                                    (false, false) => "in mempool",
+                                };
+                                metric_tile(
+                                    ui,
+                                    p,
+                                    "Unconfirmed",
+                                    &format!("+{}", fmt_xsl_sym(snap.unconfirmed_in_grains)),
+                                    Some(unconf_sub),
+                                    p.warning,
+                                    tile_w,
+                                );
+                            }
                             if snap.frozen_count > 0 {
                                 metric_tile(
                                     ui,
@@ -779,12 +818,17 @@ impl ScrupleApp {
                                 p.warning,
                                 tile_w,
                             );
+                            let pending_sub = if bal.pending_outgoing > 0 {
+                                format!("{} gr · in mempool", bal.pending_outgoing)
+                            } else {
+                                format!("{} gr", bal.pending_outgoing)
+                            };
                             metric_tile(
                                 ui,
                                 p,
                                 "Pending Out",
                                 &fmt_xsl_sym(bal.pending_outgoing),
-                                Some(&format!("{} gr", bal.pending_outgoing)),
+                                Some(&pending_sub),
                                 p.info,
                                 tile_w,
                             );
@@ -798,42 +842,6 @@ impl ScrupleApp {
                                 tile_w,
                             );
                         });
-
-                        if bal.pending_outgoing > 0 {
-                            ui.add_space(10.0);
-                            inset_well(ui, p, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            "Some UTXOs are locked by unconfirmed outgoing spends.",
-                                        )
-                                        .font(FontId::new(12.0, FontFamily::Proportional))
-                                        .color(p.info),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if small_pill_button(
-                                            ui,
-                                            p,
-                                            "Clear Pending Locks",
-                                            None,
-                                            Some(p.info),
-                                        )
-                                        .clicked()
-                                        {
-                                            {
-                                                let mut guard = self.active_wallet.lock().unwrap();
-                                                if let Some(aw) = guard.as_mut() {
-                                                    aw.wallet.clear_pending_spent();
-                                                    let _ = aw.save_locked();
-                                                }
-                                            }
-                                            self.mark_wallet_dirty();
-                                            self.set_ok("Cleared pending outgoing UTXO locks.");
-                                        }
-                                    });
-                                });
-                            });
-                        }
                     });
                 }
 
@@ -1157,20 +1165,29 @@ impl ScrupleApp {
                                                 .font(FontId::new(13.0, font_semibold()))
                                                 .color(p.text_primary),
                                         );
-                                        let status_str = match row.height {
-                                            None if !row.confirmed => "Pending".to_string(),
-                                            Some(h) => format!("#{h}"),
-                                            None => "Confirmed".to_string(),
-                                        };
-                                        ui.label(
-                                            RichText::new(status_str)
-                                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                                .color(if row.confirmed {
-                                                    p.text_muted
+                                        if !row.confirmed {
+                                            status_pill(
+                                                ui,
+                                                p,
+                                                if row.in_mempool {
+                                                    "In Mempool · 0 conf"
                                                 } else {
-                                                    p.warning
-                                                }),
-                                        );
+                                                    "Unconfirmed"
+                                                },
+                                                p.warning,
+                                                true,
+                                            );
+                                        } else {
+                                            let status_str = match row.height {
+                                                Some(h) => format!("#{h}"),
+                                                None => "Confirmed".to_string(),
+                                            };
+                                            ui.label(
+                                                RichText::new(status_str)
+                                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                                    .color(p.text_muted),
+                                            );
+                                        }
                                     });
                                     ui.label(
                                         RichText::new(short(&row.txid_hex, 8))
@@ -1445,8 +1462,10 @@ impl ScrupleApp {
 
                                 let (st_txt, st_col) = if row.confirmed {
                                     ("Confirmed", p.success)
+                                } else if row.in_mempool {
+                                    ("In Mempool", p.warning)
                                 } else {
-                                    ("Pending", p.warning)
+                                    ("Unconfirmed", p.warning)
                                 };
                                 status_pill(ui, p, st_txt, st_col, !row.confirmed);
 
@@ -1498,7 +1517,11 @@ impl ScrupleApp {
                                     None if row.confirmed => {
                                         ui.label(RichText::new("pruned").color(p.text_muted))
                                     }
-                                    None => ui.label(RichText::new("mempool").color(p.warning)),
+                                    None => ui.label(
+                                        RichText::new("0 conf · mempool")
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.warning),
+                                    ),
                                 };
                                 ui.end_row();
                             }
@@ -3883,6 +3906,82 @@ impl ScrupleApp {
                             });
                     });
                 });
+
+                // 5. ADVANCED / RECOVERY (COLLAPSED BY DEFAULT)
+                let pending_meta = {
+                    let guard = self.active_wallet.lock().unwrap();
+                    guard
+                        .as_ref()
+                        .map(|aw| (aw.name.clone(), aw.wallet.pending_spent.len()))
+                };
+                if let Some((wallet_name, lock_count)) = pending_meta {
+                    let pending_outgoing = snap
+                        .wallet_balance
+                        .map(|b| b.pending_outgoing)
+                        .unwrap_or(0);
+                    let has_pending = lock_count > 0 || pending_outgoing > 0;
+                    card(ui, p, |ui| {
+                        egui::CollapsingHeader::new(
+                            RichText::new("Advanced / Recovery")
+                                .font(FontId::new(13.5, font_semibold()))
+                                .color(p.text_secondary),
+                        )
+                        .id_salt("node_advanced_recovery")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_space(6.0);
+                            inset_well(ui, p, |ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.label(
+                                    RichText::new(
+                                        "Escape hatch: only use if a broadcast transaction was dropped from the mempool.",
+                                    )
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_muted),
+                                );
+                                ui.horizontal(|ui| {
+                                    let status_text = if has_pending {
+                                        format!(
+                                            "{wallet_name}: {lock_count} pending outgoing UTXO lock(s) ({})",
+                                            fmt_xsl_sym(pending_outgoing)
+                                        )
+                                    } else {
+                                        format!("{wallet_name}: no pending outgoing UTXO locks.")
+                                    };
+                                    ui.label(
+                                        RichText::new(status_text)
+                                            .font(FontId::new(12.0, FontFamily::Proportional))
+                                            .color(if has_pending { p.info } else { p.text_muted }),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add_enabled_ui(has_pending, |ui| {
+                                            if small_pill_button(
+                                                ui,
+                                                p,
+                                                "Clear Pending Locks",
+                                                None,
+                                                Some(p.warning),
+                                            )
+                                            .clicked()
+                                            {
+                                                {
+                                                    let mut guard =
+                                                        self.active_wallet.lock().unwrap();
+                                                    if let Some(aw) = guard.as_mut() {
+                                                        aw.wallet.clear_pending_spent();
+                                                        let _ = aw.save_locked();
+                                                    }
+                                                }
+                                                self.mark_wallet_dirty();
+                                                self.set_ok("Cleared pending outgoing UTXO locks.");
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                    });
+                }
 
                 ui.add_space(16.0);
             });

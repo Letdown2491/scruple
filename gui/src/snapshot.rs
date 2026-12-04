@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use scruple::chain::MempoolEntry;
 use scruple::crypto::{format_address, Hash32};
 use scruple::p2p::{BanInfo, NodeContext, PeerInfo};
 use scruple::rpc::{HistoryInput, HistoryOutput, SpendableUtxo};
@@ -58,6 +59,8 @@ pub struct ChainTxHistoryRow {
     pub fee: u64,
     pub bytes: usize,
     pub confirmed: bool,
+    pub in_mempool: bool,
+    pub can_bump_fee: bool,
     pub height: Option<u64>,
     pub timestamp: u64,
     pub confirmations: u64,
@@ -83,6 +86,9 @@ pub struct UiSnapshot {
     pub chain_busy: bool,
     pub wallet_path: Option<PathBuf>,
     pub wallet_balance: Option<WalletBalance>,
+    pub unconfirmed_in_grains: u64,
+    pub unconfirmed_change_grains: u64,
+    pub unconfirmed_received_grains: u64,
     pub frozen_balance: u64,
     pub frozen_count: usize,
     pub owned_outpoints: Option<(u64, HashSet<OutPoint>)>,
@@ -99,6 +105,70 @@ pub struct UiSnapshot {
     pub known_peers: Vec<String>,
     pub ban_list: Vec<BanInfo>,
     pub dandelion_stem_len: usize,
+}
+
+/// Summary of live mempool transactions touching the active wallet.
+#[derive(Debug, Clone, Default)]
+pub struct MempoolWalletSummary {
+    /// Total grains of all mempool outputs paying any address owned by this wallet (change + incoming).
+    pub unconfirmed_in_grains: u64,
+    /// Portion of `unconfirmed_in_grains` returning as change / self outputs from our own mempool spends.
+    pub unconfirmed_change_grains: u64,
+    /// Portion of `unconfirmed_in_grains` arriving from external senders in the mempool.
+    pub unconfirmed_received_grains: u64,
+    /// Wallet-owned outpoints currently being spent by a mempool transaction.
+    pub mempool_spent_outpoints: HashSet<OutPoint>,
+    /// Unconfirmed Activity rows for every mempool tx touching our wallet.
+    pub rows: Vec<ChainTxHistoryRow>,
+}
+
+/// Scan live mempool entries against all owned wallet address hashes (both receive and change),
+/// computing unconfirmed incoming/change balances and unconfirmed Activity rows (`0 conf`, exact net delta).
+pub fn summarize_mempool_for_wallet(
+    entries: &[MempoolEntry],
+    tip_height: u64,
+    owned_hashes: &HashSet<Hash32>,
+) -> MempoolWalletSummary {
+    let mut summary = MempoolWalletSummary::default();
+    if owned_hashes.is_empty() {
+        return summary;
+    }
+
+    for entry in entries {
+        if let Some(mut row) = classify_tx_for_wallet(
+            &entry.tx,
+            |idx, _op| entry.spent_utxos.get(idx).map(|u| u.output.clone()),
+            None,
+            0,
+            tip_height,
+            Some(entry.fee),
+            owned_hashes,
+        ) {
+            let is_outgoing_ours = !row.wallet_inputs.is_empty();
+            row.in_mempool = true;
+            row.can_bump_fee = is_outgoing_ours;
+
+            let my_out_sum = row
+                .wallet_outputs
+                .iter()
+                .map(|o| o.amount)
+                .fold(0u64, u64::saturating_add);
+            summary.unconfirmed_in_grains = summary.unconfirmed_in_grains.saturating_add(my_out_sum);
+            if is_outgoing_ours {
+                summary.unconfirmed_change_grains =
+                    summary.unconfirmed_change_grains.saturating_add(my_out_sum);
+                for inp in &row.wallet_inputs {
+                    summary.mempool_spent_outpoints.insert(inp.outpoint);
+                }
+            } else {
+                summary.unconfirmed_received_grains =
+                    summary.unconfirmed_received_grains.saturating_add(my_out_sum);
+            }
+            summary.rows.push(row);
+        }
+    }
+
+    summary
 }
 
 pub fn classify_tx_for_wallet<F>(
@@ -156,6 +226,8 @@ where
             fee: 0,
             bytes: raw.len(),
             confirmed,
+            in_mempool: !confirmed,
+            can_bump_fee: false,
             height,
             timestamp,
             confirmations,
@@ -268,6 +340,8 @@ where
         fee,
         bytes: raw.len(),
         confirmed,
+        in_mempool: !confirmed,
+        can_bump_fee: !confirmed && any_my_in,
         height,
         timestamp,
         confirmations,
@@ -309,15 +383,26 @@ pub fn merge_history_rows(
     local_history: &[TxHistoryEntry],
 ) -> Vec<ChainTxHistoryRow> {
     let mut seen: HashSet<String> = HashSet::with_capacity(chain_rows.len() + local_history.len());
+    let local_ts_by_txid: HashMap<&str, u64> = local_history
+        .iter()
+        .filter(|e| e.timestamp > 0)
+        .map(|e| (e.txid_hex.as_str(), e.timestamp))
+        .collect();
     let mut pending_rows: Vec<ChainTxHistoryRow> = Vec::new();
     let mut confirmed_rows: Vec<ChainTxHistoryRow> = Vec::new();
 
     for row in chain_rows {
         if seen.insert(row.txid_hex.clone()) {
-            if row.confirmed {
-                confirmed_rows.push(row.clone());
+            let mut cloned = row.clone();
+            if cloned.timestamp == 0 {
+                if let Some(&ts) = local_ts_by_txid.get(cloned.txid_hex.as_str()) {
+                    cloned.timestamp = ts;
+                }
+            }
+            if cloned.confirmed {
+                confirmed_rows.push(cloned);
             } else {
-                pending_rows.push(row.clone());
+                pending_rows.push(cloned);
             }
         }
     }
@@ -352,6 +437,8 @@ pub fn merge_history_rows(
             fee: entry.fee,
             bytes: 0,
             confirmed: entry.confirmed,
+            in_mempool: false,
+            can_bump_fee: !entry.confirmed && entry.direction == TxDirection::Sent,
             height: None,
             timestamp: entry.timestamp,
             confirmations: 0,
@@ -380,9 +467,13 @@ struct HistoryScanState {
     scanned_height: Option<u64>,
     scanned_hash: Option<Hash32>,
     last_tip_applied: Option<Hash32>,
-    last_mempool_key: Option<(usize, usize, Hash32)>,
+    last_mempool_key: Option<(usize, usize, u64, Hash32)>,
     confirmed_rows: Vec<ChainTxHistoryRow>,
     mempool_rows: Vec<ChainTxHistoryRow>,
+    unconfirmed_in_grains: u64,
+    unconfirmed_change_grains: u64,
+    unconfirmed_received_grains: u64,
+    mempool_spent_outpoints: HashSet<OutPoint>,
     used_in_history: HashSet<Hash32>,
 }
 
@@ -396,6 +487,10 @@ impl HistoryScanState {
         self.last_mempool_key = None;
         self.confirmed_rows.clear();
         self.mempool_rows.clear();
+        self.unconfirmed_in_grains = 0;
+        self.unconfirmed_change_grains = 0;
+        self.unconfirmed_received_grains = 0;
+        self.mempool_spent_outpoints.clear();
         self.used_in_history.clear();
     }
 
@@ -441,8 +536,9 @@ pub fn spawn_snapshot_worker(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut last_tip: Option<Hash32> = None;
-        let mut last_mempool_key: Option<(usize, usize, Hash32)> = None;
+        let mut last_mempool_key: Option<(usize, usize, u64, Hash32)> = None;
         let mut last_wallet_tip: Option<Hash32> = None;
+        let mut last_wallet_mempool_key: Option<(usize, usize, u64, Hash32)> = None;
         let mut last_wallet_path: Option<PathBuf> = None;
         let mut history_state = HistoryScanState::default();
 
@@ -514,9 +610,15 @@ pub fn spawn_snapshot_worker(
                         last_tip = Some(tip);
                     }
 
-                    let mempool_key = (mempool_len, mempool_bytes, tip);
+                    let entries = c.mempool_entries();
+                    let mempool_fp = entries.iter().fold(0u64, |acc, e| {
+                        let txid = e.tx.txid();
+                        let lo = u64::from_le_bytes(txid[0..8].try_into().unwrap_or([0u8; 8]));
+                        let hi = u64::from_le_bytes(txid[8..16].try_into().unwrap_or([0u8; 8]));
+                        acc ^ lo.rotate_left(7) ^ hi
+                    });
+                    let mempool_key = (mempool_len, mempool_bytes, mempool_fp, tip);
                     if last_mempool_key != Some(mempool_key) {
-                        let entries = c.mempool_entries();
                         let txs: Vec<MempoolEntrySummary> = entries
                             .iter()
                             .map(|e| MempoolEntrySummary {
@@ -541,9 +643,43 @@ pub fn spawn_snapshot_worker(
                     let dirty = wallet_dirty.swap(false, Ordering::AcqRel);
                     match wallet_query {
                         Some((w_path, addrs, pending_spent, frozen_outpoints)) => {
+                            let mut sorted_addrs = addrs.clone();
+                            sorted_addrs.sort_unstable();
+                            sorted_addrs.dedup();
+                            let addrs_changed = history_state.addrs_key != sorted_addrs
+                                || history_state.wallet_path.as_ref() != Some(&w_path);
                             let path_changed = last_wallet_path.as_ref() != Some(&w_path);
                             let tip_changed = last_wallet_tip != Some(tip);
-                            if dirty || tip_changed || path_changed {
+                            let mempool_changed = last_wallet_mempool_key != Some(mempool_key);
+
+                            let mut history_updated = false;
+                            if addrs_changed {
+                                history_state.wallet_path = Some(w_path.clone());
+                                history_state.addrs_key = sorted_addrs;
+                                history_state.reset_chain_scan();
+                                history_state.last_mempool_key = None;
+                                history_updated = true;
+                            }
+
+                            let mempool_needs_refresh = dirty
+                                || addrs_changed
+                                || history_state.last_mempool_key != Some(mempool_key);
+                            if mempool_needs_refresh {
+                                let owned_set: HashSet<Hash32> =
+                                    history_state.addrs_key.iter().copied().collect();
+                                let mp = summarize_mempool_for_wallet(&entries, height, &owned_set);
+                                history_state.mempool_rows = mp.rows;
+                                history_state.unconfirmed_in_grains = mp.unconfirmed_in_grains;
+                                history_state.unconfirmed_change_grains =
+                                    mp.unconfirmed_change_grains;
+                                history_state.unconfirmed_received_grains =
+                                    mp.unconfirmed_received_grains;
+                                history_state.mempool_spent_outpoints = mp.mempool_spent_outpoints;
+                                history_state.last_mempool_key = Some(mempool_key);
+                                history_updated = true;
+                            }
+
+                            if dirty || tip_changed || path_changed || mempool_changed {
                                 let owned = if addrs.is_empty() {
                                     Vec::new()
                                 } else {
@@ -568,7 +704,8 @@ pub fn spawn_snapshot_worker(
                                         mature: is_mature,
                                     });
                                     bal.utxo_count += 1;
-                                    let is_pending = pending_spent.contains(op);
+                                    let is_pending = pending_spent.contains(op)
+                                        || history_state.mempool_spent_outpoints.contains(op);
                                     let is_frozen = frozen_outpoints.contains(op);
                                     if is_frozen {
                                         frozen_cnt += 1;
@@ -591,66 +728,29 @@ pub fn spawn_snapshot_worker(
                                 }
                                 next_snap.wallet_path = Some(w_path.clone());
                                 next_snap.wallet_balance = Some(bal);
+                                next_snap.unconfirmed_in_grains =
+                                    history_state.unconfirmed_in_grains;
+                                next_snap.unconfirmed_change_grains =
+                                    history_state.unconfirmed_change_grains;
+                                next_snap.unconfirmed_received_grains =
+                                    history_state.unconfirmed_received_grains;
                                 next_snap.frozen_balance = frozen_bal;
                                 next_snap.frozen_count = frozen_cnt;
                                 next_snap.owned_outpoints = Some((height, live_outpoints));
                                 next_snap.utxos = spendable_utxos;
                                 next_snap.mature_utxos = mature_utxos;
                                 last_wallet_tip = Some(tip);
-                                last_wallet_path = Some(w_path.clone());
+                                last_wallet_mempool_key = Some(mempool_key);
+                                last_wallet_path = Some(w_path);
                             }
 
                             // Incremental batched chain-synced transaction history.
-                            let mut sorted_addrs = addrs;
-                            sorted_addrs.sort_unstable();
-                            sorted_addrs.dedup();
-                            let addrs_changed = history_state.addrs_key != sorted_addrs
-                                || history_state.wallet_path.as_ref() != Some(&w_path);
-                            let mut history_updated = false;
-                            if addrs_changed {
-                                history_state.wallet_path = Some(w_path);
-                                history_state.addrs_key = sorted_addrs;
-                                history_state.reset_chain_scan();
-                                history_state.last_mempool_key = None;
-                                history_updated = true;
-                            }
-
                             let scan_incomplete = history_state.scanned_height != Some(height)
                                 || history_state.last_tip_applied != Some(tip);
-                            let mempool_needs_refresh = dirty
-                                || addrs_changed
-                                || history_state.last_mempool_key != Some(mempool_key);
 
                             if dirty || tip_changed || scan_incomplete || mempool_needs_refresh {
                                 let owned_set: HashSet<Hash32> =
                                     history_state.addrs_key.iter().copied().collect();
-
-                                if mempool_needs_refresh {
-                                    let mut mp_rows = Vec::new();
-                                    if !owned_set.is_empty() {
-                                        for entry in c.mempool_entries() {
-                                            if let Some(row) = classify_tx_for_wallet(
-                                                &entry.tx,
-                                                |idx, _op| {
-                                                    entry
-                                                        .spent_utxos
-                                                        .get(idx)
-                                                        .map(|u| u.output.clone())
-                                                },
-                                                None,
-                                                0,
-                                                height,
-                                                Some(entry.fee),
-                                                &owned_set,
-                                            ) {
-                                                mp_rows.push(row);
-                                            }
-                                        }
-                                    }
-                                    history_state.mempool_rows = mp_rows;
-                                    history_state.last_mempool_key = Some(mempool_key);
-                                    history_updated = true;
-                                }
 
                                 if owned_set.is_empty() || height == 0 {
                                     if !history_state.confirmed_rows.is_empty() {
@@ -751,6 +851,9 @@ pub fn spawn_snapshot_worker(
                         None => {
                             next_snap.wallet_path = None;
                             next_snap.wallet_balance = None;
+                            next_snap.unconfirmed_in_grains = 0;
+                            next_snap.unconfirmed_change_grains = 0;
+                            next_snap.unconfirmed_received_grains = 0;
                             next_snap.frozen_balance = 0;
                             next_snap.frozen_count = 0;
                             next_snap.owned_outpoints = None;
@@ -760,6 +863,7 @@ pub fn spawn_snapshot_worker(
                             next_snap.chain_history.clear();
                             next_snap.history_scanning = false;
                             last_wallet_tip = None;
+                            last_wallet_mempool_key = None;
                             last_wallet_path = None;
                             history_state.clear();
                         }
@@ -777,6 +881,9 @@ pub fn spawn_snapshot_worker(
             if !updated_chain && !has_wallet {
                 next_snap.wallet_path = None;
                 next_snap.wallet_balance = None;
+                next_snap.unconfirmed_in_grains = 0;
+                next_snap.unconfirmed_change_grains = 0;
+                next_snap.unconfirmed_received_grains = 0;
                 next_snap.frozen_balance = 0;
                 next_snap.frozen_count = 0;
                 next_snap.owned_outpoints = None;
@@ -952,5 +1059,119 @@ mod tests {
         assert_eq!(merged[0].txid_hex, "ff".repeat(32));
         assert!(merged[1].confirmed);
         assert_eq!(merged[1].txid_hex, hex::encode(tx_send.txid()));
+    }
+
+    #[test]
+    fn mempool_summary_tracks_returning_change_incoming_and_exact_net_delta() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut alice, _) = Wallet::create_new();
+        let (mut bob, _) = Wallet::create_new();
+        let alice_0 = alice.keys[0].addr_hash().unwrap();
+        let bob_0 = bob.keys[0].addr_hash().unwrap();
+
+        // Mine 2 blocks to Alice (2 XSL) and 3 blocks to Bob (so Alice's 2 coins & Bob's first coin
+        // are mature on devnet where maturity = 2).
+        chain.mine_one_block(alice_0, &mut pow).unwrap();
+        chain.mine_one_block(alice_0, &mut pow).unwrap();
+        chain.mine_one_block(bob_0, &mut pow).unwrap();
+        chain.mine_one_block(bob_0, &mut pow).unwrap();
+        chain.mine_one_block(bob_0, &mut pow).unwrap();
+
+        // Alice spends BOTH 1 XSL coins (2.0 XSL total) to send 1.0 XSL to Bob + 0.9999 XSL change back.
+        let alice_mature = chain.utxos_for_addresses(&[alice_0]);
+        assert_eq!(alice_mature.len(), 2);
+        let send_amount = 100_000_000u64; // 1.0 XSL
+        let fee = 10_000u64; // 0.0001 XSL
+        let expected_change = 2 * BLOCK_REWARD - send_amount - fee; // 0.9999 XSL
+
+        // Build & sign outgoing tx from Alice (derives odd change key inside `alice`) and add to mempool.
+        let tx_alice_send = alice
+            .build_and_sign_tx(&alice_mature, bob_0, send_amount, fee)
+            .unwrap();
+        let alice_txid_hex = hex::encode(tx_alice_send.txid());
+        chain.add_to_mempool(tx_alice_send.clone()).unwrap();
+
+        // Bob sends Alice an incoming 0.5 XSL unconfirmed payment in the same mempool.
+        let bob_mature: Vec<_> = chain
+            .utxos_for_addresses(&[bob_0])
+            .into_iter()
+            .filter(|(op, _)| op.height == 3)
+            .collect();
+        assert_eq!(bob_mature.len(), 1);
+        let incoming_amount = 50_000_000u64; // 0.5 XSL
+        let bob_fee = 5_000u64;
+        let tx_bob_to_alice = bob
+            .build_and_sign_tx(&bob_mature, alice_0, incoming_amount, bob_fee)
+            .unwrap();
+        let bob_txid_hex = hex::encode(tx_bob_to_alice.txid());
+        chain.add_to_mempool(tx_bob_to_alice.clone()).unwrap();
+
+        let alice_owned: HashSet<Hash32> = alice.address_hashes().unwrap().into_iter().collect();
+        let mp_entries = chain.mempool_entries();
+        let summary = summarize_mempool_for_wallet(&mp_entries, chain.height(), &alice_owned);
+
+        // Returning change (0.9999 XSL) + external incoming (0.5 XSL) must both be tracked!
+        assert_eq!(summary.unconfirmed_change_grains, expected_change);
+        assert_eq!(summary.unconfirmed_received_grains, incoming_amount);
+        assert_eq!(
+            summary.unconfirmed_in_grains,
+            expected_change + incoming_amount
+        );
+        assert_eq!(summary.mempool_spent_outpoints.len(), 2);
+        assert_eq!(summary.rows.len(), 2);
+
+        // Outgoing tx row: Sent, 0 conf, in_mempool=true, can_bump_fee=true, exact net -1.0001 XSL (NOT -2 XSL!).
+        let sent_row = summary
+            .rows
+            .iter()
+            .find(|r| r.txid_hex == alice_txid_hex)
+            .expect("missing unconfirmed outgoing tx row");
+        assert_eq!(sent_row.kind, HistoryKind::Sent);
+        assert!(!sent_row.confirmed);
+        assert!(sent_row.in_mempool);
+        assert!(sent_row.can_bump_fee);
+        assert_eq!(sent_row.confirmations, 0);
+        assert_eq!(sent_row.height, None);
+        assert_eq!(sent_row.net_amount, -((send_amount + fee) as i64));
+        assert_eq!(sent_row.wallet_outputs.len(), 1);
+        assert_eq!(sent_row.wallet_outputs[0].amount, expected_change);
+
+        // Incoming tx row: Received, 0 conf, in_mempool=true, can_bump_fee=false, net +0.5 XSL.
+        let recv_row = summary
+            .rows
+            .iter()
+            .find(|r| r.txid_hex == bob_txid_hex)
+            .expect("missing unconfirmed incoming tx row");
+        assert_eq!(recv_row.kind, HistoryKind::Received);
+        assert!(!recv_row.confirmed);
+        assert!(recv_row.in_mempool);
+        assert!(!recv_row.can_bump_fee);
+        assert_eq!(recv_row.confirmations, 0);
+        assert_eq!(recv_row.height, None);
+        assert_eq!(recv_row.net_amount, incoming_amount as i64);
+
+        // Merging with local history deduplicates by txid, preserves mempool details, and inherits local timestamp.
+        let local = vec![TxHistoryEntry {
+            txid_hex: alice_txid_hex.clone(),
+            direction: TxDirection::Sent,
+            recipient_address: bob.keys[0].address.clone(),
+            amount: send_amount,
+            fee,
+            timestamp: 1_796_257_000,
+            confirmed: false,
+            spent_outpoints: tx_alice_send.inputs.clone(),
+        }];
+        let merged = merge_history_rows(&summary.rows, &local);
+        assert_eq!(merged.len(), 2);
+        let merged_sent = merged
+            .iter()
+            .find(|r| r.txid_hex == alice_txid_hex)
+            .unwrap();
+        assert_eq!(merged_sent.timestamp, 1_796_257_000);
+        assert!(merged_sent.in_mempool);
+        assert_eq!(merged_sent.net_amount, -((send_amount + fee) as i64));
     }
 }
