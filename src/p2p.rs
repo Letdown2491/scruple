@@ -665,14 +665,21 @@ impl PeerSession {
         if is_control {
             self.queued_bytes.fetch_add(len, Ordering::AcqRel);
         } else {
-            let reserved =
-                self.queued_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        let next = cur.checked_add(len)?;
-                        (next <= MAX_PEER_QUEUED_BYTES).then_some(next)
-                    });
-            if reserved.is_err() {
-                return Err(TrySendError::Full((kind, payload)));
+            let mut cur = self.queued_bytes.load(Ordering::Acquire);
+            loop {
+                let Some(next) = cur.checked_add(len).filter(|&n| n <= MAX_PEER_QUEUED_BYTES)
+                else {
+                    return Err(TrySendError::Full((kind, payload)));
+                };
+                match self.queued_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
             }
         }
         self.queued_frames.fetch_add(1, Ordering::AcqRel);

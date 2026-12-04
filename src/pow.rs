@@ -63,9 +63,9 @@ impl U256 {
 
     pub fn to_be_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for i in 0..4 {
+        for (i, limb) in self.0.iter().enumerate() {
             let offset = (3 - i) * 8;
-            out[offset..offset + 8].copy_from_slice(&self.0[i].to_be_bytes());
+            out[offset..offset + 8].copy_from_slice(&limb.to_be_bytes());
         }
         out
     }
