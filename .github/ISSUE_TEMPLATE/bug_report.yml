@@ -40,7 +40,7 @@ body:
     id: version
     attributes:
       label: Version / Commit Hash
-      placeholder: "e.g., v0.1.0-alpha.1 or commit abc1234"
+      placeholder: "e.g., v0.0.1 or commit abc1234"
     validations:
       required: true
 

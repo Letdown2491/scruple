@@ -7,15 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- Open-source governance, security policy (`SECURITY.md`), contributor guide (`CONTRIBUTING.md`), Code of Conduct, threat model (`docs/THREAT_MODEL.md`), and release process documentation (`docs/RELEASE_PROCESS.md`).
-- GitHub Actions CI, supply-chain audit (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
-- Official SVG brand assets (`assets/scruple-icon.svg`, `assets/scruple-logo.svg`, `assets/scruple-logo-dark.svg`).
+## [0.0.1] - 2026-12-04
 
-## [0.1.0-alpha.1] - 2026-12-04
+Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `2026-12-04 17:00:00 EST`, timestamp `1796421600`).
 
 ### Added
-- **Consensus & Protocol (`SPEC.md` v1.0 Mainnet Candidate):**
+- **Consensus & Protocol (`SPEC.md` v1.0):**
   - Minimalist UTXO ledger with `1 XSL` (`100,000,000 grains`) fixed perpetual block subsidy, `5-minute` target block time, `1 MB` strict block cap, and zero Script VM.
   - Pure-Rust post-quantum SQIsign Round-3 Level 1 single-key (`v1`) and native M-of-N multisig (`v2`, up to 15 cosigners) authorization with domain-separated BLAKE3 hashing and Bech32m addresses.
   - RandomX CPU-first Proof-of-Work with 2,048-block epoch seed rotation (64-block lag) and 60-block LWMA per-block difficulty adjustment.
@@ -29,8 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1`), Bring-Your-Own-Entropy (BYOE) seed generation, Argon2id + ChaCha20-Poly1305 encryption at rest, OS-level lockfile (`<wallet>.lock`), gap-limit UTXO rescan, UTXO freeze/labels, explicit coin control, and offline `xsl2:` multisig cosigning.
   - Per-block rotating mining payout addresses in both `scruple mine --wallet` and `scruple-gui`.
   - Unified pure-Rust `eframe`/`egui` desktop wallet, embedded full node, multi-wallet manager, and multi-threaded RandomX solo miner.
-- **Verification:**
+- **Project Infrastructure & Verification:**
+  - Open-source governance, security policy (`SECURITY.md`), contributor guide (`CONTRIBUTING.md`), Code of Conduct, threat model (`docs/THREAT_MODEL.md`), release process (`docs/RELEASE_PROCESS.md`), and official SVG brand assets.
+  - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.1.0-alpha.1...HEAD
-[0.1.0-alpha.1]: https://github.com/scruple-money/scruple/releases/tag/v0.1.0-alpha.1
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.1...HEAD
+[0.0.1]: https://github.com/scruple-money/scruple/releases/tag/v0.0.1

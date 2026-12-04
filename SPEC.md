@@ -1,6 +1,6 @@
 # Scruple (`XSL` / `℈`) Protocol Specification
 
-**Version:** 1.0 (Mainnet Candidate)  
+**Version:** 1.0 (Mainnet)  
 **Status:** Frozen Consensus Rules — Production Launch Specification  
 **Units:** `1 ℈` (`1 XSL`) = `100,000,000 grains` (`10^8`)
 

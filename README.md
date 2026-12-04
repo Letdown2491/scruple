@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/scruple-money/scruple/actions/workflows/ci.yml"><img src="https://github.com/scruple-money/scruple/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI Status" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
-  <a href="./SPEC.md"><img src="https://img.shields.io/badge/spec-v1.0%20mainnet%20candidate-78A47B.svg" alt="Protocol Spec v1.0" /></a>
+  <a href="./SPEC.md"><img src="https://img.shields.io/badge/spec-v1.0%20mainnet-78A47B.svg" alt="Protocol Spec v1.0" /></a>
   <a href="./SECURITY.md"><img src="https://img.shields.io/badge/security-policy-informational.svg" alt="Security Policy" /></a>
 </p>
 

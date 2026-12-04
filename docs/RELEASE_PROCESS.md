@@ -8,11 +8,9 @@ Scruple releases follow cryptocurrency software engineering best practices: veri
 
 Scruple follows [Semantic Versioning](https://semver.org/):
 
-- `0.1.0-alpha.x` / `0.1.0-rc.x` — Pre-mainnet / testnet releases.
-- `1.0.0` — Mainnet launch release with frozen consensus rules (`SPEC.md` v1.0).
-- `MAJOR` — Breaking protocol or consensus-incompatible changes (avoided by design).
-- `MINOR` — Backward-compatible node, P2P, RPC, wallet, or GUI enhancements.
-- `PATCH` — Security fixes, bug fixes, and performance improvements.
+- `0.0.1` — Initial Mainnet launch release with frozen consensus rules (`SPEC.md` v1.0).
+- `0.0.x` / `0.x.y` — Early mainnet releases (backward-compatible node, P2P, RPC, wallet, and GUI improvements and security fixes).
+- `1.0.0+` — Mature client releases following SemVer (`MAJOR` breaking changes avoided by design; `MINOR` compatible enhancements; `PATCH` fixes).
 
 Both workspace crates (`scruple` and `gui/Cargo.toml`'s `scruple-gui`) share the same version number in lockstep.
 
@@ -42,9 +40,9 @@ Before tagging a release:
 Create a signed annotated Git tag (GPG or SSH signing key):
 
 ```bash
-git tag -s v0.1.0-alpha.2 -m "Release v0.1.0-alpha.2"
+git tag -s v0.0.1 -m "Release v0.0.1"
 git push origin master
-git push origin v0.1.0-alpha.2
+git push origin v0.0.1
 ```
 
 Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which:
@@ -83,5 +81,6 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 gh attestation verify scruple-*.tar.gz --repo scruple-money/scruple
 
 # 3. Verify maintainer GPG signature (when SHA256SUMS.txt.asc is present)
+#    Expected fingerprint: 5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A
 gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
 ```

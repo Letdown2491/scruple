@@ -48,12 +48,22 @@ To help us reproduce, triage, and patch the issue as quickly as possible, please
 
 ## Supported Versions
 
-During the pre-1.0 alpha/beta phase, only the latest release and the `master` branch receive security fixes:
+During the initial `0.0.x` phase, only the latest release and the `master` branch receive security fixes:
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` (latest) / `master` | Yes |
-| Older pre-release snapshots | No |
+| `0.0.x` (latest) / `master` | Yes |
+| Older snapshots | No |
+
+---
+
+## Maintainer Release Signing Key
+
+Official release tags and `SHA256SUMS.txt.asc` signatures are signed with the following GPG key:
+
+- **Maintainer:** Barry Deen (`barrydeen@protonmail.com`)
+- **Key ID:** `017B5EE0BF31899A`
+- **Fingerprint:** `5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A`
 
 ---
 
