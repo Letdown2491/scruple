@@ -926,8 +926,11 @@ fn amount_overflow_guards_and_coinbase_payout_and_structure_boundaries() {
             auth: vec![TxAuth::single_sig([0x11; PK_LEN], [0x22; SIG_LEN])],
         },
     ];
-    for bad_cb in bad_coinbases {
-        let b = seal_custom_block(&chain, &mut pow, vec![bad_cb], None);
+    let base_ts = chain.build_block_template([0x11; 32]).0.header.timestamp;
+    for (idx, bad_cb) in bad_coinbases.into_iter().enumerate() {
+        // Distinct timestamp per case prevents header-hash collisions in `invalid_headers`
+        // between coinbases whose serialized bytes match (inputs/auth are omitted on wire).
+        let b = seal_custom_block(&chain, &mut pow, vec![bad_cb], Some(base_ts + idx as u64));
         assert!(matches!(
             chain.add_block(b, &mut pow),
             Err(ChainError::BadCoinbase(_))

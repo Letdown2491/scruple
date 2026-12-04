@@ -330,7 +330,11 @@ fn btc_p2p_truncated_mid_frame_eof_and_zero_byte_disconnect_cleanly() {
     // Subsequent honest peer connects and exchanges HELLO + PING/PONG cleanly.
     let mut honest = connect_and_handshake(addr, magic, 0, gen, "");
     let _ = ping_fence(&mut honest, magic, 0x55aa);
-    assert_eq!(ctx.connected_peer_count(), 1);
+    assert!(wait_until(Duration::from_secs(3), || {
+        ctx.connected_peer_count() == 1
+    }));
+    assert_eq!(ctx.misbehavior_score(lo), 0);
+    assert!(!ctx.is_banned(lo));
     ctx.shutdown();
 }
 
