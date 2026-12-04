@@ -377,18 +377,21 @@ struct SharedDataset(RandomXDataset);
 unsafe impl Send for SharedDataset {}
 unsafe impl Sync for SharedDataset {}
 
-/// Reusable RandomX light-mode engine (~256 MB RAM) with automatic epoch key caching.
+/// Reusable RandomX light-mode engine (~256 MB RAM per cached seed) with automatic 2-epoch LRU
+/// key caching so fork validation across a RandomX epoch boundary never thrashes cache init.
 /// Used by validating full nodes and light single-threaded callers.
 pub struct RandomXEngine {
     flags: RandomXFlag,
-    current_seed: Option<Hash32>,
-    vm: Option<RandomXVM>,
+    /// Up to 2 most-recently-used `(seed, vm)` pairs (index 0 = most recently used).
+    vms: Vec<(Hash32, RandomXVM)>,
 }
 
-/// SAFETY: `RandomXEngine` exclusively owns its `RandomXVM` and underlying `RandomXCache`,
+/// SAFETY: `RandomXEngine` exclusively owns its `RandomXVM` instances and underlying `RandomXCache`s,
 /// and all hashing methods require `&mut self`. RandomX holds no thread-local state, so
 /// transferring ownership across threads (e.g. inside a `Mutex<RandomXEngine>`) is sound.
 unsafe impl Send for RandomXEngine {}
+
+const MAX_CACHED_RANDOMX_VMS: usize = 2;
 
 impl RandomXEngine {
     pub fn new() -> Self {
@@ -396,29 +399,36 @@ impl RandomXEngine {
         let flags = RandomXFlag::get_recommended_flags();
         Self {
             flags,
-            current_seed: None,
-            vm: None,
+            vms: Vec::with_capacity(MAX_CACHED_RANDOMX_VMS),
         }
     }
 
     fn ensure_seed(&mut self, seed: Hash32) -> Result<&RandomXVM, PowError> {
-        if self.current_seed != Some(seed) || self.vm.is_none() {
-            let cache = RandomXCache::new(self.flags, &seed)
-                .map_err(|e| PowError::RandomX(e.to_string()))?;
-            match &mut self.vm {
-                Some(vm) => {
-                    vm.reinit_cache(cache)
-                        .map_err(|e| PowError::RandomX(e.to_string()))?;
-                }
-                None => {
-                    let vm = RandomXVM::new(self.flags, Some(cache), None)
-                        .map_err(|e| PowError::RandomX(e.to_string()))?;
-                    self.vm = Some(vm);
-                }
+        if let Some(pos) = self.vms.iter().position(|(s, _)| *s == seed) {
+            if pos > 0 {
+                let entry = self.vms.remove(pos);
+                self.vms.insert(0, entry);
             }
-            self.current_seed = Some(seed);
+            return Ok(&self.vms[0].1);
         }
-        Ok(self.vm.as_ref().unwrap())
+
+        let cache = RandomXCache::new(self.flags, &seed)
+            .map_err(|e| PowError::RandomX(e.to_string()))?;
+
+        if self.vms.len() < MAX_CACHED_RANDOMX_VMS {
+            let vm = RandomXVM::new(self.flags, Some(cache), None)
+                .map_err(|e| PowError::RandomX(e.to_string()))?;
+            self.vms.insert(0, (seed, vm));
+        } else {
+            // Reinitialize the least-recently-used VM slot in place and promote to MRU.
+            let mut lru = self.vms.pop().unwrap();
+            lru.1
+                .reinit_cache(cache)
+                .map_err(|e| PowError::RandomX(e.to_string()))?;
+            lru.0 = seed;
+            self.vms.insert(0, lru);
+        }
+        Ok(&self.vms[0].1)
     }
 
     /// Compute the 32-byte RandomX PoW hash of a serialized 85-byte block header.

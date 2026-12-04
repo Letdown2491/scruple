@@ -17,7 +17,7 @@ A minimalist, post-quantum, CPU-mineable UTXO cryptocurrency node and desktop wa
 - **Emission:** `1 ℈` (`1 XSL`) per block forever (no halvings, no premine, ~`105,120 XSL/year`)
 - **Blocks & Difficulty:** `5-minute` target, strict `1 MB` hard cap (1:1 serialized bytes, no witness discount, no Script VM, no `OP_RETURN`), per-block 60-block LWMA
 - **Storage:** Pure-Rust ACID embedded `redb` database with active UTXO index, undo-log reorgs, instant restarts, optional block pruning (`--prune <N>`), and optional persistent transaction index (`--txindex`, mutually exclusive with `--prune`)
-- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`, separate even receive `0, 2, 4, ...` and odd change `1, 3, 5, ...` indices with auto-skip of already-used addresses), Bring-Your-Own-Entropy (BYOE) seed generation (`--entropy-dice`, `--entropy-coins`, `--entropy-hex`, `--entropy-text`, mixed with OS RNG by default), exclusive OS lockfile (`<wallet>.lock`, mode `0600`) preventing concurrent CLI/GUI writes, gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), UTXO freeze/labels, explicit coin control (`--coin`), fee-rate (`--fee-rate`, default `1 grain/B`) & `--send-max` sweeps, pending outgoing spend locking, and two-step GUI Send confirmation with live byte/fee estimation and chain-synced transaction history
+- **Wallet:** 24-word BIP-39 deterministic SQIsign HD wallet (`scruple-hd-v1` + `ChaCha20Rng`, separate even receive `0, 2, 4, ...` and odd change `1, 3, 5, ...` indices with auto-skip of already-used addresses), Bring-Your-Own-Entropy (BYOE) seed generation (`--entropy-dice`, `--entropy-coins`, `--entropy-hex`, `--entropy-text`, mixed with OS RNG by default), exclusive OS lockfile (`<wallet>.lock`, mode `0600`) preventing concurrent CLI/GUI writes, gap-limit UTXO rescan, optional Argon2id + ChaCha20-Poly1305 encryption at rest (`0600` atomic writes), UTXO freeze/labels, explicit coin control (`--coin`), live mempool fee-rate presets (`Min` / `Normal` / `Priority`, default `1 grain/B`) & `--send-max` sweeps, pending outgoing spend locking, **per-block rotating mining payout addresses** (every mined block auto-labels its coin and rotates to the next unused even receive address in both `scruple-gui` and `scruple mine --wallet`), native `xsl2:` multisig cosigning, QR codes, and two-step GUI Send confirmation with live byte/fee preview and chain-synced transaction history
 - **Network & RPC:** Persistent framed TCP P2P with per-network magic (`XSL1` mainnet / `XSLT` testnet / `XSLD` devnet), headers-first sync, DNS seed bootstrapping (`scruple.money`), atomic `peers.json` persistence, `--external-addr` NAT/VPS advertisement, `/16` IPv4 & `/32` IPv6 outbound subnet diversity (with explicit `--peer` LAN full-mesh support), misbehavior IP ban list, Dandelion++ stem/embargo/fluff relay, and `.cookie`-authenticated HTTP JSON-RPC (`0600`)
 
 ---
@@ -29,8 +29,8 @@ cargo build --release --workspace
 ```
 
 This builds two binaries:
-- `./target/release/scruple` — headless full node, solo miner controller, wallet CLI, and Nostr genesis verifier (zero GUI dependencies)
-- `./target/release/scruple-gui` — pure-Rust `eframe`/`egui` desktop node, HD wallet, and multi-threaded RandomX solo miner
+- `./target/release/scruple` — headless full node, rotating-address solo miner controller, wallet CLI, and Nostr genesis verifier (zero GUI dependencies)
+- `./target/release/scruple-gui` — unified Sparrow-grade pure-Rust `eframe`/`egui` desktop wallet, embedded full node, multi-wallet manager (`--wallets` / `--open` / `--wallet`), BYOE seed wizard, coin control, QR receive, `xsl2:` multisig cosigner, and multi-threaded RandomX solo miner with per-block rotating payout addresses
 
 ---
 
@@ -79,7 +79,8 @@ Check that:
 #    regenerated with a fresh random token on every node restart)
 ./target/release/scruple info --data-dir ./mainnet-data --rpc 127.0.0.1:18332
 
-# 4. Continuous headless solo miner (uses get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
+# 4. Continuous headless solo miner (uses get_block_template + submit_block RPC, 2s tip watcher,
+#    per-block rotating unused receive address when using --wallet, and Ctrl-C clean shutdown)
 ./target/release/scruple mine \
   --continuous \
   --data-dir ./mainnet-data \
@@ -89,9 +90,10 @@ Check that:
   --full-mem
 ```
 
-Or launch the desktop GUI with the same Nostr launch anchor:
+Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scruple-gui`):
 
 ```bash
+# Open a specific wallet file directly OR omit --wallet to manage multiple wallets in <data-dir>/wallets (--wallets / --open)
 ./target/release/scruple-gui \
   --network mainnet \
   --data-dir ./mainnet-data \
@@ -100,6 +102,8 @@ Or launch the desktop GUI with the same Nostr launch anchor:
   --genesis-time <NOSTR-CREATED-AT-UNIX-TS> \
   --seed <SEED-HOST:18333>
 ```
+
+`scruple-gui` embeds the full validating node in-process (`P2P`, cookie-auth `JSON-RPC`, `redb`, optional `--prune` / `--txindex` / `--rpc-cookie`) and provides eight Sparrow-grade tabs: **Overview & Miner** (live RandomX solo miner with per-block rotating payout address), **Activity** (chain-synced tx history + full Tx Detail modal), **Addresses** (even receive / odd change separation + inline labels), **Coins** (UTXO freeze/unfreeze, labels, multi-select Coin Control), **Send** (live mempool fee presets, `Send Max`, exact `TxBuildPreview`, two-step confirmation), **Receive** (fresh unused even address + QR code), **Multisig / Cosign** (`xsl2:` vault derivation & `PartialTx` sign/merge/finalize/broadcast), and **Node & Peers** (genesis anchor, recent blocks, mempool, active peers, ban list).
 
 ---
 

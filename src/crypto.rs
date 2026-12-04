@@ -5,7 +5,7 @@ use sqisign_rs::{CompressedSignature, Level1, PublicKey, SigningKey};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::params::{is_supported_addr_version, MAX_MULTISIG_KEYS};
+use crate::params::{is_supported_addr_version, Network, MAX_MULTISIG_KEYS};
 
 /// SQIsign Round-3 Level 1 public key size in bytes.
 pub const PK_LEN: usize = 83;
@@ -82,13 +82,181 @@ pub fn multisig_address_hash(
     Ok(blake3_domain(b"scruple-addr-v2", &data))
 }
 
-/// Format a versioned Scruple address as human-readable hex (`xsl1:<64-hex>` or `xsl2:<64-hex>`).
+/// Format a versioned Scruple address in legacy human-readable hex (`xsl1:<64-hex>` or `xsl2:<64-hex>`).
+///
+/// Retained for backward compatibility with existing wallet files and callers; prefer
+/// [`format_address_bech32m`] for checksummed, network-scoped user-facing addresses.
 pub fn format_address(version: u8, hash: &Hash32) -> String {
     format!("xsl{version}:{}", hex::encode(hash))
 }
 
-/// Parse a formatted Scruple address (`xsl1:<64-hex>` or `xsl2:<64-hex>`) into `(version, hash)`.
-pub fn parse_address(s: &str) -> Result<(u8, Hash32), String> {
+const BECH32M_CONST: u32 = 0x2bc8_30a3;
+const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+fn bech32_polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    let mut chk: u32 = 1;
+    for &v in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x01ff_ffff) << 5) ^ u32::from(v);
+        for (i, &g) in GEN.iter().enumerate() {
+            if ((top >> i) & 1) != 0 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
+}
+
+fn bech32_hrp_expand(hrp: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hrp.len() * 2 + 1);
+    for b in hrp.bytes() {
+        out.push(b >> 5);
+    }
+    out.push(0);
+    for b in hrp.bytes() {
+        out.push(b & 31);
+    }
+    out
+}
+
+fn bech32m_create_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
+    let mut values = bech32_hrp_expand(hrp);
+    values.extend_from_slice(data);
+    values.extend_from_slice(&[0u8; 6]);
+    let polymod = bech32_polymod(&values) ^ BECH32M_CONST;
+    let mut checksum = [0u8; 6];
+    for (i, slot) in checksum.iter_mut().enumerate() {
+        *slot = ((polymod >> (5 * (5 - i))) & 31) as u8;
+    }
+    checksum
+}
+
+fn bech32m_verify_checksum(hrp: &str, data: &[u8]) -> bool {
+    let mut values = bech32_hrp_expand(hrp);
+    values.extend_from_slice(data);
+    bech32_polymod(&values) == BECH32M_CONST
+}
+
+fn convert_bits(data: &[u8], from_bits: u32, to_bits: u32, pad: bool) -> Result<Vec<u8>, String> {
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let maxv: u32 = (1u32 << to_bits) - 1;
+    let mut out = Vec::with_capacity((data.len() * from_bits as usize).div_ceil(to_bits as usize));
+    for &val in data {
+        let v = u32::from(val);
+        if (v >> from_bits) != 0 {
+            return Err("invalid base32 value".into());
+        }
+        acc = (acc << from_bits) | v;
+        bits += from_bits;
+        while bits >= to_bits {
+            bits -= to_bits;
+            out.push(((acc >> bits) & maxv) as u8);
+        }
+    }
+    if pad {
+        if bits > 0 {
+            out.push(((acc << (to_bits - bits)) & maxv) as u8);
+        }
+    } else if bits >= from_bits || ((acc << (to_bits - bits)) & maxv) != 0 {
+        return Err("non-zero padding in Bech32m address".into());
+    }
+    Ok(out)
+}
+
+/// Return the canonical BIP-350 Bech32m human-readable prefix for `network`
+/// (`"xsl"` for Mainnet, `"txsl"` for Testnet, `"dxsl"` for Devnet).
+pub fn network_address_hrp(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "xsl",
+        Network::Testnet => "txsl",
+        Network::Devnet => "dxsl",
+    }
+}
+
+fn network_from_hrp(hrp: &str) -> Option<Network> {
+    match hrp {
+        "xsl" => Some(Network::Mainnet),
+        "txsl" => Some(Network::Testnet),
+        "dxsl" => Some(Network::Devnet),
+        _ => None,
+    }
+}
+
+/// Format a Scruple address using BIP-350 Bech32m with network-scoped HRP and a 6-character BCH
+/// typo-detection checksum (`xsl1p...` mainnet v1, `xsl1z...` mainnet v2, `txsl1...` testnet,
+/// `dxsl1...` devnet).
+pub fn format_address_bech32m(network: Network, version: u8, hash: &Hash32) -> String {
+    let hrp = network_address_hrp(network);
+    let mut data = Vec::with_capacity(1 + 52);
+    data.push(version & 31);
+    let words = convert_bits(hash, 8, 5, true).expect("32-byte hash converts to 5-bit words");
+    data.extend_from_slice(&words);
+    let checksum = bech32m_create_checksum(hrp, &data);
+
+    let mut out = String::with_capacity(hrp.len() + 1 + data.len() + 6);
+    out.push_str(hrp);
+    out.push('1');
+    for d in data.into_iter().chain(checksum) {
+        out.push(BECH32_CHARSET[d as usize] as char);
+    }
+    out
+}
+
+fn parse_bech32m_address(s: &str) -> Result<(Network, u8, Hash32), String> {
+    let has_lower = s.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = s.bytes().any(|b| b.is_ascii_uppercase());
+    if has_lower && has_upper {
+        return Err("Bech32m address must not mix uppercase and lowercase characters".into());
+    }
+    if s.bytes().any(|b| !(33..=126).contains(&b)) {
+        return Err("Bech32m address contains invalid ASCII characters".into());
+    }
+    let lower = s.to_ascii_lowercase();
+    let sep = lower
+        .rfind('1')
+        .ok_or_else(|| "invalid address format (expected Bech32m xsl1.../txsl1.../dxsl1... or xsl1:<64-hex>)".to_string())?;
+    let hrp = &lower[..sep];
+    let data_part = &lower[sep + 1..];
+    let network = network_from_hrp(hrp).ok_or_else(|| {
+        format!("unknown Scruple address prefix {hrp:?} (expected 'xsl', 'txsl', or 'dxsl')")
+    })?;
+    if data_part.len() < 7 {
+        return Err("Bech32m address payload too short".into());
+    }
+
+    let mut values = Vec::with_capacity(data_part.len());
+    for b in data_part.bytes() {
+        let pos = BECH32_CHARSET
+            .iter()
+            .position(|&c| c == b)
+            .ok_or_else(|| format!("invalid Bech32m character {:?}", b as char))?;
+        values.push(pos as u8);
+    }
+    if !bech32m_verify_checksum(hrp, &values) {
+        return Err("invalid Bech32m address checksum (possible typo)".into());
+    }
+
+    let payload = &values[..values.len() - 6];
+    let version = payload[0];
+    if !is_supported_addr_version(version) {
+        return Err(format!("unsupported address version {version}"));
+    }
+    let decoded = convert_bits(&payload[1..], 5, 8, false)?;
+    let hash: Hash32 = decoded
+        .try_into()
+        .map_err(|_| "Bech32m address hash must be exactly 32 bytes".to_string())?;
+    Ok((network, version, hash))
+}
+
+fn parse_legacy_hex_address(s: &str) -> Result<(u8, Hash32), String> {
     let (prefix, hex_part) = s
         .split_once(':')
         .ok_or_else(|| "address must look like xsl1:<64-hex> or xsl2:<64-hex>".to_string())?;
@@ -115,6 +283,45 @@ pub fn parse_address(s: &str) -> Result<(u8, Hash32), String> {
         .try_into()
         .map_err(|_| "address hash must be exactly 32 bytes".to_string())?;
     Ok((version, hash))
+}
+
+/// Parse either a checksummed network-scoped Bech32m address (`xsl1...`, `txsl1...`, `dxsl1...`)
+/// or a legacy hex address (`xsl1:<64-hex>`, `xsl2:<64-hex>`), returning
+/// `(network_opt, version, addr_hash)`.
+pub fn parse_address_with_network(s: &str) -> Result<(Option<Network>, u8, Hash32), String> {
+    let trimmed = s.trim();
+    if trimmed.contains(':') {
+        let (ver, hash) = parse_legacy_hex_address(trimmed)?;
+        Ok((None, ver, hash))
+    } else {
+        let (net, ver, hash) = parse_bech32m_address(trimmed)?;
+        Ok((Some(net), ver, hash))
+    }
+}
+
+/// Parse a Scruple address and verify that any network-scoped Bech32m prefix matches `expected`.
+/// Returns `(version, addr_hash, is_legacy_unchecksummed)`.
+pub fn parse_address_for_network(
+    s: &str,
+    expected: Network,
+) -> Result<(u8, Hash32, bool), String> {
+    let (net_opt, ver, hash) = parse_address_with_network(s)?;
+    match net_opt {
+        Some(net) if net != expected => Err(format!(
+            "address network mismatch: address is for {net:?} ({}1...), but active network is {expected:?} ({}1...)",
+            network_address_hrp(net),
+            network_address_hrp(expected)
+        )),
+        Some(_) => Ok((ver, hash, false)),
+        None => Ok((ver, hash, true)),
+    }
+}
+
+/// Parse a formatted Scruple address (Bech32m `xsl1...`/`txsl1...`/`dxsl1...` or legacy
+/// `xsl1:<64-hex>` / `xsl2:<64-hex>`) into `(version, hash)`.
+pub fn parse_address(s: &str) -> Result<(u8, Hash32), String> {
+    let (_net, ver, hash) = parse_address_with_network(s)?;
+    Ok((ver, hash))
 }
 
 /// Compute a binary Merkle root over a list of 32-byte leaves using domain-separated BLAKE3.
@@ -290,6 +497,56 @@ mod tests {
         assert!(parse_address(&format!("xsl2:{}", &hex64[..62])).is_err());
         assert!(parse_address(&format!("xsl1:{hex64}00")).is_err());
         assert!(parse_address("btc1:abcd").is_err());
+    }
+
+    #[test]
+    fn bech32m_addresses_roundtrip_detect_typos_and_enforce_network() {
+        use crate::params::{ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1};
+
+        let hash = [0x3au8; 32];
+        for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            for ver in [ADDR_VERSION_SQISIGN_L1, ADDR_VERSION_MULTISIG_SQISIGN_L1] {
+                let encoded = format_address_bech32m(net, ver, &hash);
+                assert!(encoded.starts_with(&format!("{}1", network_address_hrp(net))));
+                assert_eq!(parse_address(&encoded).unwrap(), (ver, hash));
+                assert_eq!(
+                    parse_address_with_network(&encoded).unwrap(),
+                    (Some(net), ver, hash)
+                );
+                assert_eq!(
+                    parse_address_for_network(&encoded, net).unwrap(),
+                    (ver, hash, false)
+                );
+                // All-uppercase Bech32m is valid per BIP-350.
+                assert_eq!(
+                    parse_address(&encoded.to_ascii_uppercase()).unwrap(),
+                    (ver, hash)
+                );
+                // Mixed case must be rejected.
+                let mut mixed = encoded.clone().into_bytes();
+                mixed[0] = mixed[0].to_ascii_uppercase();
+                assert!(parse_address(&String::from_utf8(mixed).unwrap()).is_err());
+
+                // Single-character typo anywhere in the payload/checksum must be rejected.
+                let mut typo = encoded.clone().into_bytes();
+                let idx = typo.len() - 3;
+                typo[idx] = if typo[idx] == b'q' { b'p' } else { b'q' };
+                assert!(parse_address(&String::from_utf8(typo).unwrap()).is_err());
+            }
+        }
+
+        // Cross-network mismatch must be rejected by parse_address_for_network.
+        let testnet_addr = format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &hash);
+        assert!(parse_address_for_network(&testnet_addr, Network::Mainnet).is_err());
+        assert!(parse_address_for_network(&testnet_addr, Network::Devnet).is_err());
+        assert!(parse_address_for_network(&testnet_addr, Network::Testnet).is_ok());
+
+        // Legacy hex still parses and flags `is_legacy = true`.
+        let legacy = format_address(ADDR_VERSION_SQISIGN_L1, &hash);
+        assert_eq!(
+            parse_address_for_network(&legacy, Network::Mainnet).unwrap(),
+            (ADDR_VERSION_SQISIGN_L1, hash, true)
+        );
     }
 
     #[test]

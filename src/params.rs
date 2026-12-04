@@ -20,8 +20,12 @@ pub const MAX_BLOCK_SIZE: usize = 1_000_000;
 /// Maximum serialized transaction size (keep comfortably under max block size).
 pub const MAX_TX_SIZE: usize = 100_000;
 
-/// Consensus dust floor: 0.00005 XSL (5,000 grains) minimum output (~14x the ~341-grain minimum
-/// spend fee at `MIN_RELAY_FEE_PER_BYTE = 1`) to prevent UTXO bloat.
+/// Consensus minimum output value: 1 grain (forbids 0-value spam outputs without permanently
+/// hard-coding a high fiat floor as supply remains scarce).
+pub const CONSENSUS_MIN_OUTPUT: u64 = 1;
+
+/// Non-consensus mempool/relay & wallet dust floor: 0.00005 XSL (5,000 grains) minimum standard
+/// output (~14x the ~341-grain minimum spend fee at `MIN_RELAY_FEE_PER_BYTE = 1`) to prevent UTXO bloat.
 pub const DUST_FLOOR: u64 = 5_000;
 
 /// Maximum inputs/outputs per transaction (keeps validation bounded).
@@ -42,8 +46,11 @@ pub const RANDOMX_EPOCH_LENGTH: u64 = 2_048;
 /// Lag (in blocks) before a new RandomX epoch activates its seed block hash.
 pub const RANDOMX_EPOCH_LAG: u64 = 64;
 
-/// Maximum seconds a block timestamp may be ahead of local wall clock.
-pub const MAX_FUTURE_BLOCK_TIME: u64 = 600;
+/// Maximum seconds a block timestamp may be ahead of local wall clock (20 minutes).
+pub const MAX_FUTURE_BLOCK_TIME: u64 = 1_200;
+
+/// Default mempool transaction expiration TTL in seconds (72 hours).
+pub const DEFAULT_MEMPOOL_TTL_SECS: u64 = 72 * 3_600;
 
 /// Supported block version (v1).
 pub const BLOCK_VERSION: u8 = 1;
@@ -136,7 +143,7 @@ impl NetworkParams {
             Network::Mainnet => Self {
                 network,
                 target_block_time_secs: 300, // 5 minutes
-                coinbase_maturity: 12,       // ~1 hour
+                coinbase_maturity: 24,       // ~2 hours
                 // Compact target: 0x1e0fffff (~1,048,577 expected RandomX hashes, ~2^20)
                 initial_target_bits: 0x1e0f_ffff,
                 max_target_bits: 0x1f7f_ffff,

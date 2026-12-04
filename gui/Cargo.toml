@@ -2,9 +2,10 @@
 name = "scruple-gui"
 version = "0.1.0-alpha.1"
 edition = "2021"
-description = "Minimalist pure-Rust desktop GUI for the Scruple (XSL / ℈) node and wallet"
+description = "Sparrow-grade pure-Rust desktop wallet, embedded full node, and solo miner for Scruple (XSL / ℈)"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive"] }
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
@@ -14,5 +15,8 @@ eframe = { version = "0.38", default-features = false, features = [
     "clipboard",
 ] }
 hex = "0.4"
+qrcode = { version = "0.14", default-features = false }
 scruple = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 zeroize = "1"

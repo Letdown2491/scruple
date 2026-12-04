@@ -25,6 +25,9 @@ const UNDO_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("undo
 const TX_INDEX_TABLE: TableDefinition<&[u8; 32], &[u8; 12]> = TableDefinition::new("tx_index");
 const INVALID_HEADERS_TABLE: TableDefinition<&[u8; 32], u8> =
     TableDefinition::new("invalid_headers");
+/// Compact monotonic index of every 32-byte output `addr_hash` ever confirmed on-chain
+/// (32 B/key, survives UTXO spends and pruning so BIP-44 gap-limit recovery never stops early).
+const SEEN_ADDRS_TABLE: TableDefinition<&[u8; 32], u8> = TableDefinition::new("seen_addrs");
 
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_GENESIS_HASH: &str = "genesis_hash";
@@ -34,6 +37,7 @@ const META_BEST_HEADER_HASH: &str = "best_header_hash";
 const META_BEST_HEADER_HEIGHT: &str = "best_header_height";
 const META_PRUNED_BELOW_HEIGHT: &str = "pruned_below_height";
 const META_TXINDEX_TIP_HASH: &str = "txindex_tip_hash";
+const META_SEEN_ADDRS_TIP_HASH: &str = "seen_addrs_tip_hash";
 
 /// Bitflags stored on each header entry in `HEADERS_TABLE`.
 pub const FLAG_HAS_BODY: u8 = 0x01;
@@ -165,6 +169,7 @@ impl ChainStore {
             let _ = w.open_table(UNDO_TABLE)?;
             let _ = w.open_table(TX_INDEX_TABLE)?;
             let _ = w.open_table(INVALID_HEADERS_TABLE)?;
+            let _ = w.open_table(SEEN_ADDRS_TABLE)?;
         }
         w.commit()?;
         Ok(())
@@ -280,6 +285,7 @@ impl ChainStore {
             meta_tbl.insert(META_BEST_HEADER_HASH, expected_hash.as_slice())?;
             meta_tbl.insert(META_BEST_HEADER_HEIGHT, 0u64.to_le_bytes().as_slice())?;
             meta_tbl.insert(META_PRUNED_BELOW_HEIGHT, 0u64.to_le_bytes().as_slice())?;
+            meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, expected_hash.as_slice())?;
         }
         w.commit()?;
 
@@ -567,6 +573,91 @@ impl ChainStore {
         Ok(indexed)
     }
 
+    /// Ensure `SEEN_ADDRS_TABLE` is synchronized up to the current active tip (O(1) no-op on
+    /// already-synced databases; one-time backfill on databases upgraded from earlier versions).
+    pub fn ensure_seen_addrs_synced(&self) -> Result<usize, StorageError> {
+        {
+            let r = self.db.begin_read()?;
+            let meta_tbl = r.open_table(META_TABLE)?;
+            let meta = read_meta_from_table(&meta_tbl)?;
+            if let Some(g) = meta_tbl.get(META_SEEN_ADDRS_TIP_HASH)? {
+                if decode_hash32(g.value(), META_SEEN_ADDRS_TIP_HASH)? == meta.tip_hash {
+                    return Ok(0);
+                }
+            }
+        }
+
+        let w = self.db.begin_write()?;
+        let mut added = 0usize;
+        {
+            let mut meta_tbl = w.open_table(META_TABLE)?;
+            let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let utxo_tbl = w.open_table(UTXOS_TABLE)?;
+            let mut seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
+
+            let meta = read_meta_from_table(&meta_tbl)?;
+
+            // Seed from active UTXO set first (covers pre-prune live outputs on pruned DBs).
+            for item in utxo_tbl.iter()? {
+                let (_, v) = item?;
+                let u = decode_utxo(v.value())?;
+                if seen_tbl.insert(&u.output.addr_hash, 1u8)?.is_none() {
+                    added += 1;
+                }
+            }
+
+            // Scan all available active blocks (skipping unspendable height-0 genesis burn).
+            let start_h = meta.pruned_below_height.max(1);
+            if meta.tip_height >= start_h {
+                for h in start_h..=meta.tip_height {
+                    let Some(hash_guard) = active_tbl.get(h)? else {
+                        continue;
+                    };
+                    let hash = *hash_guard.value();
+                    let Some(raw) = blk_tbl.get(&hash)? else {
+                        continue;
+                    };
+                    let block = Block::from_bytes(raw.value()).map_err(|e| {
+                        StorageError::Corrupt(format!("block decode at height {h}: {e}"))
+                    })?;
+                    for tx in &block.transactions {
+                        for out in &tx.outputs {
+                            if seen_tbl.insert(&out.addr_hash, 1u8)?.is_none() {
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, meta.tip_hash.as_slice())?;
+        }
+        w.commit()?;
+        Ok(added)
+    }
+
+    /// Return the subset of `addrs` that have ever appeared as a confirmed output on-chain
+    /// (whether currently unspent or already spent).
+    pub fn seen_addresses(&self, addrs: &[Hash32]) -> Result<Vec<Hash32>, StorageError> {
+        if addrs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let r = self.db.begin_read()?;
+        let seen_tbl = r.open_table(SEEN_ADDRS_TABLE)?;
+        let mut out = Vec::new();
+        let mut dedup = HashSet::with_capacity(addrs.len());
+        for addr in addrs {
+            if !dedup.insert(*addr) {
+                continue;
+            }
+            if seen_tbl.get(addr)?.is_some() {
+                out.push(*addr);
+            }
+        }
+        Ok(out)
+    }
+
     /// Read up to `count` active-chain headers starting at `from_height` in a single read
     /// transaction. For each height, returns `(height, header, tx_count, block_bytes)` where
     /// `tx_count` and `block_bytes` are `Some` iff the raw block body is stored (not pruned).
@@ -746,6 +837,7 @@ impl ChainStore {
             let mut addr_tbl = w.open_table(ADDR_UTXOS_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
             let mut tx_tbl = w.open_table(TX_INDEX_TABLE)?;
+            let mut seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
 
             hdr_tbl.insert(&commit.hash, encoded_entry.as_slice())?;
             blk_tbl.insert(&commit.hash, commit.raw_block)?;
@@ -780,6 +872,9 @@ impl ChainStore {
                 }
 
                 for (hash, undo) in active.undo_entries {
+                    for (_, spent_utxo) in &undo.spent {
+                        seen_tbl.insert(&spent_utxo.output.addr_hash, 1u8)?;
+                    }
                     let encoded_undo = encode_undo(&undo);
                     undo_tbl.insert(&hash, encoded_undo.as_slice())?;
                 }
@@ -810,10 +905,12 @@ impl ChainStore {
                         }
                     }
                     addr_tbl.insert(&addr_key, ())?;
+                    seen_tbl.insert(&utxo.output.addr_hash, 1u8)?;
                 }
 
                 meta_tbl.insert(META_TIP_HASH, active.new_tip_hash.as_slice())?;
                 meta_tbl.insert(META_TIP_HEIGHT, active.new_tip_height.to_le_bytes().as_slice())?;
+                meta_tbl.insert(META_SEEN_ADDRS_TIP_HASH, active.new_tip_hash.as_slice())?;
 
                 if let Some((removed_txids, added_txs)) = active.txindex_update {
                     for txid in removed_txids {

@@ -1763,6 +1763,26 @@ pub fn run_continuous_miner(
     config: &ContinuousMineConfig,
     stop: Arc<AtomicBool>,
 ) -> Result<ContinuousMineStats, String> {
+    run_continuous_miner_with_payout(config, stop, |_height, _used_addr| Ok(None))
+}
+
+/// Run a continuous local multi-threaded RandomX solo miner with a per-block payout rotation
+/// callback.
+///
+/// Each time a mined block is accepted via `submit_block`, `on_block_found(accepted_height,
+/// used_address)` is called. Returning `Ok(Some(next_address))` switches subsequent block
+/// templates immediately to `next_address`; returning `Ok(None)` keeps the current payout address.
+///
+/// `on_block_found` is NEVER called on stale-tip refreshes, rejected blocks, transient RPC errors,
+/// or clean shutdown without a found block, so fresh wallet addresses are never burned unnecessarily.
+pub fn run_continuous_miner_with_payout<F>(
+    config: &ContinuousMineConfig,
+    stop: Arc<AtomicBool>,
+    mut on_block_found: F,
+) -> Result<ContinuousMineStats, String>
+where
+    F: FnMut(u64, &str) -> Result<Option<String>, String>,
+{
     parse_address(&config.reward_address)?;
     if config.max_blocks == Some(0) {
         return Err("max_blocks must be >= 1".into());
@@ -1782,9 +1802,11 @@ pub fn run_continuous_miner(
     let poll_interval = config.poll_interval.max(Duration::from_millis(200));
     let stats_interval = config.stats_interval.max(Duration::from_secs(1));
 
+    let mut current_reward_address = config.reward_address.clone();
+
     eprintln!(
         "[miner] starting continuous solo miner -> rpc={} addr={} threads={} mode={mode_label}",
-        config.rpc_addr, config.reward_address, threads
+        config.rpc_addr, current_reward_address, threads
     );
 
     let mut miner = RandomXMiner::new(mode);
@@ -1847,7 +1869,7 @@ pub fn run_continuous_miner(
         let tpl = match call_rpc(
             &config.rpc_addr,
             "get_block_template",
-            serde_json::json!({ "address": &config.reward_address }),
+            serde_json::json!({ "address": &current_reward_address }),
             config.cookie.as_deref(),
         ) {
             Ok(v) => v,
@@ -1995,11 +2017,35 @@ pub fn run_continuous_miner(
                             .and_then(|v| v.as_u64())
                             .unwrap_or(height);
                         eprintln!(
-                            "[miner] FOUND BLOCK! height={accepted_h} hash={}.. pow={}.. became_tip={became_tip} (total_found={})",
+                            "[miner] FOUND BLOCK! height={accepted_h} hash={}.. pow={}.. payout={} became_tip={became_tip} (total_found={})",
                             &block_hash_hex[..16],
                             hex::encode(&pow_hash[..8]),
+                            current_reward_address,
                             stats.blocks_found
                         );
+                        match on_block_found(accepted_h, &current_reward_address) {
+                            Ok(Some(next_addr)) => {
+                                if let Err(e) = parse_address(&next_addr) {
+                                    fatal_err = Some(format!(
+                                        "invalid rotated payout address {next_addr:?}: {e}"
+                                    ));
+                                    break;
+                                }
+                                if next_addr != current_reward_address {
+                                    eprintln!(
+                                        "[miner] rotated next payout address -> {next_addr}"
+                                    );
+                                }
+                                current_reward_address = next_addr;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                fatal_err = Some(format!(
+                                    "failed to rotate mining payout address after block #{accepted_h}: {e}"
+                                ));
+                                break;
+                            }
+                        }
                     }
                     Err(e) => {
                         eprintln!("[miner] submit_block rejected (stale/orphan): {e}");
@@ -2724,6 +2770,58 @@ mod tests {
                 "expected error for params {bad}"
             );
         }
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuous_miner_with_payout_rotates_address_per_found_block() {
+        let dir = temp_dir("rotating_payout");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+
+        let (mut wallet, _) = crate::wallet::Wallet::create_new();
+        let initial_addr = wallet.keys[0].address.clone();
+        let mut rotated_addrs = vec![initial_addr.clone()];
+
+        let cfg = ContinuousMineConfig {
+            rpc_addr: addr_str,
+            cookie: Some(cookie),
+            reward_address: initial_addr,
+            threads: 1,
+            full_mem: false,
+            max_blocks: Some(3),
+            poll_interval: Duration::from_millis(200),
+            stats_interval: Duration::from_secs(60),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = run_continuous_miner_with_payout(&cfg, stop, |_height, _used| {
+            let next = wallet
+                .try_next_receive_address()
+                .map_err(|e| e.to_string())?;
+            rotated_addrs.push(next.address.clone());
+            Ok(Some(next.address.clone()))
+        })
+        .expect("mine 3 blocks with rotating payout");
+
+        assert_eq!(stats.blocks_found, 3);
+        // Initial + 3 rotations = 4 distinct even receive addresses (0, 2, 4, 6).
+        assert_eq!(rotated_addrs.len(), 4);
+        let uniq: HashSet<&String> = rotated_addrs.iter().collect();
+        assert_eq!(uniq.len(), 4);
+
+        // Verify blocks 1, 2, 3 paid out to addresses 0, 2, 4 respectively (distinct coinbase outputs).
+        let c = ctx.chain.lock().unwrap();
+        for h in 1..=3u64 {
+            let b = c.get_block_by_height(h).expect("mined block exists");
+            let cb_out = &b.transactions[0].outputs[0];
+            let paid = format_address(cb_out.addr_version, &cb_out.addr_hash);
+            assert_eq!(paid, rotated_addrs[(h - 1) as usize]);
+        }
+        drop(c);
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);

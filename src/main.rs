@@ -18,8 +18,8 @@ use scruple::params::{
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner, start_rpc, ChainInfo,
-    ContinuousMineConfig, SpendableUtxo, RPC_COOKIE_FILENAME,
+    call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner_with_payout, start_rpc,
+    ChainInfo, ContinuousMineConfig, SpendableUtxo, RPC_COOKIE_FILENAME,
 };
 use scruple::types::OutPoint;
 use scruple::wallet::{
@@ -847,6 +847,124 @@ fn print_mnemonic_backup(mnemonic: &str) {
     println!("========================================================================");
 }
 
+/// Check via JSON-RPC whether an address hash has ever been used (either holds live UTXOs,
+/// appears in confirmed on-chain history including spent outputs, or appears in the mempool).
+fn rpc_is_addr_used(rpc: &str, cookie: &str, hash: &Hash32) -> bool {
+    let hash_hex = hex::encode(hash);
+    if let Ok(val) = call_rpc(
+        rpc,
+        "utxos",
+        serde_json::json!({ "addr_hashes": [&hash_hex] }),
+        Some(cookie),
+    ) {
+        if serde_json::from_value::<Vec<SpendableUtxo>>(val)
+            .map(|list| !list.is_empty())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    if let Ok(val) = call_rpc(
+        rpc,
+        "address_history",
+        serde_json::json!({
+            "addr_hashes": [&hash_hex],
+            "include_mempool": true,
+            "limit": 1,
+        }),
+        Some(cookie),
+    ) {
+        if val.as_array().is_some_and(|arr| !arr.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve the active unused even receive address for mining without burning fresh addresses
+/// across restarts when no block has been found yet.
+///
+/// Returns `(address, derived_new)` where `derived_new` is `true` if a new HD/legacy key was
+/// appended to `wallet` and should be persisted to disk.
+fn resolve_unused_mining_address<F>(
+    wallet: &mut Wallet,
+    mut is_used: F,
+) -> Result<(String, bool), String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    let mut receive_keys: Vec<(Option<u32>, Hash32, String)> = Vec::new();
+    for k in &wallet.keys {
+        if k.is_change() {
+            continue;
+        }
+        if let Ok(h) = k.addr_hash() {
+            receive_keys.push((k.index, h, k.address.clone()));
+        }
+    }
+    receive_keys.sort_by_key(|(idx, _, _)| match idx {
+        Some(i) => (0u8, *i),
+        None => (1u8, u32::MAX),
+    });
+
+    let mut highest_used_hd: Option<u32> = None;
+    let mut statuses: Vec<(Option<u32>, String, bool)> = Vec::with_capacity(receive_keys.len());
+    for (idx, h, addr) in receive_keys {
+        let used = is_used(&h);
+        if used {
+            if let Some(i) = idx {
+                highest_used_hd = Some(highest_used_hd.map_or(i, |prev| prev.max(i)));
+            }
+        }
+        statuses.push((idx, addr, used));
+    }
+
+    for (idx, addr, used) in statuses {
+        if used {
+            continue;
+        }
+        if let Some(i) = idx {
+            if highest_used_hd.is_some_and(|hi| i <= hi) {
+                continue;
+            }
+        }
+        return Ok((addr, false));
+    }
+
+    let rec = wallet
+        .try_next_unused_receive_address(is_used)
+        .map_err(|e| e.to_string())?;
+    Ok((rec.address.clone(), true))
+}
+
+/// Auto-label a newly mined receive address & coinbase outpoint (if unlabeled) and rotate to the
+/// next unused even receive address for the following block.
+fn rotate_mining_address_after_block<F>(
+    wallet: &mut Wallet,
+    mined_addr: &str,
+    height: u64,
+    mut is_used: F,
+) -> Result<String, String>
+where
+    F: FnMut(&Hash32) -> bool,
+{
+    if height > 0 {
+        let label = format!("Mined block #{height}");
+        if wallet.get_label(mined_addr).is_none() {
+            wallet.set_label(mined_addr.to_string(), label.clone());
+        }
+        let coinbase_op_key = format!("{height}:0:0");
+        if wallet.get_label(&coinbase_op_key).is_none() {
+            wallet.set_label(coinbase_op_key, label);
+        }
+    }
+    let mined_hash = parse_address(mined_addr).ok().map(|(_, h)| h);
+    let (next_addr, _derived) = resolve_unused_mining_address(wallet, |h| {
+        mined_hash == Some(*h) || is_used(h)
+    })?;
+    Ok(next_addr)
+}
+
 /// Load an existing wallet, obtaining the passphrase from `--passphrase`/`$SCRUPLE_PASSPHRASE`
 /// or (for encrypted files) an echo-free prompt. Returns the wallet plus the passphrase to use
 /// when saving it back, so an encrypted wallet is never re-saved in plaintext.
@@ -1528,18 +1646,38 @@ fn run() -> Result<(), String> {
             threads,
             full_mem,
         } => {
-            let address = if let Some(addr) = to {
-                addr
+            struct ActiveMiningWallet {
+                path: PathBuf,
+                wallet: Wallet,
+                save_pass: Option<Zeroizing<String>>,
+                _lock: WalletFileLock,
+            }
+
+            let (rpc_cookie, mut current_address, mut mining_wallet): (
+                String,
+                String,
+                Option<ActiveMiningWallet>,
+            ) = if let Some(addr) = to {
+                parse_address(&addr)?;
+                let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+                (rpc_cookie, addr, None)
             } else {
                 let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
-                let _wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
+                // Acquire exclusive wallet lock BEFORE reading the RPC cookie so concurrent
+                // access is always reported cleanly even if the node cookie is absent.
+                let wallet_lock =
+                    WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
+                let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 if !path.exists() {
-                    let passphrase = new_wallet_passphrase(passphrase, false)?;
-                    let (w, mnemonic) = Wallet::create_new();
+                    let save_pass = new_wallet_passphrase(passphrase, false)?;
+                    let (mut w, mnemonic) = Wallet::create_new();
                     let mnemonic = Zeroizing::new(mnemonic);
-                    w.save_with_passphrase(&path, pass_str(&passphrase))
+                    let (addr, _derived) = resolve_unused_mining_address(&mut w, |h| {
+                        rpc_is_addr_used(&rpc, &rpc_cookie, h)
+                    })?;
+                    w.save_with_passphrase(&path, pass_str(&save_pass))
                         .map_err(|e| e.to_string())?;
-                    if passphrase.is_none() {
+                    if save_pass.is_none() {
                         eprintln!(
                             "[warn] auto-created UNENCRYPTED mining wallet at {} (mode 0600); for encrypted storage create one first with `scruple wallet new --wallet {} --encrypt` or set ${PASSPHRASE_ENV}",
                             path.display(),
@@ -1548,22 +1686,40 @@ fn run() -> Result<(), String> {
                     }
                     println!("Created new HD mining wallet in {}:", path.display());
                     print_mnemonic_backup(&mnemonic);
-                    println!("Mining to address [0]: {}", w.keys[0].address);
-                    w.keys[0].address.clone()
+                    println!("Mining to fresh receive address: {addr}");
+                    (
+                        rpc_cookie,
+                        addr,
+                        Some(ActiveMiningWallet {
+                            path,
+                            wallet: w,
+                            save_pass,
+                            _lock: wallet_lock,
+                        }),
+                    )
                 } else {
-                    let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&path, passphrase)?;
-                    if w.keys.is_empty() {
-                        let rec = w.try_next_address().map_err(|e| e.to_string())?;
+                    let (mut w, _was_encrypted, save_pass) =
+                        load_existing_wallet(&path, passphrase)?;
+                    let (addr, derived) = resolve_unused_mining_address(&mut w, |h| {
+                        rpc_is_addr_used(&rpc, &rpc_cookie, h)
+                    })?;
+                    if derived {
                         w.save_with_passphrase(&path, pass_str(&save_pass))
                             .map_err(|e| e.to_string())?;
-                        println!("Generated new mining address: {}", rec.address);
-                        rec.address.clone()
-                    } else {
-                        w.keys[0].address.clone()
                     }
+                    println!("Mining to fresh receive address (rotates per block): {addr}");
+                    (
+                        rpc_cookie,
+                        addr,
+                        Some(ActiveMiningWallet {
+                            path,
+                            wallet: w,
+                            save_pass,
+                            _lock: wallet_lock,
+                        }),
+                    )
                 }
             };
-            let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
             let thread_count = threads.max(1);
             if continuous {
                 signals::install_stop_handlers();
@@ -1582,17 +1738,34 @@ fn run() -> Result<(), String> {
                         }
                     })
                 };
+                let rpc_cb = rpc.clone();
+                let cookie_cb = rpc_cookie.clone();
                 let cfg = ContinuousMineConfig {
                     rpc_addr: rpc,
                     cookie: Some(rpc_cookie),
-                    reward_address: address,
+                    reward_address: current_address,
                     threads: thread_count,
                     full_mem,
                     max_blocks: blocks,
                     poll_interval: Duration::from_secs(2),
                     stats_interval: Duration::from_secs(5),
                 };
-                let res = run_continuous_miner(&cfg, stop);
+                let res =
+                    run_continuous_miner_with_payout(&cfg, stop, |accepted_h, used_addr| {
+                        let Some(mw) = mining_wallet.as_mut() else {
+                            return Ok(None);
+                        };
+                        let next_addr = rotate_mining_address_after_block(
+                            &mut mw.wallet,
+                            used_addr,
+                            accepted_h,
+                            |h| rpc_is_addr_used(&rpc_cb, &cookie_cb, h),
+                        )?;
+                        mw.wallet
+                            .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
+                            .map_err(|e| e.to_string())?;
+                        Ok(Some(next_addr))
+                    });
                 bridge_done.store(true, Ordering::SeqCst);
                 let _ = stop_bridge.join();
                 let stats = res?;
@@ -1610,19 +1783,60 @@ fn run() -> Result<(), String> {
                 eprintln!(
                     "[mine] requesting synchronous RPC mine (blocks={target_blocks}, threads={thread_count}); tip: on mainnet/testnet prefer `scruple mine --continuous` for live H/s, 2s stale-tip cancellation, and Ctrl-C shutdown"
                 );
-                let res = call_rpc_with_timeout(
-                    &rpc,
-                    "mine",
-                    serde_json::json!({
-                        "address": address,
-                        "blocks": target_blocks,
-                        "threads": thread_count,
-                        "full_mem": full_mem,
-                    }),
-                    Some(&rpc_cookie),
-                    None,
-                )?;
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                if let Some(mut mw) = mining_wallet {
+                    let mut all_mined: Vec<serde_json::Value> = Vec::new();
+                    for _ in 0..target_blocks {
+                        let res = call_rpc_with_timeout(
+                            &rpc,
+                            "mine",
+                            serde_json::json!({
+                                "address": &current_address,
+                                "blocks": 1,
+                                "threads": thread_count,
+                                "full_mem": full_mem,
+                            }),
+                            Some(&rpc_cookie),
+                            None,
+                        )?;
+                        let mut accepted_h = 0u64;
+                        if let Some(arr) = res.get("mined").and_then(|v| v.as_array()) {
+                            for entry in arr {
+                                if let Some(h) = entry.get("height").and_then(|v| v.as_u64()) {
+                                    accepted_h = h;
+                                }
+                                all_mined.push(entry.clone());
+                            }
+                        }
+                        current_address = rotate_mining_address_after_block(
+                            &mut mw.wallet,
+                            &current_address,
+                            accepted_h,
+                            |h| rpc_is_addr_used(&rpc, &rpc_cookie, h),
+                        )?;
+                        mw.wallet
+                            .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "mined": all_mined }))
+                            .unwrap()
+                    );
+                } else {
+                    let res = call_rpc_with_timeout(
+                        &rpc,
+                        "mine",
+                        serde_json::json!({
+                            "address": current_address,
+                            "blocks": target_blocks,
+                            "threads": thread_count,
+                            "full_mem": full_mem,
+                        }),
+                        Some(&rpc_cookie),
+                        None,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                }
             }
         }
         Commands::Balance {
@@ -2415,5 +2629,124 @@ mod tests {
             }
             _ => panic!("expected Send"),
         }
+    }
+
+    #[test]
+    fn cli_mining_address_reuses_unused_and_rotates_on_found_block() {
+        let (mut w, _) = Wallet::create_new();
+        let addr0 = w.keys[0].address.clone();
+        let hash0 = w.keys[0].addr_hash().unwrap();
+
+        // No block found yet: repeated resolves reuse addr0 without deriving extra keys.
+        let mut used: HashSet<Hash32> = HashSet::new();
+        let (first, derived1) = resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
+        assert_eq!(first, addr0);
+        assert!(!derived1);
+        let (again, derived2) = resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
+        assert_eq!(again, addr0);
+        assert!(!derived2);
+        assert_eq!(w.keys.len(), 1);
+
+        // Block #1 found to addr0 -> labels addr0 & 1:0:0, rotates to fresh even index 2.
+        used.insert(hash0);
+        let addr2 =
+            rotate_mining_address_after_block(&mut w, &addr0, 1, |h| used.contains(h)).unwrap();
+        assert_ne!(addr2, addr0);
+        assert_eq!(w.get_label(&addr0), Some("Mined block #1"));
+        assert_eq!(w.get_label("1:0:0"), Some("Mined block #1"));
+        let key2_hash = {
+            let key2 = w.keys.iter().find(|k| k.address == addr2).unwrap();
+            assert_eq!(key2.index, Some(2));
+            assert!(!key2.is_change());
+            key2.addr_hash().unwrap()
+        };
+
+        // Restart before finding block #2 -> reuses addr2 without burning it.
+        let (reused2, derived3) =
+            resolve_unused_mining_address(&mut w, |h| used.contains(h)).unwrap();
+        assert_eq!(reused2, addr2);
+        assert!(!derived3);
+
+        // Block #2 found to addr2 -> rotates to fresh even index 4.
+        used.insert(key2_hash);
+        let addr4 =
+            rotate_mining_address_after_block(&mut w, &addr2, 2, |h| used.contains(h)).unwrap();
+        assert_ne!(addr4, addr2);
+        assert_ne!(addr4, addr0);
+        assert_eq!(w.get_label(&addr2), Some("Mined block #2"));
+        let key4 = w.keys.iter().find(|k| k.address == addr4).unwrap();
+        assert_eq!(key4.index, Some(4));
+    }
+
+    #[test]
+    fn rpc_is_addr_used_detects_spent_history_and_mempool_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_cli_rpc_used_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+
+        let (mut miner, _) = Wallet::create_new();
+        let addr0_hash = miner.keys[0].addr_hash().unwrap();
+        let addr2_hash = miner.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let addr4_hash = miner.try_next_receive_address().unwrap().addr_hash().unwrap();
+        let (bob, _) = Wallet::create_new();
+        let bob_hash = bob.keys[0].addr_hash().unwrap();
+
+        // Mine block 1 to addr0, blocks 2-3 to bob so block 1 matures on devnet (maturity=2).
+        chain.mine_one_block(addr0_hash, &mut pow).unwrap();
+        chain.mine_one_block(bob_hash, &mut pow).unwrap();
+        chain.mine_one_block(bob_hash, &mut pow).unwrap();
+
+        // Spend addr0's entire UTXO to bob (confirm in block 4) so addr0 now has 0 live UTXOs!
+        let utxos0 = chain.utxos_for_addresses(&[addr0_hash]);
+        let spend_all = miner
+            .build_and_sign_tx(&utxos0, bob_hash, 99_900_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(spend_all).unwrap();
+        chain.mine_one_block(bob_hash, &mut pow).unwrap();
+        assert!(chain.utxos_for_addresses(&[addr0_hash]).is_empty());
+
+        // Also send an UNCONFIRMED mempool payment to addr2 (0 live UTXOs, only in mempool).
+        let bob_utxos = chain.utxos_for_addresses(&[bob_hash]);
+        let mature_bob: Vec<_> = bob_utxos
+            .into_iter()
+            .filter(|(op, _)| op.height == 2)
+            .collect();
+        let mut bob_mut = bob;
+        let mp_tx = bob_mut
+            .build_and_sign_tx(&mature_bob, addr2_hash, 50_000_000, 100_000)
+            .unwrap();
+        chain.add_to_mempool(mp_tx).unwrap();
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (rpc_sock, cookie) =
+            scruple::rpc::start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let rpc_addr = rpc_sock.to_string();
+
+        // addr0 was spent (0 UTXOs) -> MUST still be detected as used via address_history!
+        assert!(rpc_is_addr_used(&rpc_addr, &cookie, &addr0_hash));
+        // addr2 has an unconfirmed mempool output -> MUST be detected as used!
+        assert!(rpc_is_addr_used(&rpc_addr, &cookie, &addr2_hash));
+        // addr4 has never been used -> MUST return false!
+        assert!(!rpc_is_addr_used(&rpc_addr, &cookie, &addr4_hash));
+
+        // Resolving mining address skips both spent addr0 and mempool-used addr2, returning addr4!
+        let (picked, derived) =
+            resolve_unused_mining_address(&mut miner, |h| rpc_is_addr_used(&rpc_addr, &cookie, h))
+                .unwrap();
+        assert!(!derived);
+        assert_eq!(picked, miner.keys.iter().find(|k| k.index == Some(4)).unwrap().address);
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
