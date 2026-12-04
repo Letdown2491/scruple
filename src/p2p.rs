@@ -4353,16 +4353,27 @@ mod tests {
         );
         let _dev_addr = start_p2p_with_addr(Arc::clone(&ctx_dev)).unwrap();
 
-        // Both nodes should reject the mismatched magic and end up with 0 connected peers.
+        // At least one side reads the mismatched magic first, bans the peer, and closes the TCP
+        // stream (on Windows, closing with unread bytes can send RST so the other side sees
+        // ConnectionReset instead of BadMagic); either way both nodes end up with 0 connected peers.
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline
-            && (!ctx_test.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                || !ctx_dev.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            && !ctx_test.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            && !ctx_dev.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
         {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(ctx_test.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        assert!(ctx_dev.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(
+            ctx_test.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                || ctx_dev.is_banned(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        // Wait briefly for both sides to tear down the rejected connection.
+        let teardown_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < teardown_deadline
+            && (ctx_test.connected_peer_count() > 0 || ctx_dev.connected_peer_count() > 0)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(ctx_test.connected_peer_count(), 0);
         assert_eq!(ctx_dev.connected_peer_count(), 0);
 
