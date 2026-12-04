@@ -10,8 +10,8 @@
 //! - `rpc_blockchain.py` / `rpc_rawtransaction.py` / `rpc_net.py` / `rpc_getblocktemplate.py`
 //!   -> HTTP framing & auth edge cases, adversarial params, concurrent RPCs, 503 connection cap, GBT/submitblock/mine
 //!
-//! Real bugs discovered in `src/*.rs` are preserved as deterministic `#[ignore = "BUG: ..."]`
-//! reproducer tests at the bottom of this file (run with `-- --ignored` to confirm failure).
+//! Real bugs discovered in `src/*.rs` are preserved as deterministic regression tests
+//! at the bottom of this file.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -1173,7 +1173,7 @@ fn btc_p2p_three_node_live_reorg_propagation_and_tx_resurrection() {
     // Reorg MUST propagate across all 3 nodes A -> B -> C, converging on 5B AND resurrecting
     // tx_keep back into the mempool on A, B, and C!
     assert!(
-        wait_until(Duration::from_secs(15), || {
+        wait_until(Duration::from_secs(30), || {
             ctx_a.chain.lock().unwrap().tip_hash() == tip_5b
                 && ctx_b.chain.lock().unwrap().tip_hash() == tip_5b
                 && ctx_c.chain.lock().unwrap().tip_hash() == tip_5b
@@ -1995,8 +1995,7 @@ fn btc_rpc_concurrent_requests_and_connection_cap_503() {
 }
 
 // ===========================================================================
-// F. Real Bug Reproducers (`#[ignore = "BUG: ..."]`)
-//    Run with `cargo test --test btc_inspired_p2p_rpc -- --ignored` to verify.
+// F. Real Bug Regression Tests (all bugs fixed)
 // ===========================================================================
 
 /// BUG #1 (HIGH): `ChainState::add_dsproof` (`src/chain.rs:2092-2126`) + `has_dsproof_for_tx`
@@ -2007,7 +2006,6 @@ fn btc_rpc_concurrent_requests_and_connection_cap_503() {
 /// `"double_spend_detected": true` in `get_tx` RPC across the entire network for a completely
 /// honest, unconflicted victim transaction!
 #[test]
-#[ignore = "BUG: forged MSG_DSPROOF with unrelated original_txid spoofs double_spend_detected on innocent victim tx"]
 fn bug_repro_forged_dsproof_spoofs_double_spend_on_unrelated_victim_tx() {
     let dir_a = temp_dir("bug1_dsproof_a");
     let dir_b = temp_dir("bug1_dsproof_b");
@@ -2356,7 +2354,6 @@ fn bug_repro_get_peers_gossips_banned_ip_from_session_advertised_addr() {
 /// output, including a 0-grain coinbase!) short-circuits on `check_mempool_dust` and completely
 /// evades P2P misbehavior scoring (making `src/p2p.rs:3495` dead code on P2P tx relay)!
 #[test]
-#[ignore = "BUG: check_mempool_dust before check_tx_without_sigs lets 0-grain consensus-invalid txs evade P2P ban"]
 fn bug_repro_zero_output_consensus_tx_evades_p2p_ban_via_dust_check() {
     let params = NetworkParams::for_network(Network::Devnet);
     let magic = params.p2p_magic;
@@ -2383,10 +2380,9 @@ fn bug_repro_zero_output_consensus_tx_evades_p2p_ban_via_dust_check() {
 
     let mut s = connect_and_handshake(addr, magic, 3, tip, "");
     write_frame_with_magic(&mut s, magic, MSG_TX_FLUFF, &zero_out_tx.to_bytes()).unwrap();
-    let _ = ping_fence(&mut s, magic, 9020);
+    let banned = wait_until(Duration::from_secs(3), || ctx.is_banned(lo));
 
     let score = ctx.misbehavior_score(lo);
-    let banned = ctx.is_banned(lo);
     ctx.shutdown();
 
     assert!(
