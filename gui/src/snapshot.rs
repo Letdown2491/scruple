@@ -69,6 +69,8 @@ pub struct ChainTxHistoryRow {
     pub wallet_inputs: Vec<HistoryInput>,
     pub wallet_outputs: Vec<HistoryOutput>,
     pub external_outputs: Vec<HistoryOutput>,
+    /// Formatted `xsl1:` / `xsl2:` addresses keyed by `out_index` for explorer links.
+    pub output_addrs: HashMap<u32, String>,
     pub raw_hex: String,
 }
 
@@ -199,7 +201,10 @@ where
         let mut first_addr: Option<String> = None;
         let mut wallet_outputs = Vec::new();
         let mut external_outputs = Vec::new();
+        let mut output_addrs = HashMap::new();
         for (idx, out) in tx.outputs.iter().enumerate() {
+            let formatted = format_address(out.addr_version, &out.addr_hash);
+            output_addrs.insert(idx as u32, formatted.clone());
             let item = HistoryOutput {
                 out_index: idx as u32,
                 addr_hash: hex::encode(out.addr_hash),
@@ -208,7 +213,7 @@ where
             if owned_hashes.contains(&out.addr_hash) {
                 mined_amount = mined_amount.saturating_add(out.amount);
                 if first_addr.is_none() {
-                    first_addr = Some(format_address(out.addr_version, &out.addr_hash));
+                    first_addr = Some(formatted);
                 }
                 wallet_outputs.push(item);
             } else {
@@ -238,6 +243,7 @@ where
             wallet_inputs: Vec::new(),
             wallet_outputs,
             external_outputs,
+            output_addrs,
             raw_hex: hex::encode(raw),
         });
     }
@@ -271,8 +277,11 @@ where
     let mut first_my_addr: Option<String> = None;
     let mut wallet_outputs = Vec::new();
     let mut external_outputs = Vec::new();
+    let mut output_addrs = HashMap::new();
     for (idx, out) in tx.outputs.iter().enumerate() {
         total_out = total_out.saturating_add(out.amount);
+        let formatted = format_address(out.addr_version, &out.addr_hash);
+        output_addrs.insert(idx as u32, formatted.clone());
         let item = HistoryOutput {
             out_index: idx as u32,
             addr_hash: hex::encode(out.addr_hash),
@@ -281,13 +290,13 @@ where
         if owned_hashes.contains(&out.addr_hash) {
             my_out = my_out.saturating_add(out.amount);
             if first_my_addr.is_none() {
-                first_my_addr = Some(format_address(out.addr_version, &out.addr_hash));
+                first_my_addr = Some(formatted);
             }
             wallet_outputs.push(item);
         } else {
             external_out = external_out.saturating_add(out.amount);
             if first_external_addr.is_none() {
-                first_external_addr = Some(format_address(out.addr_version, &out.addr_hash));
+                first_external_addr = Some(formatted);
             }
             external_outputs.push(item);
         }
@@ -352,6 +361,7 @@ where
         wallet_inputs,
         wallet_outputs,
         external_outputs,
+        output_addrs,
         raw_hex: hex::encode(raw),
     })
 }
@@ -449,6 +459,7 @@ pub fn merge_history_rows(
             wallet_inputs: Vec::new(),
             wallet_outputs: Vec::new(),
             external_outputs: Vec::new(),
+            output_addrs: HashMap::new(),
             raw_hex: String::new(),
         };
         if row.confirmed {

@@ -3,6 +3,7 @@
 
 mod byoe;
 mod dialogs;
+mod explorer;
 mod fees;
 mod icons;
 mod miner;
@@ -115,6 +116,19 @@ struct Args {
 
 // ---------------------------------------------------------------- formatting & helpers
 
+pub(crate) fn fmt_grains(grains: u64) -> String {
+    let digits = grains.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub(crate) fn fmt_xsl(grains: u64) -> String {
     let whole = grains / GRAINS_PER_SCRUPLE;
     let frac = grains % GRAINS_PER_SCRUPLE;
@@ -128,14 +142,14 @@ pub(crate) fn fmt_xsl(grains: u64) -> String {
 }
 
 pub(crate) fn fmt_xsl_sym(grains: u64) -> String {
-    format!("{SYMBOL}{} {TICKER}", fmt_xsl(grains))
+    format!("{SYMBOL} {} {TICKER}", fmt_xsl(grains))
 }
 
 pub(crate) fn fmt_xsl_signed(grains: i64) -> String {
     if grains < 0 {
-        format!("-{SYMBOL}{}", fmt_xsl(grains.unsigned_abs()))
+        format!("-{SYMBOL} {}", fmt_xsl(grains.unsigned_abs()))
     } else {
-        format!("+{SYMBOL}{}", fmt_xsl(grains as u64))
+        format!("+{SYMBOL} {}", fmt_xsl(grains as u64))
     }
 }
 
@@ -343,6 +357,19 @@ pub(crate) enum Dialog {
         name: String,
         mnemonic: Zeroizing<String>,
     },
+    BackupSeed {
+        name: String,
+        path: PathBuf,
+        requires_passphrase: bool,
+        passphrase_input: String,
+        confirmed: bool,
+        revealed_mnemonic: Option<Zeroizing<String>>,
+        revealed_master_seed_hex: Option<Zeroizing<String>>,
+        show_master_seed_hex: bool,
+        is_hd: bool,
+        has_mnemonic: bool,
+        error: Option<String>,
+    },
     Import {
         name: String,
         target_path: Option<PathBuf>,
@@ -418,6 +445,20 @@ impl Dialog {
             } => {
                 passphrase.zeroize();
                 confirm.zeroize();
+            }
+            Dialog::BackupSeed {
+                passphrase_input,
+                revealed_mnemonic,
+                revealed_master_seed_hex,
+                ..
+            } => {
+                passphrase_input.zeroize();
+                if let Some(mut m) = revealed_mnemonic.take() {
+                    m.zeroize();
+                }
+                if let Some(mut s) = revealed_master_seed_hex.take() {
+                    s.zeroize();
+                }
             }
             Dialog::Backup { .. }
             | Dialog::ConfirmSend { .. }
@@ -557,6 +598,45 @@ impl ScrupleApp {
 
     pub(crate) fn set_err(&mut self, msg: impl Into<String>) {
         self.status_msg = Some((true, msg.into(), Instant::now()));
+    }
+
+    pub(crate) fn open_explorer_url(&mut self, url: &str) {
+        if let Err(e) = explorer::open_explorer_url(url) {
+            self.set_err(e);
+        }
+    }
+
+    pub(crate) fn open_backup_seed_dialog(&mut self) {
+        let info = {
+            let guard = self.active_wallet.lock().unwrap();
+            guard.as_ref().map(|aw| {
+                (
+                    aw.name.clone(),
+                    aw.path.clone(),
+                    aw.encrypted,
+                    aw.wallet.is_hd(),
+                    aw.wallet.has_recovery_mnemonic(),
+                )
+            })
+        };
+        match info {
+            Some((name, path, encrypted, is_hd, has_mnemonic)) => {
+                self.dialog = Some(Dialog::BackupSeed {
+                    name,
+                    path,
+                    requires_passphrase: encrypted,
+                    passphrase_input: String::new(),
+                    confirmed: false,
+                    revealed_mnemonic: None,
+                    revealed_master_seed_hex: None,
+                    show_master_seed_hex: false,
+                    is_hd,
+                    has_mnemonic,
+                    error: None,
+                });
+            }
+            None => self.set_err("Open or unlock a wallet first."),
+        }
     }
 
     pub(crate) fn mark_copied(&mut self, key: &str) {
@@ -938,8 +1018,9 @@ impl ScrupleApp {
             }
             if amt < DUST_FLOOR {
                 return Err(format!(
-                    "Amount {} is below dust floor ({DUST_FLOOR} grains / {})",
+                    "Amount {} is below dust floor ({} grains / {})",
                     fmt_xsl_sym(amt),
+                    fmt_grains(DUST_FLOOR),
                     fmt_xsl_sym(DUST_FLOOR),
                 ));
             }
@@ -1067,9 +1148,10 @@ impl ScrupleApp {
                     self.set_err(format!("Broadcasted tx, but wallet save failed: {e}"));
                 } else {
                     self.set_ok(format!(
-                        "Broadcasted SQIsign tx {} ({size} B, sent {}, fee {paid_fee} gr / {:.2} gr/B)",
+                        "Broadcasted SQIsign tx {} ({size} B, sent {}, fee {} gr / {:.2} gr/B)",
                         short(&hex::encode(txid), 10),
                         fmt_xsl_sym(built_preview.send_amount),
+                        fmt_grains(paid_fee),
                         paid_fee as f64 / size.max(1) as f64
                     ));
                 }
@@ -1553,12 +1635,22 @@ mod tests {
         assert_eq!(parse_scruples("0.1").unwrap(), 10_000_000);
         assert_eq!(parse_scruples("0.00000001").unwrap(), 1);
         assert_eq!(parse_scruples("℈0.00005").unwrap(), DUST_FLOOR);
+        assert_eq!(parse_scruples("℈ 0.00005").unwrap(), DUST_FLOOR);
+        assert_eq!(fmt_xsl_sym(GRAINS_PER_SCRUPLE), "℈ 1.00 XSL");
+        assert_eq!(fmt_xsl_signed(GRAINS_PER_SCRUPLE as i64), "+℈ 1.00");
+        assert_eq!(fmt_xsl_signed(-(GRAINS_PER_SCRUPLE as i64)), "-℈ 1.00");
         assert!(parse_scruples("-1").is_err());
         assert!(parse_scruples("NaN").is_err());
         assert!(parse_scruples("1e20").is_err());
         assert!(parse_scruples("0.000000001").is_err());
         assert_eq!(fmt_xsl(DUST_FLOOR), "0.00005");
         assert_eq!(fmt_xsl(GRAINS_PER_SCRUPLE), "1.00");
+        assert_eq!(fmt_grains(0), "0");
+        assert_eq!(fmt_grains(999), "999");
+        assert_eq!(fmt_grains(1_000), "1,000");
+        assert_eq!(fmt_grains(DUST_FLOOR), "5,000");
+        assert_eq!(fmt_grains(GRAINS_PER_SCRUPLE), "100,000,000");
+        assert_eq!(fmt_grains(1_749_994_359), "1,749,994,359");
 
         let args = Args::try_parse_from(["scruple-gui"]).unwrap();
         assert_eq!(args.network, Network::Mainnet);
