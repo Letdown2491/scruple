@@ -78,15 +78,18 @@ struct Args {
     /// Initial tab: overview, activity, addresses, coins, send, receive, multisig, node
     #[arg(long, default_value = "overview")]
     tab: String,
-    /// TCP P2P bind address (defaults to 127.0.0.1:<network default_p2p_port>)
+    /// TCP P2P bind address (defaults to 0.0.0.0:<network default_p2p_port>; use --no-listen for outbound-only mode)
     #[arg(long)]
     p2p: Option<String>,
     /// HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>)
     #[arg(long)]
     rpc: Option<String>,
-    /// Public reachable numeric IP:port advertised in P2P HELLO instead of --p2p
+    /// Optional explicit public numeric IP:port advertised in P2P HELLO instead of auto-discovery
     #[arg(long)]
     external_addr: Option<String>,
+    /// Disable inbound P2P listening and peer discovery announcement (outbound-only private mode)
+    #[arg(long, default_value_t = false)]
+    no_listen: bool,
     /// Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
     #[arg(long = "peer")]
     peers: Vec<String>,
@@ -96,6 +99,9 @@ struct Args {
     /// Disable built-in network DNS seed resolution
     #[arg(long, default_value_t = false)]
     no_dns_seeds: bool,
+    /// Maximum concurrent inbound P2P peer connections (default 128, max 1024)
+    #[arg(long)]
+    max_inbound: Option<usize>,
     /// Optional block pruning: keep only the most recent N (>= 288) full blocks
     #[arg(long)]
     prune: Option<u64>,
@@ -1284,8 +1290,14 @@ impl eframe::App for ScrupleApp {
 
 // ---------------------------------------------------------------- launch & CLI helpers
 
-fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams) -> String {
-    arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_p2p_port))
+fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams, no_listen: bool) -> String {
+    arg.unwrap_or_else(|| {
+        if no_listen {
+            "127.0.0.1:0".to_string()
+        } else {
+            format!("0.0.0.0:{}", params.default_p2p_port)
+        }
+    })
 }
 
 fn resolve_rpc_addr(arg: Option<String>, params: &NetworkParams) -> String {
@@ -1352,7 +1364,7 @@ fn run_gui() -> Result<(), String> {
     let args = Args::parse();
     let params = NetworkParams::for_network(args.network);
     check_storage_flags(args.prune, args.txindex)?;
-    let p2p_addr = resolve_p2p_addr(args.p2p, &params);
+    let p2p_addr = resolve_p2p_addr(args.p2p, &params, args.no_listen);
     let rpc_addr = resolve_rpc_addr(args.rpc, &params);
     let wallets_dir = args
         .wallets
@@ -1454,6 +1466,12 @@ fn run_gui() -> Result<(), String> {
             external_addr: args.external_addr,
             dns_seeds,
             peers_file: Some(args.data_dir.join(PEERS_FILENAME)),
+            max_inbound: if args.no_listen {
+                Some(0)
+            } else {
+                args.max_inbound
+            },
+            no_announce: args.no_listen,
         },
     );
     if let Err(e) = start_p2p(ctx.clone()) {
@@ -1549,8 +1567,18 @@ mod tests {
         assert!(args.open.is_none());
         assert!(args.rpc_cookie.is_none());
         let params = NetworkParams::for_network(args.network);
-        assert_eq!(resolve_p2p_addr(args.p2p, &params), "127.0.0.1:18333");
+        assert!(!args.no_listen);
+        assert_eq!(
+            resolve_p2p_addr(args.p2p, &params, args.no_listen),
+            "0.0.0.0:18333"
+        );
         assert_eq!(resolve_rpc_addr(args.rpc, &params), "127.0.0.1:18332");
+        let args_private = Args::try_parse_from(["scruple-gui", "--no-listen"]).unwrap();
+        assert!(args_private.no_listen);
+        assert_eq!(
+            resolve_p2p_addr(args_private.p2p, &params, args_private.no_listen),
+            "127.0.0.1:0"
+        );
         assert!(check_prune(Some(10)).is_err());
         assert!(check_prune(Some(MIN_PRUNE_KEEP)).is_ok());
         assert!(check_storage_flags(Some(MIN_PRUNE_KEEP), true).is_err());
@@ -1585,8 +1613,8 @@ mod tests {
         assert!(args_multi.no_dns_seeds);
         let test_params = NetworkParams::for_network(args_multi.network);
         assert_eq!(
-            resolve_p2p_addr(args_multi.p2p, &test_params),
-            "127.0.0.1:28333"
+            resolve_p2p_addr(args_multi.p2p, &test_params, args_multi.no_listen),
+            "0.0.0.0:28333"
         );
         assert_eq!(
             resolve_rpc_addr(args_multi.rpc, &test_params),
@@ -1648,6 +1676,8 @@ mod tests {
                 external_addr: None,
                 dns_seeds: Vec::new(),
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         );
         let tmp_dir =
@@ -1733,6 +1763,8 @@ mod tests {
                 external_addr: None,
                 dns_seeds: Vec::new(),
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         );
         let tmp_dir =

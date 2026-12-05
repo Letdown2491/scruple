@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 
@@ -50,9 +51,13 @@ pub const MAX_FRAME_LEN: usize = MAX_BLOCK_SIZE + 128;
 
 /// Bounded peer connection slots.
 pub const MAX_OUTBOUND: usize = 8;
-pub const MAX_INBOUND: usize = 32;
+/// Default maximum concurrent inbound P2P sessions (configurable via `--max-inbound`).
+pub const MAX_INBOUND: usize = 128;
+/// Hard ceiling on configured `--max-inbound` to prevent FD/thread exhaustion.
+pub const MAX_INBOUND_HARD_LIMIT: usize = 1_024;
 const MAX_INBOUND_PER_IP: usize = 4;
 const MAX_CONNECTING_ADDRS: usize = MAX_OUTBOUND * 2;
+const MAX_PROBING_ADDRS: usize = 8;
 
 /// Protocol payload caps.
 pub const MAX_HEADERS_PER_MSG: usize = 512;
@@ -81,12 +86,14 @@ const MEMPOOL_MAINT_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Timeouts & keepalives.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const FEELER_TIMEOUT: Duration = Duration::from_secs(3);
 pub const PEER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PEER_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INFLIGHT_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+const PEERS_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const DNS_SEED_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -199,6 +206,12 @@ pub struct NodeContextConfig {
     pub dns_seeds: Vec<String>,
     /// Optional path to `<data-dir>/peers.json` for loading and persisting healthy peer addresses.
     pub peers_file: Option<PathBuf>,
+    /// Optional override for maximum concurrent inbound sessions (defaults to `MAX_INBOUND = 128`,
+    /// clamped to `0..=MAX_INBOUND_HARD_LIMIT`).
+    pub max_inbound: Option<usize>,
+    /// When `true` (`--no-listen`), suppress advertising any listen address in `MSG_HELLO` so
+    /// peers never probe or gossip this node. Defaults to `false` (discoverable by default).
+    pub no_announce: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +350,7 @@ fn read_exact_with_deadline<R: Read>(
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SubnetKey {
     V4(u8, u8),
     V6([u8; 4]),
@@ -465,6 +478,62 @@ fn is_valid_gossip_addr(addr: &str, remote_ip: IpAddr) -> bool {
         return false;
     }
     true
+}
+
+/// When a peer sends a non-gossipable `MSG_HELLO` listen address (e.g. `0.0.0.0:18333` when bound
+/// to all interfaces without `--external-addr`, a private LAN bind behind port-forwarded NAT, or a
+/// `hostname:port` string), infer the candidate numeric `remote_ip:port` to verify via a short
+/// reachability feeler dial.
+///
+/// Security invariants:
+/// - Always targets `remote_ip` (the peer's own verified TCP source IP) — never resolves DNS and
+///   never dials third-party IPs (zero SSRF).
+/// - Requires an unprivileged port (`>= 1024`).
+/// - Never probes explicit loopback listens (`127.0.0.1:*` / `[::1]:*`) from non-loopback peers.
+/// - For non-loopback `remote_ip`, requires `is_globally_routable_ip(remote_ip)`.
+fn inferred_feeler_addr(peer_addr: &str, remote_ip: IpAddr) -> Option<SocketAddr> {
+    let remote_ip = canonical_ip(remote_ip);
+    if peer_addr.is_empty()
+        || peer_addr.len() > MAX_ADVERTISED_ADDR_LEN
+        || peer_addr.contains(char::is_whitespace)
+        || peer_addr.contains("://")
+        || peer_addr.contains('/')
+        || peer_addr.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    if let Ok(sa) = peer_addr.parse::<SocketAddr>() {
+        if sa.port() < 1024 || sa.ip().is_multicast() {
+            return None;
+        }
+        if sa.ip().is_unspecified() {
+            if is_globally_routable_ip(remote_ip) || is_loopback_ip(remote_ip) {
+                return Some(SocketAddr::new(remote_ip, sa.port()));
+            }
+            return None;
+        }
+        if !is_loopback_ip(sa.ip()) && is_globally_routable_ip(remote_ip) {
+            return Some(SocketAddr::new(remote_ip, sa.port()));
+        }
+        return None;
+    }
+    if !is_globally_routable_ip(remote_ip) {
+        return None;
+    }
+    let (host, port_str) = peer_addr.rsplit_once(':')?;
+    if host.is_empty()
+        || host.contains(':')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port < 1024 {
+        return None;
+    }
+    Some(SocketAddr::new(remote_ip, port))
 }
 
 /// Validate a peer address string for local persistence (`peers.json`), allowing loopback,
@@ -898,6 +967,8 @@ struct P2pState {
     external_addr: Option<String>,
     external_sock_addrs: Vec<SocketAddr>,
     bound_sock_addr: Option<SocketAddr>,
+    max_inbound: usize,
+    no_announce: bool,
     sessions: HashMap<u64, PeerSession>,
     known_addrs: HashMap<String, KnownAddrInfo>,
     seed_addrs: Vec<String>,
@@ -906,6 +977,7 @@ struct P2pState {
     explicit_peers: HashSet<String>,
     explicit_peer_ips: HashSet<IpAddr>,
     connecting_addrs: HashSet<String>,
+    probing_addrs: HashSet<String>,
     pending_blocks: HashMap<Hash32, PendingBlockEntry>,
     pending_block_order: VecDeque<Hash32>,
     ip_scores: HashMap<IpAddr, (u32, Instant)>,
@@ -960,7 +1032,7 @@ impl P2pState {
 
     fn can_accept_inbound(&self, ip: IpAddr) -> bool {
         let ip = canonical_ip(ip);
-        if self.inbound_count() >= MAX_INBOUND {
+        if self.inbound_count() >= self.max_inbound {
             return false;
         }
         if !is_loopback_ip(ip) {
@@ -979,6 +1051,9 @@ impl P2pState {
     }
 
     fn advertised_listen_addr(&self) -> String {
+        if self.no_announce || self.max_inbound == 0 {
+            return String::new();
+        }
         self.external_addr
             .clone()
             .unwrap_or_else(|| self.effective_listen_addr.clone())
@@ -1017,6 +1092,92 @@ impl P2pState {
     /// (`/16` for IPv4, `/32` for native IPv6).
     fn can_add_outbound_ip(&self, ip: IpAddr) -> bool {
         self.can_add_outbound(None, ip)
+    }
+
+    fn is_banned_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let ip = canonical_ip(ip);
+        self.banned_ips
+            .get(&ip)
+            .map(|b| now < b.expires_at)
+            .unwrap_or(false)
+    }
+
+    /// Select up to `deficit` outbound dial candidates from `known_addrs`, skipping banned IPs,
+    /// self targets, already-connected peers, and `/16`/`/32` subnet clashes (both against active
+    /// outbound sessions and within the batch being dialed) so subnet-diverse candidates are not
+    /// starved or penalized as dial failures.
+    fn select_dial_candidates(&self, now: Instant) -> Vec<String> {
+        let deficit = MAX_OUTBOUND.saturating_sub(self.outbound_count());
+        if deficit == 0 {
+            return Vec::new();
+        }
+        let mut occupied_subnets: HashSet<SubnetKey> = self
+            .sessions
+            .values()
+            .filter(|s| s.direction == PeerDirection::Outbound)
+            .filter_map(|s| peer_subnet_key(s.remote_addr.ip()))
+            .collect();
+        for addr in &self.connecting_addrs {
+            if let Ok(sa) = addr.parse::<SocketAddr>() {
+                if !self.is_explicit_peer(Some(addr), sa.ip()) {
+                    if let Some(sub) = peer_subnet_key(sa.ip()) {
+                        occupied_subnets.insert(sub);
+                    }
+                }
+            }
+        }
+
+        let mut candidates: Vec<(bool, u32, Instant, String)> = self
+            .known_addrs
+            .iter()
+            .filter(|(a, info)| {
+                if now < info.next_retry || self.connecting_addrs.contains(*a) {
+                    return false;
+                }
+                let sock = a.parse::<SocketAddr>().ok();
+                if self.is_self_target(a, sock) || self.is_already_connected(a, sock) {
+                    return false;
+                }
+                if let Some(sa) = sock {
+                    if self.is_banned_at(sa.ip(), now) {
+                        return false;
+                    }
+                    if !self.is_explicit_peer(Some(a), sa.ip()) {
+                        if let Some(sub) = peer_subnet_key(sa.ip()) {
+                            if occupied_subnets.contains(&sub) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
+            .map(|(a, info)| (!info.is_seed, info.failures, info.last_added, a.clone()))
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut selected = Vec::with_capacity(deficit);
+        for (_, _, _, addr) in candidates {
+            if selected.len() >= deficit {
+                break;
+            }
+            if let Ok(sa) = addr.parse::<SocketAddr>() {
+                if !self.is_explicit_peer(Some(&addr), sa.ip()) {
+                    if let Some(sub) = peer_subnet_key(sa.ip()) {
+                        if !occupied_subnets.insert(sub) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            selected.push(addr);
+        }
+        selected
     }
 
     fn is_self_target(&self, addr_str: &str, sock: Option<SocketAddr>) -> bool {
@@ -1252,6 +1413,8 @@ impl NodeContext {
                 external_addr: None,
                 dns_seeds: Vec::new(),
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         )
     }
@@ -1259,6 +1422,11 @@ impl NodeContext {
     pub fn new_with_config(chain: ChainState, config: NodeContextConfig) -> Arc<Self> {
         let p2p_magic = chain.params.p2p_magic;
         let listen_addr = config.listen_addr;
+        let max_inbound = config
+            .max_inbound
+            .unwrap_or(MAX_INBOUND)
+            .min(MAX_INBOUND_HARD_LIMIT);
+        let no_announce = config.no_announce || max_inbound == 0;
         let external_addr = config
             .external_addr
             .map(|s| s.trim().to_string())
@@ -1284,6 +1452,8 @@ impl NodeContext {
             external_addr,
             external_sock_addrs,
             bound_sock_addr: None,
+            max_inbound,
+            no_announce,
             sessions: HashMap::new(),
             known_addrs: HashMap::new(),
             seed_addrs: Vec::new(),
@@ -1292,6 +1462,7 @@ impl NodeContext {
             explicit_peers: HashSet::new(),
             explicit_peer_ips: HashSet::new(),
             connecting_addrs: HashSet::new(),
+            probing_addrs: HashSet::new(),
             pending_blocks: HashMap::new(),
             pending_block_order: VecDeque::new(),
             ip_scores: HashMap::new(),
@@ -1459,20 +1630,7 @@ impl NodeContext {
         if total_added > 0 && !self.is_shutdown() {
             let to_dial = {
                 let st = self.state.lock().unwrap();
-                let deficit = MAX_OUTBOUND.saturating_sub(st.outbound_count());
-                let now = Instant::now();
-                let mut candidates: Vec<String> = st
-                    .known_addrs
-                    .iter()
-                    .filter(|(a, info)| {
-                        now >= info.next_retry
-                            && !st.connecting_addrs.contains(*a)
-                            && !st.is_already_connected(a, None)
-                    })
-                    .map(|(a, _)| a.clone())
-                    .collect();
-                candidates.sort();
-                candidates.into_iter().take(deficit).collect::<Vec<_>>()
+                st.select_dial_candidates(Instant::now())
             };
             for addr in to_dial {
                 self.spawn_outbound_connect(addr);
@@ -2142,9 +2300,10 @@ impl NodeContext {
     fn spawn_outbound_connect(self: &Arc<Self>, addr: String) {
         {
             let mut st = self.state.lock().unwrap();
+            let sock = addr.parse::<SocketAddr>().ok();
             if st.connecting_addrs.len() >= MAX_CONNECTING_ADDRS
                 || st.connecting_addrs.contains(&addr)
-                || st.is_already_connected(&addr, None)
+                || st.is_already_connected(&addr, sock)
             {
                 return;
             }
@@ -2153,12 +2312,60 @@ impl NodeContext {
 
         let ctx = Arc::clone(self);
         thread::spawn(move || {
-            let res = connect_outbound(Arc::clone(&ctx), &addr);
+            let outcome = connect_outbound(Arc::clone(&ctx), &addr);
             let mut st = ctx.state.lock().unwrap();
             st.connecting_addrs.remove(&addr);
-            match res {
-                Ok(()) => st.record_dial_success(&addr),
-                Err(_) => st.record_dial_failure(&addr),
+            match outcome {
+                DialOutcome::Connected => st.record_dial_success(&addr),
+                DialOutcome::Failed => st.record_dial_failure(&addr),
+                DialOutcome::SkippedPolicy => {}
+            }
+        });
+    }
+
+    /// Verify whether an inbound peer's inferred `remote_ip:listen_port` actually accepts inbound
+    /// Scruple connections (matching `p2p_magic` + valid `MSG_HELLO`) before promoting it to
+    /// `advertised_addr` and `known_addrs`. Never blocks the session reader thread.
+    fn spawn_feeler_probe(self: &Arc<Self>, session_id: u64, candidate: SocketAddr) {
+        if self.is_shutdown() {
+            return;
+        }
+        let candidate_str = candidate.to_string();
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.is_self_target(&candidate_str, Some(candidate))
+                || st.is_banned(candidate.ip())
+                || st.probing_addrs.len() >= MAX_PROBING_ADDRS
+                || st.probing_addrs.contains(&candidate_str)
+            {
+                return;
+            }
+            if st
+                .sessions
+                .get(&session_id)
+                .map(|s| s.advertised_addr.is_some())
+                .unwrap_or(true)
+            {
+                return;
+            }
+            st.probing_addrs.insert(candidate_str.clone());
+        }
+
+        let ctx = Arc::clone(self);
+        thread::spawn(move || {
+            let reachable = probe_peer_reachability(&ctx, candidate);
+            let mut st = ctx.state.lock().unwrap();
+            st.probing_addrs.remove(&candidate_str);
+            if !reachable || ctx.is_shutdown() || st.is_banned(candidate.ip()) {
+                return;
+            }
+            if let Some(sess) = st.sessions.get_mut(&session_id) {
+                if sess.advertised_addr.is_none() {
+                    sess.advertised_addr = Some(candidate_str.clone());
+                }
+            }
+            if !st.add_known_addr(candidate_str.clone(), false) {
+                st.record_dial_success(&candidate_str);
             }
         });
     }
@@ -2229,6 +2436,7 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
         let maint_ctx = Arc::clone(&ctx);
         thread::spawn(move || {
             let mut last_peer_maint = Instant::now();
+            let mut last_peers_poll = Instant::now();
             let mut last_sync_tick = Instant::now();
             let mut last_dns_retry = Instant::now();
             let mut last_peers_save = Instant::now();
@@ -2242,10 +2450,15 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
                 // 1. Dandelion++ embargo timer check (200ms granularity).
                 maint_ctx.tick_dandelion();
 
-                // 2. Peer keepalive & outbound slot management every 5 seconds.
+                // 2. Peer keepalive & outbound slot management every 5 seconds
+                //    (with periodic MSG_GET_PEERS refresh every PEERS_POLL_INTERVAL).
                 if last_peer_maint.elapsed() >= Duration::from_secs(5) {
                     last_peer_maint = Instant::now();
-                    maintain_peers(&maint_ctx);
+                    let poll_peers = last_peers_poll.elapsed() >= PEERS_POLL_INTERVAL;
+                    if poll_peers {
+                        last_peers_poll = Instant::now();
+                    }
+                    maintain_peers(&maint_ctx, poll_peers);
                 }
 
                 // 3. Periodic headers-first catch-up & missing block retry every 15 seconds.
@@ -2337,10 +2550,10 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
     Ok(local_addr)
 }
 
-fn maintain_peers(ctx: &Arc<NodeContext>) {
+fn maintain_peers(ctx: &Arc<NodeContext>, poll_peers: bool) {
     let now = Instant::now();
     let mut to_disconnect = Vec::new();
-    let mut to_dial = Vec::new();
+    let to_dial;
 
     {
         let mut st = ctx.state.lock().unwrap();
@@ -2372,33 +2585,19 @@ fn maintain_peers(ctx: &Arc<NodeContext>) {
             }
         }
 
-        // Fill outbound slots up to MAX_OUTBOUND from known_addrs (respecting dial backoff).
-        let deficit = MAX_OUTBOUND.saturating_sub(st.outbound_count());
-        if deficit > 0 {
-            let mut candidates: Vec<(bool, u32, Instant, String)> = st
-                .known_addrs
-                .iter()
-                .filter(|(a, info)| {
-                    now >= info.next_retry
-                        && !st.connecting_addrs.contains(*a)
-                        && !st.is_already_connected(a, None)
-                })
-                .map(|(a, info)| (!info.is_seed, info.failures, info.last_added, a.clone()))
-                .collect();
-            candidates.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            for (_, _, _, addr) in candidates.into_iter().take(deficit) {
-                to_dial.push(addr);
-            }
-        }
+        // Fill outbound slots up to MAX_OUTBOUND from known_addrs (respecting dial backoff and
+        // `/16`/`/32` subnet diversity so subnet-clashing peers don't waste dial attempts).
+        to_dial = st.select_dial_candidates(now);
 
-        // Ask peers for more addresses if our peer table is small.
-        if st.known_addrs.len() < MAX_OUTBOUND * 2 {
+        // Periodically ask connected peers for fresh addresses when we have open outbound slots
+        // or a small peer book.
+        if poll_peers
+            && (st.outbound_count() < MAX_OUTBOUND || st.known_addrs.len() < MAX_OUTBOUND * 2)
+        {
             for sess in st.sessions.values() {
-                let _ = sess.send(MSG_GET_PEERS, Vec::new());
+                if sess.hello_received {
+                    let _ = sess.send(MSG_GET_PEERS, Vec::new());
+                }
             }
         }
     }
@@ -2408,6 +2607,46 @@ fn maintain_peers(ctx: &Arc<NodeContext>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialOutcome {
+    Connected,
+    Failed,
+    /// Skipped due to local policy (slots full, `/16`/`/32` subnet diversity, banned, or self);
+    /// does not count as a network failure or evict the peer from `known_addrs`.
+    SkippedPolicy,
+}
+
+fn probe_peer_reachability(ctx: &Arc<NodeContext>, candidate: SocketAddr) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&candidate, FEELER_TIMEOUT) else {
+        return false;
+    };
+    let is_self_local = {
+        let st = ctx.state.lock().unwrap();
+        st.bound_sock_addr
+            .map(|b| {
+                b.port() == candidate.port()
+                    && b.ip().is_unspecified()
+                    && stream
+                        .local_addr()
+                        .ok()
+                        .map(|l| l.ip() == candidate.ip())
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    };
+    if is_self_local {
+        let _ = stream.shutdown(Shutdown::Both);
+        return false;
+    }
+    let _ = stream.set_read_timeout(Some(FEELER_TIMEOUT));
+    let ok = match read_frame_with_magic(&mut stream, ctx.p2p_magic) {
+        Ok((MSG_HELLO, payload)) => decode_hello(&payload).is_some(),
+        _ => false,
+    };
+    let _ = stream.shutdown(Shutdown::Both);
+    ok
+}
+
 fn resolve_first_addr(addr: &str) -> Result<SocketAddr, String> {
     addr.to_socket_addrs()
         .map_err(|e| format!("failed to resolve peer {addr}: {e}"))?
@@ -2415,29 +2654,32 @@ fn resolve_first_addr(addr: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("no socket address resolved for {addr}"))
 }
 
-fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
-    let sock = resolve_first_addr(addr)?;
+fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> DialOutcome {
+    let Ok(sock) = resolve_first_addr(addr) else {
+        return DialOutcome::Failed;
+    };
     {
         let mut st = ctx.state.lock().unwrap();
         if st.is_self_target(addr, Some(sock)) {
-            return Err("self address".into());
+            return DialOutcome::SkippedPolicy;
         }
         if st.is_banned(sock.ip()) {
-            return Err("banned IP".into());
+            return DialOutcome::SkippedPolicy;
         }
         if st.is_already_connected(addr, Some(sock)) {
-            return Ok(());
+            return DialOutcome::Connected;
         }
         if st.explicit_peers.contains(addr) {
             st.explicit_peer_ips.insert(canonical_ip(sock.ip()));
         }
         if !st.can_add_outbound(Some(addr), sock.ip()) {
-            return Err("outbound slot or subnet diversity limit".into());
+            return DialOutcome::SkippedPolicy;
         }
     }
 
-    let stream = TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT)
-        .map_err(|e| format!("connect {addr} failed: {e}"))?;
+    let Ok(stream) = TcpStream::connect_timeout(&sock, CONNECT_TIMEOUT) else {
+        return DialOutcome::Failed;
+    };
     let is_self_local = {
         let st = ctx.state.lock().unwrap();
         st.bound_sock_addr
@@ -2454,16 +2696,17 @@ fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
     };
     if is_self_local {
         let _ = stream.shutdown(Shutdown::Both);
-        return Err("self address".into());
+        return DialOutcome::SkippedPolicy;
     }
-    // Kick off handshake, peer gossip, and headers-first sync on the persistent connection.
+    // Kick off handshake, hairpin-NAT self-dial PING probe, peer gossip, and headers-first sync.
     let hello = ctx.build_hello_payload();
+    let self_ping_nonce: u64 = rand::thread_rng().gen();
     let locator = {
         let c = ctx.chain.lock().unwrap();
         c.header_locator()
     };
     let get_headers = encode_get_headers(&locator);
-    let _sid = register_session(
+    match register_session(
         Arc::clone(&ctx),
         stream,
         sock,
@@ -2471,12 +2714,16 @@ fn connect_outbound(ctx: Arc<NodeContext>, addr: &str) -> Result<(), String> {
         Some(addr.to_string()),
         vec![
             (MSG_HELLO, hello),
+            (MSG_PING, self_ping_nonce.to_le_bytes().to_vec()),
             (MSG_GET_PEERS, Vec::new()),
             (MSG_GET_HEADERS, get_headers),
         ],
-    )
-    .map_err(|e| format!("register session failed: {e}"))?;
-    Ok(())
+    ) {
+        Ok(_sid) => DialOutcome::Connected,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => DialOutcome::SkippedPolicy,
+        Err(e) if e.to_string().contains("subnet limit") => DialOutcome::SkippedPolicy,
+        Err(_) => DialOutcome::Failed,
+    }
 }
 
 fn register_session(
@@ -2526,6 +2773,14 @@ fn register_session(
                 }
             }
         }
+        let initial_ping = initial_frames.iter().find_map(|(k, p)| {
+            if *k == MSG_PING && p.len() == 8 {
+                let nonce = u64::from_le_bytes(p.as_slice().try_into().ok()?);
+                Some((nonce, now))
+            } else {
+                None
+            }
+        });
         let sess = PeerSession {
             id: session_id,
             remote_addr,
@@ -2547,7 +2802,7 @@ fn register_session(
             best_hash: [0u8; 32],
             connected_at: now,
             last_seen: now,
-            pending_ping: None,
+            pending_ping: initial_ping,
             last_rtt_ms: None,
             inflight_blocks: HashMap::new(),
         };
@@ -2820,6 +3075,7 @@ fn handle_frame(
                 return;
             };
             let valid_addr = !peer_addr.is_empty() && is_valid_gossip_addr(&peer_addr, remote_ip);
+            let mut feeler_candidate: Option<SocketAddr> = None;
             {
                 let mut st = ctx.state.lock().unwrap();
                 let Some(sess) = st.sessions.get_mut(&session_id) else {
@@ -2833,10 +3089,21 @@ fn handle_frame(
                 sess.best_hash = peer_tip;
                 if valid_addr {
                     sess.advertised_addr = Some(peer_addr.clone());
-                }
-                if valid_addr {
                     st.add_known_addr(peer_addr, false);
+                } else if sess.direction == PeerDirection::Outbound {
+                    // We just connected outbound to `sess.remote_addr`, so it is already proven
+                    // reachable even if the peer advertised `0.0.0.0:<port>` without `--external-addr`.
+                    let verified = sess.remote_addr.to_string();
+                    if is_valid_gossip_addr(&verified, remote_ip) {
+                        sess.advertised_addr = Some(verified.clone());
+                        st.add_known_addr(verified, false);
+                    }
+                } else if let Some(cand) = inferred_feeler_addr(&peer_addr, remote_ip) {
+                    feeler_candidate = Some(cand);
                 }
+            }
+            if let Some(cand) = feeler_candidate {
+                ctx.spawn_feeler_probe(session_id, cand);
             }
             let my_height = ctx.chain.lock().unwrap().height();
             if peer_height > my_height {
@@ -2849,7 +3116,42 @@ fn handle_frame(
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed PING");
                 return;
             }
-            let st = ctx.state.lock().unwrap();
+            let nonce = u64::from_le_bytes(payload.as_slice().try_into().unwrap());
+            let mut st = ctx.state.lock().unwrap();
+            let is_inbound = st
+                .sessions
+                .get(&session_id)
+                .map(|s| s.direction == PeerDirection::Inbound)
+                .unwrap_or(false);
+            if is_inbound {
+                // Hairpin-NAT self-connection check: if an active outbound session on this node
+                // sent this exact 64-bit random PING nonce, we connected back to our own listener.
+                let self_peer = st
+                    .sessions
+                    .values()
+                    .find(|s| {
+                        s.id != session_id
+                            && s.direction == PeerDirection::Outbound
+                            && s.pending_ping.map(|(expected, _)| expected) == Some(nonce)
+                    })
+                    .map(|s| (s.id, s.remote_addr, s.dial_addr.clone()));
+                if let Some((other_id, other_remote, other_dial)) = self_peer {
+                    if !st.external_sock_addrs.contains(&other_remote) {
+                        st.external_sock_addrs.push(other_remote);
+                    }
+                    st.known_addrs.remove(&other_remote.to_string());
+                    if let Some(ref d) = other_dial {
+                        st.known_addrs.remove(d);
+                    }
+                    if let Some(s) = st.sessions.remove(&session_id) {
+                        let _ = s.shutdown_stream.shutdown(Shutdown::Both);
+                    }
+                    if let Some(s) = st.sessions.remove(&other_id) {
+                        let _ = s.shutdown_stream.shutdown(Shutdown::Both);
+                    }
+                    return;
+                }
+            }
             if let Some(sess) = st.sessions.get(&session_id) {
                 let _ = sess.send(MSG_PONG, payload);
             }
@@ -2879,50 +3181,74 @@ fn handle_frame(
             }
             let peers_to_share: Vec<String> = {
                 let mut st = ctx.state.lock().unwrap();
-                let allowed = st
-                    .sessions
-                    .get_mut(&session_id)
-                    .map(PeerSession::allow_get_peers)
-                    .unwrap_or(false);
+                let (allowed, requester_adv) = match st.sessions.get_mut(&session_id) {
+                    Some(sess) => (sess.allow_get_peers(), sess.advertised_addr.clone()),
+                    None => (false, None),
+                };
                 if !allowed {
                     return;
                 }
                 let now = Instant::now();
-                let mut set = HashSet::new();
+                let mut seen = HashSet::new();
+                let mut active = Vec::new();
                 for s in st.sessions.values() {
-                    if let Some(addr) = &s.advertised_addr {
+                    if s.id == session_id {
+                        continue;
+                    }
+                    let candidate = s.advertised_addr.as_deref().or_else(|| {
+                        (s.direction == PeerDirection::Outbound)
+                            .then_some(s.dial_addr.as_deref())
+                            .flatten()
+                    });
+                    if let Some(addr) = candidate {
+                        if requester_adv.as_deref() == Some(addr) {
+                            continue;
+                        }
                         let sock = addr.parse::<SocketAddr>().ok();
-                        let peer_banned = st
-                            .banned_ips
-                            .get(&canonical_ip(s.remote_addr.ip()))
-                            .map(|b| now < b.expires_at)
-                            .unwrap_or(false);
+                        let peer_banned = st.is_banned_at(s.remote_addr.ip(), now);
                         let adv_banned = sock
-                            .and_then(|sa| st.banned_ips.get(&canonical_ip(sa.ip())))
-                            .map(|b| now < b.expires_at)
+                            .map(|sa| st.is_banned_at(sa.ip(), now))
                             .unwrap_or(false);
                         if is_valid_gossip_addr(addr, remote_ip)
                             && !st.is_self_target(addr, sock)
                             && !peer_banned
                             && !adv_banned
+                            && seen.insert(addr.to_string())
                         {
-                            set.insert(addr.clone());
+                            active.push(addr.to_string());
                         }
                     }
                 }
-                for a in st.known_addrs.keys() {
+                let mut healthy_known = Vec::new();
+                let mut fallback_known = Vec::new();
+                for (a, info) in &st.known_addrs {
+                    if requester_adv.as_deref() == Some(a.as_str()) {
+                        continue;
+                    }
                     let sock = a.parse::<SocketAddr>().ok();
                     if is_valid_gossip_addr(a, remote_ip) && !st.is_self_target(a, sock) {
                         let banned = sock
-                            .and_then(|sa| st.banned_ips.get(&canonical_ip(sa.ip())))
-                            .map(|b| now < b.expires_at)
+                            .map(|sa| st.is_banned_at(sa.ip(), now))
                             .unwrap_or(false);
-                        if !banned {
-                            set.insert(a.clone());
+                        if !banned && seen.insert(a.clone()) {
+                            if info.failures == 0 {
+                                healthy_known.push(a.clone());
+                            } else {
+                                fallback_known.push(a.clone());
+                            }
                         }
                     }
                 }
-                set.into_iter().take(MAX_PEERS_PER_MSG).collect()
+                let mut rng = rand::thread_rng();
+                active.shuffle(&mut rng);
+                healthy_known.shuffle(&mut rng);
+                fallback_known.shuffle(&mut rng);
+                active
+                    .into_iter()
+                    .chain(healthy_known)
+                    .chain(fallback_known)
+                    .take(MAX_PEERS_PER_MSG)
+                    .collect()
             };
             let encoded = encode_peers(&peers_to_share);
             let st = ctx.state.lock().unwrap();
@@ -2937,18 +3263,30 @@ fn handle_frame(
                 return;
             };
             let mut st = ctx.state.lock().unwrap();
-            let remaining = {
-                let Some(sess) = st.sessions.get_mut(&session_id) else {
+            let mut avail = {
+                let Some(sess) = st.sessions.get(&session_id) else {
                     return;
                 };
-                let avail = MAX_PEERS_RECV_PER_SESSION.saturating_sub(sess.peers_received);
-                let take = avail.min(peers.len());
-                sess.peers_received = sess.peers_received.saturating_add(take);
-                take
+                MAX_PEERS_RECV_PER_SESSION.saturating_sub(sess.peers_received)
             };
-            for addr in peers.into_iter().take(remaining) {
-                if is_valid_gossip_addr(&addr, remote_ip) {
-                    st.add_known_addr(addr, false);
+            if avail == 0 {
+                return;
+            }
+            // Only count newly inserted addresses toward the per-session cap so repeated
+            // `MSG_GET_PEERS` refreshes carrying already-known peers never exhaust the budget.
+            let mut newly_added = 0usize;
+            for addr in peers {
+                if avail == 0 {
+                    break;
+                }
+                if is_valid_gossip_addr(&addr, remote_ip) && st.add_known_addr(addr, false) {
+                    newly_added += 1;
+                    avail -= 1;
+                }
+            }
+            if newly_added > 0 {
+                if let Some(sess) = st.sessions.get_mut(&session_id) {
+                    sess.peers_received = sess.peers_received.saturating_add(newly_added);
                 }
             }
         }
@@ -4400,6 +4738,8 @@ mod tests {
                 external_addr: Some(ext.clone()),
                 dns_seeds: vec![],
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         );
         // Self external_addr must be stripped from initial_peers and rejected by add_peer/is_self_target.
@@ -4443,6 +4783,8 @@ mod tests {
                 external_addr: Some("203.0.113.1:28333".into()),
                 dns_seeds: vec![],
                 peers_file: Some(peers_path.clone()),
+                max_inbound: None,
+                no_announce: false,
             },
         );
 
@@ -4477,6 +4819,8 @@ mod tests {
                 external_addr: None,
                 dns_seeds: vec![],
                 peers_file: Some(peers_path.clone()),
+                max_inbound: None,
+                no_announce: false,
             },
         );
         let loaded = ctx2.peer_list();
@@ -4505,6 +4849,8 @@ mod tests {
                 external_addr: None,
                 dns_seeds: vec![],
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         );
 
@@ -4625,6 +4971,8 @@ mod tests {
                 external_addr: Some("198.51.100.1:28333".into()),
                 dns_seeds: vec!["nonexistent.invalid.scruple.test:28333".into()],
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         );
 
@@ -5338,5 +5686,467 @@ mod tests {
             refluffed_txids.contains(&tx_stemmed_id),
             "previously stemmed tx must be fluffed after reorg"
         );
+    }
+
+    #[test]
+    fn duplicate_msg_peers_do_not_exhaust_session_gossip_budget() {
+        let params = NetworkParams::for_network(Network::Testnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let gen = ctx.chain.lock().unwrap().tip_hash();
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        write_frame_with_magic(
+            &mut s,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, gen, ""),
+        )
+        .unwrap();
+
+        // Send the exact same 4 peers 40 times (160 total entries > MAX_PEERS_RECV_PER_SESSION = 128).
+        let repeated: Vec<String> = (1..=4).map(|i| format!("198.51.100.{i}:28333")).collect();
+        for _ in 0..40 {
+            write_frame_with_magic(
+                &mut s,
+                params.p2p_magic,
+                MSG_PEERS,
+                &encode_peers(&repeated),
+            )
+            .unwrap();
+        }
+        // Now send a brand-new peer — must still be accepted because duplicates did not burn the cap.
+        let newcomer = "203.0.113.77:28333".to_string();
+        write_frame_with_magic(
+            &mut s,
+            params.p2p_magic,
+            MSG_PEERS,
+            &encode_peers(std::slice::from_ref(&newcomer)),
+        )
+        .unwrap();
+        write_frame_with_magic(&mut s, params.p2p_magic, MSG_PING, &0xBEEFu64.to_le_bytes())
+            .unwrap();
+        loop {
+            let (k, p) = read_frame_with_magic(&mut s, params.p2p_magic).unwrap();
+            if k == MSG_PONG && p == 0xBEEFu64.to_le_bytes() {
+                break;
+            }
+        }
+        let known = ctx.peer_list();
+        assert!(
+            known.contains(&newcomer),
+            "new peer must still be learned after repeated duplicate MSG_PEERS replies: {known:?}"
+        );
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn inferred_feeler_addr_rejects_loopback_private_and_privileged_ports() {
+        let pub_v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let pub_v6: IpAddr = "2001:db8::42".parse().unwrap();
+        let priv_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        assert_eq!(
+            inferred_feeler_addr("0.0.0.0:18333", pub_v4),
+            Some(SocketAddr::new(pub_v4, 18333))
+        );
+        assert_eq!(
+            inferred_feeler_addr("[::]:18333", pub_v6),
+            Some(SocketAddr::new(pub_v6, 18333))
+        );
+        assert_eq!(
+            inferred_feeler_addr("192.168.1.5:18333", pub_v4),
+            Some(SocketAddr::new(pub_v4, 18333))
+        );
+        assert_eq!(
+            inferred_feeler_addr("node2.scruple.money:18333", pub_v4),
+            Some(SocketAddr::new(pub_v4, 18333))
+        );
+        // Loopback-only clients on remote hosts must never be probed.
+        assert_eq!(inferred_feeler_addr("127.0.0.1:18333", pub_v4), None);
+        assert_eq!(inferred_feeler_addr("[::1]:18333", pub_v6), None);
+        // Privileged ports and private remote IPs are rejected.
+        assert_eq!(inferred_feeler_addr("0.0.0.0:80", pub_v4), None);
+        assert_eq!(
+            inferred_feeler_addr("node2.scruple.money:443", pub_v4),
+            None
+        );
+        assert_eq!(inferred_feeler_addr("0.0.0.0:18333", priv_v4), None);
+        // Loopback wildcard bind is eligible so local multi-node setups work identically.
+        assert_eq!(
+            inferred_feeler_addr("0.0.0.0:28333", lo),
+            Some(SocketAddr::new(lo, 28333))
+        );
+    }
+
+    #[test]
+    fn feeler_discovers_wildcard_listener_without_external_addr_and_gossips_to_clients() {
+        let params = NetworkParams::for_network(Network::Devnet);
+
+        // Seed node (listens on loopback).
+        let seed = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let seed_addr = start_p2p_with_addr(Arc::clone(&seed)).unwrap();
+
+        // Peer A binds `0.0.0.0:0` with NO `--external-addr` and connects to Seed.
+        let peer_a = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "0.0.0.0:0".into(),
+            vec![seed_addr.to_string()],
+        );
+        let peer_a_bound = start_p2p_with_addr(Arc::clone(&peer_a)).unwrap();
+        let expected_a_addr = format!("127.0.0.1:{}", peer_a_bound.port());
+
+        // Seed must verify Peer A via feeler and promote `127.0.0.1:<port>` into known_addrs & advertised_addr.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let promoted = seed
+                .peer_infos()
+                .iter()
+                .any(|p| p.advertised_addr.as_deref() == Some(expected_a_addr.as_str()));
+            if promoted && seed.peer_list().contains(&expected_a_addr) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            seed.peer_list().contains(&expected_a_addr),
+            "seed failed to discover wildcard listener {expected_a_addr}: {:?}",
+            seed.peer_list()
+        );
+
+        // Unreachable wildcard advertisement (closed port) must NOT be added to known_addrs.
+        let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+        let mut fake = TcpStream::connect(seed_addr).unwrap();
+        fake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut fake, params.p2p_magic)
+                .unwrap()
+                .0,
+            MSG_HELLO
+        );
+        let gen = seed.chain.lock().unwrap().tip_hash();
+        write_frame_with_magic(
+            &mut fake,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, gen, &format!("0.0.0.0:{closed_port}")),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            !seed
+                .peer_list()
+                .contains(&format!("127.0.0.1:{closed_port}")),
+            "unreachable feeler target must not enter known_addrs"
+        );
+        drop(fake);
+
+        // Peer B connects ONLY to Seed -> learns Peer A via MSG_GET_PEERS and connects directly to Peer A!
+        let peer_b = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![seed_addr.to_string()],
+        );
+        let _peer_b_bound = start_p2p_with_addr(Arc::clone(&peer_b)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if peer_b.peer_list().contains(&expected_a_addr)
+                && peer_b.connected_peer_count() >= 2
+                && peer_a.connected_peer_count() >= 2
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            peer_b.peer_list().contains(&expected_a_addr),
+            "Peer B did not learn Peer A ({expected_a_addr}) from Seed: {:?}",
+            peer_b.peer_list()
+        );
+        assert!(
+            peer_b.connected_peer_count() >= 2 && peer_a.connected_peer_count() >= 2,
+            "Peer B and Peer A did not connect directly (peer_b={}, peer_a={})",
+            peer_b.connected_peer_count(),
+            peer_a.connected_peer_count()
+        );
+
+        peer_b.shutdown();
+        peer_a.shutdown();
+        seed.shutdown();
+    }
+
+    #[test]
+    fn select_dial_candidates_skips_subnet_clashes_without_evicting() {
+        let params = NetworkParams::for_network(Network::Testnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let c1 = TcpStream::connect(laddr).unwrap();
+        let _s1 = listener.accept().unwrap();
+        let (tx1, _rx1) = mpsc::sync_channel(8);
+        let now = Instant::now();
+
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                1,
+                PeerSession {
+                    id: 1,
+                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 28333),
+                    dial_addr: Some("198.51.100.1:28333".into()),
+                    advertised_addr: None,
+                    hello_received: true,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    tx: tx1,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (now, 0),
+                    get_headers_window: (now, 0),
+                    get_peers_window: (now, 0),
+                    headers_window: (now, 0),
+                    tx_window: (now, 0),
+                    shutdown_stream: c1,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: now,
+                    last_seen: now,
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+            // Two same-/16 candidates and two candidates in a fresh /16.
+            st.add_known_addr("198.51.100.2:28333".into(), false);
+            st.add_known_addr("198.51.200.3:28333".into(), false);
+            st.add_known_addr("203.0.113.10:28333".into(), false);
+            st.add_known_addr("203.0.113.11:28333".into(), false);
+
+            let selected = st.select_dial_candidates(Instant::now());
+            // Must skip 198.51.x.y and pick only ONE candidate from 203.0.x.y in the same batch!
+            assert_eq!(selected.len(), 1, "selected={selected:?}");
+            assert!(
+                selected[0].starts_with("203.0.113."),
+                "expected 203.0.113.x candidate, got {:?}",
+                selected
+            );
+        }
+
+        // Direct `connect_outbound` on a /16-clashing peer returns SkippedPolicy (no failure penalty).
+        assert_eq!(
+            connect_outbound(Arc::clone(&ctx), "198.51.100.2:28333"),
+            DialOutcome::SkippedPolicy
+        );
+        let st = ctx.state.lock().unwrap();
+        assert_eq!(st.known_addrs["198.51.100.2:28333"].failures, 0);
+    }
+
+    #[test]
+    fn configurable_max_inbound_enforced_and_clamped() {
+        let params = NetworkParams::for_network(Network::Devnet);
+
+        let ctx_default = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        assert_eq!(ctx_default.state.lock().unwrap().max_inbound, MAX_INBOUND);
+        assert_eq!(MAX_INBOUND, 128);
+
+        let ctx_clamped = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: vec![],
+                external_addr: None,
+                dns_seeds: vec![],
+                peers_file: None,
+                max_inbound: Some(999_999),
+                no_announce: false,
+            },
+        );
+        assert_eq!(
+            ctx_clamped.state.lock().unwrap().max_inbound,
+            MAX_INBOUND_HARD_LIMIT
+        );
+
+        // Enforce a custom max_inbound = 2 on a live listener.
+        let ctx_small = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: vec![],
+                external_addr: None,
+                dns_seeds: vec![],
+                peers_file: None,
+                max_inbound: Some(2),
+                no_announce: false,
+            },
+        );
+        let addr = start_p2p_with_addr(Arc::clone(&ctx_small)).unwrap();
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s1, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        assert_eq!(
+            read_frame_with_magic(&mut s2, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        assert_eq!(ctx_small.connected_peer_count(), 2);
+
+        // 3rd inbound connection must be immediately closed without receiving MSG_HELLO.
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(read_frame_with_magic(&mut s3, params.p2p_magic).is_err());
+        assert_eq!(ctx_small.connected_peer_count(), 2);
+
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        ctx_small.shutdown();
+    }
+
+    #[test]
+    fn no_announce_and_zero_max_inbound_suppress_hello_advertisement() {
+        let params = NetworkParams::for_network(Network::Devnet);
+
+        // `max_inbound: Some(0)` (`--no-listen`) refuses inbound connections and advertises "".
+        let ctx_private = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: vec![],
+                external_addr: Some("203.0.113.50:18333".into()),
+                dns_seeds: vec![],
+                peers_file: None,
+                max_inbound: Some(0),
+                no_announce: true,
+            },
+        );
+        assert_eq!(ctx_private.advertised_listen_addr(), "");
+        let priv_addr = start_p2p_with_addr(Arc::clone(&ctx_private)).unwrap();
+        let mut s = TcpStream::connect(priv_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(read_frame_with_magic(&mut s, params.p2p_magic).is_err());
+        assert_eq!(ctx_private.connected_peer_count(), 0);
+        drop(s);
+
+        // When connecting outbound from a `--no-listen` node to a seed, Seed receives "" in HELLO
+        // and does NOT add or gossip the private node.
+        let seed = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let seed_addr = start_p2p_with_addr(Arc::clone(&seed)).unwrap();
+        ctx_private.add_peer(&seed_addr.to_string()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && seed.connected_peer_count() == 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(seed.connected_peer_count(), 1);
+        assert!(seed.peer_infos()[0].advertised_addr.is_none());
+        assert!(seed.state.lock().unwrap().known_addrs.is_empty());
+
+        ctx_private.shutdown();
+        seed.shutdown();
+    }
+
+    #[test]
+    fn hairpin_self_dial_detected_via_ping_nonce_and_remembered() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        // Simulate a hairpin-NAT self-connection where the pre-connect self-IP check didn't match
+        // (e.g. EC2 private VPC IP vs Elastic public IP) by registering an outbound session to our
+        // own listener under a simulated public SocketAddr with an initial random PING nonce.
+        let simulated_public: SocketAddr = "203.0.113.88:18333".parse().unwrap();
+        ctx.state
+            .lock()
+            .unwrap()
+            .add_known_addr(simulated_public.to_string(), false);
+        let stream = TcpStream::connect(bound).unwrap();
+        let self_nonce: u64 = 0xCAFE_BABE_1234_5678;
+        let hello = ctx.build_hello_payload();
+        register_session(
+            Arc::clone(&ctx),
+            stream,
+            simulated_public,
+            PeerDirection::Outbound,
+            Some(simulated_public.to_string()),
+            vec![
+                (MSG_HELLO, hello),
+                (MSG_PING, self_nonce.to_le_bytes().to_vec()),
+            ],
+        )
+        .unwrap();
+
+        // Our own inbound session receives the PING nonce, detects the self-dial, drops BOTH
+        // sessions with 0 ban score, removes the address from known_addrs, and adds it to
+        // external_sock_addrs so future dials are rejected as self.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let done = {
+                let st = ctx.state.lock().unwrap();
+                st.sessions.is_empty() && st.external_sock_addrs.contains(&simulated_public)
+            };
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let st = ctx.state.lock().unwrap();
+        assert!(
+            st.sessions.is_empty(),
+            "hairpin self-connection must disconnect both sessions"
+        );
+        assert!(
+            st.external_sock_addrs.contains(&simulated_public),
+            "detected self address must be cached in external_sock_addrs"
+        );
+        assert!(
+            st.is_self_target(&simulated_public.to_string(), Some(simulated_public)),
+            "cached self address must block future self-dials"
+        );
+        assert!(
+            !st.known_addrs.contains_key(&simulated_public.to_string()),
+            "detected self address must be pruned from known_addrs"
+        );
+        drop(st);
+        assert_eq!(ctx.ban_count(), 0);
+        ctx.shutdown();
     }
 }

@@ -108,15 +108,18 @@ enum Commands {
         network: Network,
         #[arg(long, default_value = "./data")]
         data_dir: PathBuf,
-        /// TCP P2P bind address (defaults to 127.0.0.1:<network default_p2p_port>, e.g. 18333 mainnet/devnet, 28333 testnet)
+        /// TCP P2P bind address (defaults to 0.0.0.0:<network default_p2p_port>, e.g. 18333 mainnet/devnet, 28333 testnet; use --no-listen to disable inbound P2P and peer announcement)
         #[arg(long)]
         p2p: Option<String>,
         /// HTTP JSON-RPC bind address (defaults to 127.0.0.1:<network default_rpc_port>, e.g. 18332 mainnet/devnet, 28332 testnet)
         #[arg(long)]
         rpc: Option<String>,
-        /// Public reachable numeric IP:port advertised in P2P HELLO instead of --p2p (use numeric <PUBLIC_IP>:<PORT> for peer gossip, e.g. 203.0.113.10:28333)
+        /// Optional explicit public numeric IP:port advertised in P2P HELLO instead of auto-discovery (e.g. 203.0.113.10:18333)
         #[arg(long)]
         external_addr: Option<String>,
+        /// Disable inbound P2P listening and peer discovery announcement (outbound-only private mode)
+        #[arg(long, default_value_t = false)]
+        no_listen: bool,
         /// Initial explicit peer addresses (repeatable; bypasses /16 subnet diversity for LAN clusters)
         #[arg(long = "peer")]
         peers: Vec<String>,
@@ -126,6 +129,9 @@ enum Commands {
         /// Disable built-in network DNS seed resolution (useful for isolated LAN or offline clusters)
         #[arg(long, default_value_t = false)]
         no_dns_seeds: bool,
+        /// Maximum concurrent inbound P2P peer connections (default 128, max 1024; useful for public seed nodes)
+        #[arg(long)]
+        max_inbound: Option<usize>,
         /// Optional block pruning: keep only the most recent N (>= 288) full blocks (retains all headers & UTXOs)
         #[arg(long)]
         prune: Option<u64>,
@@ -730,8 +736,14 @@ fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams) -> String {
-    arg.unwrap_or_else(|| format!("127.0.0.1:{}", params.default_p2p_port))
+fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams, no_listen: bool) -> String {
+    arg.unwrap_or_else(|| {
+        if no_listen {
+            "127.0.0.1:0".to_string()
+        } else {
+            format!("0.0.0.0:{}", params.default_p2p_port)
+        }
+    })
 }
 
 fn resolve_rpc_addr(arg: Option<String>, params: &NetworkParams) -> String {
@@ -1849,16 +1861,18 @@ fn run() -> Result<(), String> {
             p2p,
             rpc,
             external_addr,
+            no_listen,
             peers,
             seeds,
             no_dns_seeds,
+            max_inbound,
             prune,
             txindex,
             rpc_cookie,
         } => {
             let params = NetworkParams::for_network(network);
             check_storage_flags(prune, txindex)?;
-            let p2p = resolve_p2p_addr(p2p, &params);
+            let p2p = resolve_p2p_addr(p2p, &params, no_listen);
             let rpc = resolve_rpc_addr(rpc, &params);
             let mut pow = RandomXEngine::new();
             let chain = ChainState::open_with_config(
@@ -1908,6 +1922,8 @@ fn run() -> Result<(), String> {
                     external_addr,
                     dns_seeds,
                     peers_file: Some(data_dir.join(PEERS_FILENAME)),
+                    max_inbound: if no_listen { Some(0) } else { max_inbound },
+                    no_announce: no_listen,
                 },
             );
             start_p2p(ctx.clone()).map_err(|e| e.to_string())?;
@@ -2722,15 +2738,33 @@ mod tests {
                 p2p,
                 rpc,
                 external_addr,
+                no_listen,
                 no_dns_seeds,
                 ..
             } => {
                 assert_eq!(network, Network::Mainnet);
                 let params = NetworkParams::for_network(network);
-                assert_eq!(resolve_p2p_addr(p2p, &params), "127.0.0.1:18333");
+                assert!(!no_listen);
+                assert_eq!(resolve_p2p_addr(p2p, &params, no_listen), "0.0.0.0:18333");
                 assert_eq!(resolve_rpc_addr(rpc, &params), "127.0.0.1:18332");
                 assert!(external_addr.is_none());
                 assert!(!no_dns_seeds);
+            }
+            _ => panic!("expected Node"),
+        }
+
+        // `--no-listen` opts out of public P2P listening and peer announcement.
+        let cli_private = Cli::try_parse_from(["scruple", "node", "--no-listen"]).unwrap();
+        match cli_private.command {
+            Commands::Node {
+                network,
+                p2p,
+                no_listen,
+                ..
+            } => {
+                let params = NetworkParams::for_network(network);
+                assert!(no_listen);
+                assert_eq!(resolve_p2p_addr(p2p, &params, no_listen), "127.0.0.1:0");
             }
             _ => panic!("expected Node"),
         }
@@ -2743,6 +2777,8 @@ mod tests {
             "testnet",
             "--external-addr",
             "seed1.testnet.scruple.money:28333",
+            "--max-inbound",
+            "256",
             "--no-dns-seeds",
         ])
         .unwrap();
@@ -2752,18 +2788,22 @@ mod tests {
                 p2p,
                 rpc,
                 external_addr,
+                no_listen,
+                max_inbound,
                 no_dns_seeds,
                 seeds,
                 ..
             } => {
                 assert_eq!(network, Network::Testnet);
                 let params = NetworkParams::for_network(network);
-                assert_eq!(resolve_p2p_addr(p2p, &params), "127.0.0.1:28333");
+                assert!(!no_listen);
+                assert_eq!(resolve_p2p_addr(p2p, &params, no_listen), "0.0.0.0:28333");
                 assert_eq!(resolve_rpc_addr(rpc, &params), "127.0.0.1:28332");
                 assert_eq!(
                     external_addr.as_deref(),
                     Some("seed1.testnet.scruple.money:28333")
                 );
+                assert_eq!(max_inbound, Some(256));
                 assert!(no_dns_seeds);
                 assert!(collect_dns_seeds(seeds.clone(), &params, true).is_empty());
                 assert_eq!(collect_dns_seeds(seeds, &params, false).len(), 3);

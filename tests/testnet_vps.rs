@@ -246,6 +246,8 @@ fn external_addr_hello_advertisement_and_self_dial_rejection() {
             external_addr: Some(ext.clone()),
             dns_seeds: vec![],
             peers_file: None,
+            max_inbound: None,
+            no_announce: false,
         },
     );
     let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
@@ -341,6 +343,8 @@ fn external_addr_hello_advertisement_and_self_dial_rejection() {
             external_addr: Some("localhost:28999".into()),
             dns_seeds: vec![],
             peers_file: None,
+            max_inbound: None,
+            no_announce: false,
         },
     );
     let _ = ctx_host.resolve_and_enqueue_dns_seeds();
@@ -385,6 +389,8 @@ fn peers_json_persistence_and_automatic_reconnect_without_peer_flag() {
                 external_addr: None,
                 dns_seeds: vec![],
                 peers_file: Some(peers_path.clone()),
+                max_inbound: None,
+                no_announce: false,
             },
         );
         addr_a1_str = start_p2p_with_addr(Arc::clone(&ctx_a1))
@@ -441,6 +447,8 @@ fn peers_json_persistence_and_automatic_reconnect_without_peer_flag() {
             external_addr: None,
             dns_seeds: vec![],
             peers_file: Some(peers_path.clone()),
+            max_inbound: None,
+            no_announce: false,
         },
     );
     assert!(
@@ -564,6 +572,8 @@ fn explicit_lan_peer_slash16_bypass_vs_untrusted_gossip_enforcement() {
                 external_addr: None,
                 dns_seeds: vec![],
                 peers_file: Some(peers_path.clone()),
+                max_inbound: None,
+                no_announce: false,
             },
         );
         let _addr_a = start_p2p_with_addr(Arc::clone(&ctx_a)).unwrap();
@@ -837,9 +847,10 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
     let mut guard = ChildGuard::new(child);
 
     let default_rpc = format!("127.0.0.1:{}", params.default_rpc_port);
-    let default_p2p = format!("127.0.0.1:{}", params.default_p2p_port);
+    let default_p2p_connect = format!("127.0.0.1:{}", params.default_p2p_port);
+    let default_p2p_advertise = format!("0.0.0.0:{}", params.default_p2p_port);
     assert_eq!(default_rpc, "127.0.0.1:28332");
-    assert_eq!(default_p2p, "127.0.0.1:28333");
+    assert_eq!(default_p2p_advertise, "0.0.0.0:28333");
 
     // Wait for `.cookie` and default RPC port 28332 to respond.
     let cookie_ready = wait_until(Duration::from_secs(10), || {
@@ -865,8 +876,9 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
     assert_eq!(info.tip_hash, expected_gen_hash);
     assert_eq!(info.next_target_bits, "0x1f0fffff");
 
-    // Verify default P2P port 28333 speaks Testnet magic `XSLT` and advertises 127.0.0.1:28333.
-    let mut p2p_stream = TcpStream::connect(&default_p2p).expect("connect default P2P 28333");
+    // Verify default P2P port 28333 speaks Testnet magic `XSLT` and advertises 0.0.0.0:28333 (discoverable by default).
+    let mut p2p_stream =
+        TcpStream::connect(&default_p2p_connect).expect("connect default P2P 28333");
     p2p_stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -875,7 +887,7 @@ fn testnet_cli_default_ports_genesis_and_security_guards() {
     let (h, tip, adv) = decode_hello(&payload).unwrap();
     assert_eq!(h, 0);
     assert_eq!(hex::encode(tip), expected_gen_hash);
-    assert_eq!(adv, default_p2p);
+    assert_eq!(adv, default_p2p_advertise);
     drop(p2p_stream);
 
     // Send SIGTERM for clean shutdown and verify exit code 0 + peers.json created.
