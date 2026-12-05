@@ -534,6 +534,12 @@ pub struct Wallet {
     /// Hex-encoded 64-byte BIP-39 master seed (`None` only for legacy non-HD wallets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_seed_hex: Option<String>,
+    /// Hex-encoded BIP-39 mnemonic entropy (16–32 bytes) so users can re-view their
+    /// recovery phrase later via "Backup Seed". Encrypted inside the Argon2id +
+    /// ChaCha20-Poly1305 envelope whenever the wallet is encrypted; `None` for wallets
+    /// created before recovery-phrase storage was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mnemonic_entropy_hex: Option<String>,
     /// High-water HD derivation index (`next_receive_index.max(next_change_index)`), retained for
     /// backward compatibility with older `wallet.json` files.
     #[serde(default)]
@@ -605,9 +611,11 @@ impl Wallet {
         let mnemonic = mnemonic_res.map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
         let phrase = mnemonic.to_string();
         let seed = Zeroizing::new(mnemonic.to_seed(""));
+        let entropy_bytes = Zeroizing::new(mnemonic.to_entropy());
 
         let mut wallet = Self {
             master_seed_hex: Some(hex::encode(*seed)),
+            mnemonic_entropy_hex: Some(hex::encode(&*entropy_bytes)),
             next_index: 0,
             next_receive_index: 0,
             next_change_index: 1,
@@ -633,9 +641,11 @@ impl Wallet {
         let mnemonic = Mnemonic::parse_in(Language::English, phrase.trim())
             .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
         let seed = Zeroizing::new(mnemonic.to_seed(""));
+        let entropy_bytes = Zeroizing::new(mnemonic.to_entropy());
 
         let mut wallet = Self {
             master_seed_hex: Some(hex::encode(*seed)),
+            mnemonic_entropy_hex: Some(hex::encode(&*entropy_bytes)),
             next_index: 0,
             next_receive_index: 0,
             next_change_index: 1,
@@ -656,6 +666,37 @@ impl Wallet {
     /// Returns `true` if this wallet is backed by a deterministic HD master seed.
     pub fn is_hd(&self) -> bool {
         self.master_seed_hex.is_some()
+    }
+
+    /// Returns `true` if this wallet stores BIP-39 mnemonic entropy so the recovery phrase
+    /// can be re-displayed later.
+    pub fn has_recovery_mnemonic(&self) -> bool {
+        self.mnemonic_entropy_hex.is_some()
+    }
+
+    /// Reconstruct the original BIP-39 recovery phrase from stored mnemonic entropy,
+    /// verifying that it derives the exact same 64-byte HD `master_seed_hex`.
+    ///
+    /// Returns `Ok(None)` for wallets created before recovery-phrase storage was enabled.
+    pub fn recovery_mnemonic(&self) -> Result<Option<Zeroizing<String>>, WalletError> {
+        let Some(hex_str) = &self.mnemonic_entropy_hex else {
+            return Ok(None);
+        };
+        let raw = Zeroizing::new(
+            hex::decode(hex_str)
+                .map_err(|e| WalletError::Msg(format!("invalid mnemonic_entropy_hex: {e}")))?,
+        );
+        let mnemonic = Mnemonic::from_entropy(&raw)
+            .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+        if let Some(expected_seed) = self.decode_master_seed()? {
+            let derived_seed = Zeroizing::new(mnemonic.to_seed(""));
+            if *derived_seed != *expected_seed {
+                return Err(WalletError::Msg(
+                    "corrupt wallet: mnemonic_entropy_hex does not match master_seed_hex".into(),
+                ));
+            }
+        }
+        Ok(Some(Zeroizing::new(mnemonic.to_string())))
     }
 
     fn sync_next_index(&mut self) {
@@ -679,6 +720,7 @@ impl Wallet {
 
     fn validate_and_normalize(&mut self) -> Result<(), WalletError> {
         let _ = self.decode_master_seed()?;
+        let _ = self.recovery_mnemonic()?;
         // Verify every KeyRecord's pubkey (83 B), addr_hash commitment, and formatted xsl1: address.
         for (i, rec) in self.keys.iter().enumerate() {
             let pk = rec
@@ -6109,5 +6151,60 @@ mod tests {
         assert_eq!(sweep_picked.len(), 3);
         assert_eq!(sweep_prev.output_count, 1);
         assert_eq!(sweep_prev.send_amount + sweep_prev.fee, 170_000_000);
+    }
+
+    #[test]
+    fn recovery_mnemonic_roundtrips_encrypted_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_recovery_mnem_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Newly created wallet stores recoverable 24-word mnemonic & encrypts it at rest.
+        let (wallet, original_phrase) = Wallet::create_new();
+        assert!(wallet.has_recovery_mnemonic());
+        assert_eq!(
+            wallet.recovery_mnemonic().unwrap().unwrap().as_str(),
+            original_phrase
+        );
+
+        let enc_path = dir.join("enc.json");
+        wallet.save_encrypted(&enc_path, "secret-pass").unwrap();
+        let disk_raw = fs::read_to_string(&enc_path).unwrap();
+        assert!(!disk_raw.contains(wallet.mnemonic_entropy_hex.as_ref().unwrap()));
+        let loaded = Wallet::load(&enc_path, Some("secret-pass")).unwrap();
+        assert_eq!(
+            loaded.recovery_mnemonic().unwrap().unwrap().as_str(),
+            original_phrase
+        );
+
+        // 2. Imported wallet also preserves recoverable mnemonic.
+        let imported = Wallet::from_mnemonic(&original_phrase, 4).unwrap();
+        assert_eq!(
+            imported.recovery_mnemonic().unwrap().unwrap().as_str(),
+            original_phrase
+        );
+
+        // 3. Legacy wallet without mnemonic_entropy_hex loads cleanly and returns Ok(None).
+        let mut legacy = loaded.clone();
+        legacy.mnemonic_entropy_hex = None;
+        let legacy_path = dir.join("legacy.json");
+        legacy.save(&legacy_path).unwrap();
+        let loaded_legacy = Wallet::load(&legacy_path, None).unwrap();
+        assert!(!loaded_legacy.has_recovery_mnemonic());
+        assert!(loaded_legacy.recovery_mnemonic().unwrap().is_none());
+
+        // 4. Tampered mnemonic_entropy_hex that doesn't match master_seed_hex is rejected.
+        let (other_wallet, _) = Wallet::create_new();
+        let mut tampered = loaded;
+        tampered.mnemonic_entropy_hex = other_wallet.mnemonic_entropy_hex.clone();
+        assert!(tampered.recovery_mnemonic().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

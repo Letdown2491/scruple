@@ -5,22 +5,73 @@ use std::collections::HashSet;
 use eframe::egui::{
     self, Align, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use scruple::crypto::Hash32;
 use scruple::params::{ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, TICKER};
 use scruple::wallet::DEFAULT_GAP_LIMIT;
 
 use crate::byoe::{EntropySource, TARGET_ENTROPY_BITS};
+use crate::explorer;
 use crate::icons::Icon;
 use crate::snapshot::HistoryKind;
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
-    action_button, card_eyebrow, hairline, inset_well, pill_badge, progress_bar, qr_card,
-    section_heading, segmented_control, show_modal, small_pill_button, ButtonTone,
+    action_button, card_eyebrow, explorer_link, explorer_link_wrap, hairline, inset_well,
+    pill_badge, progress_bar, qr_card, scruple_label, section_heading, segmented_control,
+    show_modal, small_pill_button, ButtonTone,
 };
 use crate::wallet_store::{self, ActiveWallet};
-use crate::{fmt_time, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, short, Dialog, ScrupleApp, Tab};
+use crate::{
+    fmt_grains, fmt_time, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, short, Dialog, ScrupleApp, Tab,
+};
+
+fn render_mnemonic_grid(ui: &mut egui::Ui, p: &Palette, id_salt: &str, mnemonic: &str) {
+    let words: Vec<&str> = mnemonic.split_whitespace().collect();
+    let cols = 4usize;
+    let rows = words.len().div_ceil(cols).max(1);
+    egui::Grid::new(id_salt)
+        .num_columns(cols)
+        .spacing([8.0, 8.0])
+        .show(ui, |ui| {
+            let chip_w = ((ui.available_width() - 24.0) / cols as f32).max(105.0);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let idx = col * rows + row;
+                    if let Some(word) = words.get(idx) {
+                        egui::Frame::new()
+                            .fill(p.bg_inset)
+                            .stroke(Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(9, 7))
+                            .show(ui, |ui| {
+                                ui.set_width((chip_w - 20.0).max(80.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{:02}", idx + 1))
+                                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                                .color(p.text_muted),
+                                        )
+                                        .selectable(false),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(*word)
+                                                .font(FontId::new(13.5, FontFamily::Monospace))
+                                                .color(p.text_primary),
+                                        )
+                                        .selectable(false),
+                                    );
+                                });
+                            });
+                    }
+                }
+                ui.end_row();
+            }
+        });
+}
 
 impl ScrupleApp {
     pub(crate) fn render_dialogs(
@@ -47,9 +98,19 @@ impl ScrupleApp {
                 "modal_backup",
                 "Backup Recovery Phrase",
                 Some(if name.is_empty() {
-                    "Write down all 24 words on paper in exact order. Shown once."
+                    "Write down all 24 words on paper in exact order."
                 } else {
-                    "Write down all 24 words on paper in exact order. Shown once and zeroized on close."
+                    "Write down all 24 words on paper in exact order. Zeroized from screen memory when closed."
+                }),
+                540.0,
+            ),
+            Dialog::BackupSeed { confirmed, .. } => (
+                "modal_backup_seed",
+                "Backup Wallet Seed",
+                Some(if *confirmed {
+                    "Write down your recovery seed offline on paper. Zeroized immediately when closed."
+                } else {
+                    "Verify your intent before revealing sensitive recovery material on screen."
                 }),
                 540.0,
             ),
@@ -402,54 +463,7 @@ impl ScrupleApp {
                     });
 
                 ui.add_space(12.0);
-                let words: Vec<&str> = mnemonic.split_whitespace().collect();
-                egui::Grid::new("backup_words_grid")
-                    .num_columns(4)
-                    .spacing([8.0, 8.0])
-                    .show(ui, |ui| {
-                        let chip_w = ((ui.available_width() - 24.0) / 4.0).max(105.0);
-                        for row in 0..6 {
-                            for col in 0..4 {
-                                let idx = col * 6 + row;
-                                if let Some(word) = words.get(idx) {
-                                    egui::Frame::new()
-                                        .fill(p.bg_inset)
-                                        .stroke(Stroke::new(1.0, p.border_subtle))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(9, 7))
-                                        .show(ui, |ui| {
-                                            ui.set_width((chip_w - 20.0).max(80.0));
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!("{:02}", idx + 1))
-                                                            .font(FontId::new(
-                                                                11.0,
-                                                                FontFamily::Monospace,
-                                                            ))
-                                                            .color(p.text_muted),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(*word)
-                                                            .font(FontId::new(
-                                                                13.5,
-                                                                FontFamily::Monospace,
-                                                            ))
-                                                            .color(p.text_primary),
-                                                    )
-                                                    .selectable(false),
-                                                );
-                                            });
-                                        });
-                                }
-                            }
-                            ui.end_row();
-                        }
-                    });
+                render_mnemonic_grid(ui, p, "backup_words_grid", mnemonic);
 
                 ui.add_space(16.0);
                 hairline(ui, p);
@@ -469,6 +483,287 @@ impl ScrupleApp {
                         close = true;
                     }
                 });
+            }
+
+            Dialog::BackupSeed {
+                name,
+                path,
+                requires_passphrase,
+                passphrase_input,
+                confirmed,
+                revealed_mnemonic,
+                revealed_master_seed_hex,
+                show_master_seed_hex,
+                is_hd,
+                has_mnemonic,
+                error,
+            } => {
+                if !*confirmed {
+                    egui::Frame::new()
+                        .fill(p.tint(p.warning))
+                        .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "Security check for '{name}': anyone with your seed can spend all funds in this wallet. Make sure nobody is looking at your screen and no screen recorder is active."
+                                ))
+                                .font(FontId::new(12.0, font_semibold()))
+                                .color(p.warning),
+                            );
+                        });
+
+                    ui.add_space(12.0);
+                    if !*has_mnemonic && *is_hd {
+                        inset_well(ui, p, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Note: this wallet was created before 24-word recovery-phrase storage was added. You can still inspect its wallet file path and 64-byte HD master seed after verification.",
+                                )
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(p.text_secondary),
+                            );
+                        });
+                        ui.add_space(10.0);
+                    }
+
+                    let mut trigger_reveal = false;
+                    if *requires_passphrase {
+                        ui.label(
+                            RichText::new("Re-enter wallet passphrase to reveal seed:")
+                                .font(FontId::new(12.5, font_semibold()))
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(passphrase_input)
+                                .password(true)
+                                .hint_text("Enter wallet passphrase…")
+                                .margin(Margin::symmetric(12, 9))
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            trigger_reveal = true;
+                        }
+                    } else {
+                        inset_well(ui, p, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "This wallet is not currently encrypted. Consider clicking Encrypt in the sidebar to protect your wallet file at rest with Argon2id + ChaCha20-Poly1305.",
+                                )
+                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                .color(p.text_secondary),
+                            );
+                        });
+                    }
+
+                    if let Some(e) = error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(e.as_str()).color(p.danger));
+                    }
+
+                    ui.add_space(16.0);
+                    hairline(ui, p);
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let btn_label = if *requires_passphrase {
+                            "Verify & Reveal Seed"
+                        } else {
+                            "Reveal Seed"
+                        };
+                        if action_button(
+                            ui,
+                            p,
+                            btn_label,
+                            Some(Icon::Key),
+                            ButtonTone::Primary,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            trigger_reveal = true;
+                        }
+                        if action_button(ui, p, "Cancel", None, ButtonTone::Secondary, true, false)
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+
+                    if trigger_reveal {
+                        let verify_res = {
+                            let guard = self.active_wallet.lock().unwrap();
+                            match guard.as_ref() {
+                                Some(aw) => {
+                                    if *requires_passphrase
+                                        && aw.passphrase_str() != Some(passphrase_input.as_str())
+                                    {
+                                        Err("Incorrect wallet passphrase.".to_string())
+                                    } else {
+                                        match aw.wallet.recovery_mnemonic() {
+                                            Ok(mnem) => {
+                                                let seed_hex = aw
+                                                    .wallet
+                                                    .master_seed_hex
+                                                    .as_ref()
+                                                    .map(|s| Zeroizing::new(s.clone()));
+                                                Ok((mnem, seed_hex))
+                                            }
+                                            Err(e) => Err(e.to_string()),
+                                        }
+                                    }
+                                }
+                                None => Err("Wallet is no longer open.".to_string()),
+                            }
+                        };
+                        passphrase_input.zeroize();
+                        match verify_res {
+                            Ok((mnem, seed_hex)) => {
+                                *revealed_mnemonic = mnem;
+                                *revealed_master_seed_hex = seed_hex;
+                                *confirmed = true;
+                                *error = None;
+                            }
+                            Err(e) => *error = Some(e),
+                        }
+                    }
+                } else if let Some(mnem) = revealed_mnemonic.as_ref() {
+                    let word_count = mnem.split_whitespace().count();
+                    egui::Frame::new()
+                        .fill(p.tint(p.warning))
+                        .stroke(Stroke::new(1.0, p.tint_border(p.warning)))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{word_count}-word recovery phrase for '{name}' — clipboard copy is disabled for security. Zeroized from memory when closed."
+                                ))
+                                .font(FontId::new(12.0, font_semibold()))
+                                .color(p.warning),
+                            );
+                        });
+
+                    ui.add_space(12.0);
+                    render_mnemonic_grid(ui, p, "backup_seed_words_grid", mnem);
+
+                    ui.add_space(16.0);
+                    hairline(ui, p);
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            p,
+                            "Done — Hide & Zeroize",
+                            Some(Icon::Check),
+                            ButtonTone::Primary,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                } else {
+                    egui::Frame::new()
+                        .fill(p.tint(p.info))
+                        .stroke(Stroke::new(1.0, p.tint_border(p.info)))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let msg = if *is_hd {
+                                "This wallet was created before 24-word recovery-phrase backup was added. Because BIP-39 converts the 24 words into the 64-byte HD master seed via a one-way PBKDF2 hash, the original words cannot be reconstructed from this wallet file."
+                            } else {
+                                "This is a legacy non-HD wallet without a deterministic recovery phrase."
+                            };
+                            ui.label(
+                                RichText::new(msg)
+                                    .font(FontId::new(12.0, FontFamily::Proportional))
+                                    .color(p.text_primary),
+                            );
+                        });
+
+                    ui.add_space(12.0);
+                    inset_well(ui, p, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        card_eyebrow(ui, p, "Recommended Backup Options");
+                        ui.label(
+                            RichText::new(
+                                "• Back up the encrypted wallet file below to offline storage.\n\
+                                 • Or create a new wallet (which supports re-viewing its 24-word phrase anytime) and transfer your balance to it.",
+                            )
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Wallet file: {}", path.display()))
+                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                .color(p.text_primary),
+                        );
+                    });
+
+                    if let Some(seed_hex) = revealed_master_seed_hex.as_ref() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if small_pill_button(
+                                ui,
+                                p,
+                                if *show_master_seed_hex {
+                                    "Hide 64-Byte HD Master Seed (Hex)"
+                                } else {
+                                    "Show 64-Byte HD Master Seed (Hex)"
+                                },
+                                Some(Icon::Key),
+                                Some(p.warning),
+                            )
+                            .clicked()
+                            {
+                                *show_master_seed_hex = !*show_master_seed_hex;
+                            }
+                        });
+                        if *show_master_seed_hex {
+                            ui.add_space(6.0);
+                            inset_well(ui, p, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(seed_hex.as_str())
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .color(p.warning),
+                                    )
+                                    .wrap()
+                                    .selectable(false),
+                                );
+                            });
+                        }
+                    }
+
+                    ui.add_space(16.0);
+                    hairline(ui, p);
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(
+                            ui,
+                            p,
+                            "Close",
+                            Some(Icon::Check),
+                            ButtonTone::Primary,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                }
             }
 
             Dialog::Import {
@@ -789,8 +1084,9 @@ impl ScrupleApp {
                     fmt_xsl_sym(preview.change_amount)
                 } else if preview.change_absorbed_as_fee > 0 {
                     format!(
-                        "0 (sub-dust {} gr < {DUST_FLOOR} gr → fee)",
-                        preview.change_absorbed_as_fee
+                        "0 (sub-dust {} gr < {} gr → fee)",
+                        fmt_grains(preview.change_absorbed_as_fee),
+                        fmt_grains(DUST_FLOOR),
                     )
                 } else {
                     "0 (zero-change sweep)".into()
@@ -808,7 +1104,11 @@ impl ScrupleApp {
                     ("Send Amount", fmt_xsl_sym(preview.send_amount)),
                     (
                         "Total Fee",
-                        format!("{} gr ({})", preview.fee, fmt_xsl_sym(preview.fee)),
+                        format!(
+                            "{} gr ({})",
+                            fmt_grains(preview.fee),
+                            fmt_xsl_sym(preview.fee)
+                        ),
                     ),
                     (
                         "Effective Rate",
@@ -832,6 +1132,7 @@ impl ScrupleApp {
                     ),
                 ];
 
+                let mut open_url: Option<String> = None;
                 inset_well(ui, p, |ui| {
                     ui.spacing_mut().item_spacing.y = 7.0;
                     for (i, (k, v)) in rows.iter().enumerate() {
@@ -843,18 +1144,41 @@ impl ScrupleApp {
                                     .color(p.text_secondary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(v)
-                                        .font(FontId::new(
+                                if i == 0 {
+                                    let url = explorer::address_url(to);
+                                    let tip = explorer::explorer_tooltip(
+                                        "recipient address",
+                                        &url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        v,
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(url);
+                                    }
+                                } else {
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        v,
+                                        FontId::new(
                                             if is_total { 13.5 } else { 12.0 },
                                             if is_total {
                                                 font_bold()
                                             } else {
                                                 FontFamily::Monospace
                                             },
-                                        ))
-                                        .color(if i == 2 { p.success } else { p.text_primary }),
-                                );
+                                        ),
+                                        if i == 2 { p.success } else { p.text_primary },
+                                    );
+                                }
                             });
                         });
                         if i + 1 < rows.len() {
@@ -862,6 +1186,9 @@ impl ScrupleApp {
                         }
                     }
                 });
+                if let Some(url) = open_url {
+                    self.open_explorer_url(&url);
+                }
 
                 ui.add_space(12.0);
                 ui.checkbox(
@@ -963,18 +1290,25 @@ impl ScrupleApp {
             }
 
             Dialog::Qr { address } => {
+                let mut open_url: Option<String> = None;
+                let addr_url = explorer::address_url(address);
+                let addr_tip = explorer::explorer_tooltip("address", &addr_url, self.network);
                 ui.vertical_centered(|ui| {
                     qr_card(ui, p, address, 230.0);
                     ui.add_space(12.0);
                     inset_well(ui, p, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(address.as_str())
-                                    .font(FontId::new(11.5, FontFamily::Monospace))
-                                    .color(p.text_primary),
-                            )
-                            .wrap(),
-                        );
+                        if explorer_link_wrap(
+                            ui,
+                            p,
+                            address.as_str(),
+                            FontId::new(11.5, FontFamily::Monospace),
+                            p.text_primary,
+                            &addr_tip,
+                        )
+                        .clicked()
+                        {
+                            open_url = Some(addr_url.clone());
+                        }
                     });
                     ui.add_space(12.0);
                     if action_button(
@@ -992,16 +1326,38 @@ impl ScrupleApp {
                         self.mark_copied(address);
                         self.set_ok("Address copied to clipboard.");
                     }
+                    ui.add_space(6.0);
+                    if action_button(
+                        ui,
+                        p,
+                        "View on Explorer",
+                        Some(Icon::ExternalLink),
+                        ButtonTone::Secondary,
+                        true,
+                        true,
+                    )
+                    .on_hover_text(&addr_tip)
+                    .clicked()
+                    {
+                        open_url = Some(addr_url);
+                    }
                 });
+                if let Some(url) = open_url {
+                    self.open_explorer_url(&url);
+                }
             }
 
             Dialog::TxDetail { entry } => {
+                let mut open_url: Option<String> = None;
                 let kind_col = match entry.kind {
                     HistoryKind::Mined => p.warning,
                     HistoryKind::Received => p.success,
                     HistoryKind::Sent => p.danger,
                     HistoryKind::SelfTransfer => p.info,
                 };
+                let tx_explorer_url = explorer::tx_url(&entry.txid_hex);
+                let tx_tip =
+                    explorer::explorer_tooltip("transaction", &tx_explorer_url, self.network);
                 egui::ScrollArea::vertical()
                     .id_salt("tx_detail_scroll")
                     .max_height(460.0)
@@ -1013,10 +1369,18 @@ impl ScrupleApp {
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("TxID").color(p.text_muted));
                                     ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(short(&entry.txid_hex, 18))
-                                                .font(FontId::new(11.5, FontFamily::Monospace)),
-                                        );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(&entry.txid_hex, 16),
+                                            FontId::new(11.5, FontFamily::Monospace),
+                                            p.text_primary,
+                                            &tx_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(tx_explorer_url.clone());
+                                        }
                                         if small_pill_button(ui, p, "Copy", Some(Icon::Copy), None)
                                             .clicked()
                                         {
@@ -1054,26 +1418,37 @@ impl ScrupleApp {
                                     ui.end_row();
 
                                     ui.label(RichText::new("Amount").color(p.text_muted));
-                                    ui.monospace(fmt_xsl_sym(entry.amount));
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &fmt_xsl_sym(entry.amount),
+                                        FontId::new(12.5, FontFamily::Monospace),
+                                        p.text_primary,
+                                    );
                                     ui.end_row();
 
                                     ui.label(RichText::new("Net Movement").color(p.text_muted));
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} {TICKER}",
-                                            fmt_xsl_signed(entry.net_amount)
-                                        ))
-                                        .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(kind_col),
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &format!("{} {TICKER}", fmt_xsl_signed(entry.net_amount)),
+                                        FontId::new(12.5, FontFamily::Monospace),
+                                        kind_col,
                                     );
                                     ui.end_row();
 
                                     ui.label(RichText::new("Fee").color(p.text_muted));
-                                    ui.monospace(format!(
-                                        "{} grains ({})",
-                                        entry.fee,
-                                        fmt_xsl_sym(entry.fee)
-                                    ));
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &format!(
+                                            "{} grains ({})",
+                                            fmt_grains(entry.fee),
+                                            fmt_xsl_sym(entry.fee)
+                                        ),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                    );
                                     ui.end_row();
 
                                     if entry.bytes > 0 {
@@ -1083,15 +1458,44 @@ impl ScrupleApp {
                                     }
 
                                     ui.label(RichText::new("Block").color(p.text_muted));
-                                    ui.label(match entry.height {
-                                        Some(h) => format!(
-                                            "#{h} · {} confs · {}",
-                                            entry.confirmations,
-                                            fmt_time(entry.timestamp)
-                                        ),
-                                        None if entry.confirmed => "Confirmed (pruned)".into(),
-                                        None => "Unconfirmed (mempool)".into(),
-                                    });
+                                    match entry.height {
+                                        Some(h) => {
+                                            let blk_url = explorer::block_height_url(h);
+                                            let blk_tip = explorer::explorer_tooltip(
+                                                &format!("block #{h}"),
+                                                &blk_url,
+                                                self.network,
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if explorer_link(
+                                                    ui,
+                                                    p,
+                                                    &format!("#{h}"),
+                                                    FontId::new(12.0, FontFamily::Monospace),
+                                                    p.accent,
+                                                    &blk_tip,
+                                                )
+                                                .clicked()
+                                                {
+                                                    open_url = Some(blk_url);
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "· {} confs · {}",
+                                                        entry.confirmations,
+                                                        fmt_time(entry.timestamp)
+                                                    ))
+                                                    .color(p.text_secondary),
+                                                );
+                                            });
+                                        }
+                                        None if entry.confirmed => {
+                                            ui.label("Confirmed (pruned)");
+                                        }
+                                        None => {
+                                            ui.label("Unconfirmed (mempool)");
+                                        }
+                                    }
                                     ui.end_row();
 
                                     ui.label(RichText::new("Coinbase").color(p.text_muted));
@@ -1103,65 +1507,153 @@ impl ScrupleApp {
                         if !entry.wallet_inputs.is_empty() {
                             section_heading(ui, p, "Your Inputs");
                             for inp in &entry.wallet_inputs {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}   {}",
-                                        outpoint_key(&inp.outpoint),
-                                        fmt_xsl_sym(inp.amount),
-                                    ))
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(p.text_secondary),
+                                let blk_url = explorer::block_height_url(inp.outpoint.height);
+                                let blk_tip = explorer::explorer_tooltip(
+                                    &format!("block #{}", inp.outpoint.height),
+                                    &blk_url,
+                                    self.network,
                                 );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &outpoint_key(&inp.outpoint),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_secondary,
+                                        &blk_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(blk_url);
+                                    }
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &fmt_xsl_sym(inp.amount),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_secondary,
+                                    );
+                                });
                             }
                         }
                         if !entry.wallet_outputs.is_empty() {
                             section_heading(ui, p, "Wallet Outputs");
                             for o in &entry.wallet_outputs {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "#{}   {}   {}",
-                                        o.out_index,
-                                        short(&o.addr_hash, 12),
-                                        fmt_xsl_sym(o.amount),
-                                    ))
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(p.success),
-                                );
+                                let addr = entry
+                                    .output_addrs
+                                    .get(&o.out_index)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
+                                let addr_url = explorer::address_url(&addr);
+                                let addr_tip =
+                                    explorer::explorer_tooltip("address", &addr_url, self.network);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.label(
+                                        RichText::new(format!("#{}", o.out_index))
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(&addr, 12),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.success,
+                                        &addr_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(addr_url);
+                                    }
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &fmt_xsl_sym(o.amount),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.success,
+                                    );
+                                });
                             }
                         }
                         if !entry.external_outputs.is_empty() {
                             section_heading(ui, p, "External Outputs");
                             for o in &entry.external_outputs {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "#{}   {}   {}",
-                                        o.out_index,
-                                        short(&o.addr_hash, 12),
-                                        fmt_xsl_sym(o.amount),
-                                    ))
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(p.text_secondary),
-                                );
+                                let addr = entry
+                                    .output_addrs
+                                    .get(&o.out_index)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("xsl1:{}", o.addr_hash));
+                                let addr_url = explorer::address_url(&addr);
+                                let addr_tip =
+                                    explorer::explorer_tooltip("address", &addr_url, self.network);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    ui.label(
+                                        RichText::new(format!("#{}", o.out_index))
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .color(p.text_muted),
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(&addr, 12),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_secondary,
+                                        &addr_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(addr_url);
+                                    }
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &fmt_xsl_sym(o.amount),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_secondary,
+                                    );
+                                });
                             }
                         }
-                        if !entry.raw_hex.is_empty() {
-                            ui.add_space(12.0);
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             if action_button(
                                 ui,
                                 p,
-                                "Copy Raw Tx Hex",
-                                Some(Icon::Copy),
-                                ButtonTone::Secondary,
+                                "View on Explorer",
+                                Some(Icon::ExternalLink),
+                                ButtonTone::Primary,
                                 true,
                                 false,
                             )
+                            .on_hover_text(&tx_tip)
                             .clicked()
+                            {
+                                open_url = Some(tx_explorer_url);
+                            }
+                            if !entry.raw_hex.is_empty()
+                                && action_button(
+                                    ui,
+                                    p,
+                                    "Copy Raw Tx Hex",
+                                    Some(Icon::Copy),
+                                    ButtonTone::Secondary,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
                             {
                                 ui.ctx().copy_text(entry.raw_hex.clone());
                                 self.set_ok("Raw transaction hex copied.");
                             }
-                        }
+                        });
                     });
+                if let Some(url) = open_url {
+                    self.open_explorer_url(&url);
+                }
             }
         });
 

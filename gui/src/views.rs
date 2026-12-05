@@ -19,19 +19,20 @@ use scruple::params::{
 };
 use scruple::rpc::SpendableUtxo;
 
+use crate::explorer;
 use crate::icons::{paint_icon, paint_scruple_emblem, Icon};
 use crate::multisig::{self, format_output_addr};
 use crate::snapshot::{merge_history_rows, ChainTxHistoryRow, HistoryKind, UiSnapshot};
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
-    action_button, card, card_eyebrow, compact_card, hairline, icon_button, inset_well,
-    metric_tile, nav_item, pill_badge, progress_bar, qr_card, search_input, section_heading,
-    segmented_control, small_pill_button, sparkline_chart, status_dot, status_pill,
-    tx_direction_icon, ButtonTone,
+    action_button, card, card_eyebrow, compact_card, explorer_link, explorer_link_wrap, hairline,
+    icon_button, inset_well, metric_tile_grid, nav_item, pill_badge, progress_bar, qr_card,
+    scruple_label, search_input, section_heading, segmented_control, small_pill_button,
+    sparkline_chart, status_dot, status_pill, tx_direction_icon, ButtonTone, MetricTile,
 };
 use crate::{
-    fmt_time, fmt_xsl, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, parse_scruples, short,
-    AddrFilter, AddrHashLookup, Dialog, ScrupleApp, Tab,
+    fmt_grains, fmt_time, fmt_xsl, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, parse_scruples,
+    short, AddrFilter, AddrHashLookup, Dialog, ScrupleApp, Tab,
 };
 
 fn history_kind_style(kind: HistoryKind, p: &Palette) -> (Icon, Color32) {
@@ -409,6 +410,18 @@ impl ScrupleApp {
                                     {
                                         self.rescan_active_wallet();
                                     }
+                                    if small_pill_button(
+                                        ui,
+                                        p,
+                                        "Backup Seed",
+                                        Some(Icon::Key),
+                                        None,
+                                    )
+                                    .on_hover_text("View recovery phrase / seed backup")
+                                    .clicked()
+                                    {
+                                        self.open_backup_seed_dialog();
+                                    }
                                     if encrypted {
                                         if small_pill_button(ui, p, "Lock", Some(Icon::Lock), None)
                                             .clicked()
@@ -690,7 +703,7 @@ impl ScrupleApp {
                                             ui,
                                             p,
                                             &format!(
-                                                "Unconfirmed +{SYMBOL}{}",
+                                                "Unconfirmed +{SYMBOL} {}",
                                                 fmt_xsl(snap.unconfirmed_in_grains)
                                             ),
                                             p.warning,
@@ -700,10 +713,12 @@ impl ScrupleApp {
                                 });
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
-                                    ui.label(
-                                        RichText::new(format!("{SYMBOL}{}", fmt_xsl(total)))
-                                            .font(FontId::new(34.0, font_bold()))
-                                            .color(p.text_primary),
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &format!("{SYMBOL} {}", fmt_xsl(total)),
+                                        FontId::new(34.0, font_bold()),
+                                        p.text_primary,
                                     );
                                     ui.label(
                                         RichText::new(TICKER)
@@ -713,8 +728,10 @@ impl ScrupleApp {
                                 });
                                 ui.label(
                                     RichText::new(format!(
-                                        "{total} grains · {} active UTXO(s) at height #{}",
-                                        bal.utxo_count, snap.height
+                                        "{} grains · {} active UTXO(s) at height #{}",
+                                        fmt_grains(total),
+                                        bal.utxo_count,
+                                        snap.height
                                     ))
                                     .font(FontId::new(12.0, FontFamily::Monospace))
                                     .color(p.text_muted),
@@ -755,93 +772,74 @@ impl ScrupleApp {
                         ui.add_space(16.0);
 
                         // Metric tiles strip
-                        let mut cols = 4usize;
+                        let spendable_val = fmt_xsl_sym(bal.spendable);
+                        let spendable_sub = format!("{} gr", fmt_grains(bal.spendable));
+                        let unconf_val = format!("+{}", fmt_xsl_sym(snap.unconfirmed_in_grains));
+                        let unconf_sub = match (
+                            snap.unconfirmed_change_grains > 0,
+                            snap.unconfirmed_received_grains > 0,
+                        ) {
+                            (true, true) => "change + incoming in mempool",
+                            (true, false) => "change returning in mempool",
+                            (false, true) => "incoming in mempool",
+                            (false, false) => "in mempool",
+                        };
+                        let frozen_val = fmt_xsl_sym(snap.frozen_balance);
+                        let frozen_sub = format!("{} coin(s)", snap.frozen_count);
+                        let immature_val = fmt_xsl_sym(bal.immature);
+                        let immature_sub = format!("{} gr", fmt_grains(bal.immature));
+                        let pending_val = fmt_xsl_sym(bal.pending_outgoing);
+                        let pending_sub = if bal.pending_outgoing > 0 {
+                            format!("{} gr · in mempool", fmt_grains(bal.pending_outgoing))
+                        } else {
+                            format!("{} gr", fmt_grains(bal.pending_outgoing))
+                        };
+                        let coins_val = format!("{}", bal.utxo_count);
+                        let coins_sub = format!("height #{}", snap.height);
+
+                        let mut tiles = Vec::with_capacity(6);
+                        tiles.push(MetricTile {
+                            title: "Spendable",
+                            value: &spendable_val,
+                            subtitle: Some(&spendable_sub),
+                            accent: p.success,
+                        });
                         if snap.unconfirmed_in_grains > 0 {
-                            cols += 1;
+                            tiles.push(MetricTile {
+                                title: "Unconfirmed",
+                                value: &unconf_val,
+                                subtitle: Some(unconf_sub),
+                                accent: p.warning,
+                            });
                         }
                         if snap.frozen_count > 0 {
-                            cols += 1;
+                            tiles.push(MetricTile {
+                                title: "Frozen",
+                                value: &frozen_val,
+                                subtitle: Some(&frozen_sub),
+                                accent: p.cyan,
+                            });
                         }
-                        let gap = 10.0;
-                        let tile_w = ((ui.available_width() - gap * (cols as f32 - 1.0))
-                            / cols as f32)
-                            .max(130.0);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-                            metric_tile(
-                                ui,
-                                p,
-                                "Spendable",
-                                &fmt_xsl_sym(bal.spendable),
-                                Some(&format!("{} gr", bal.spendable)),
-                                p.success,
-                                tile_w,
-                            );
-                            if snap.unconfirmed_in_grains > 0 {
-                                let unconf_sub = match (
-                                    snap.unconfirmed_change_grains > 0,
-                                    snap.unconfirmed_received_grains > 0,
-                                ) {
-                                    (true, true) => "change + incoming in mempool",
-                                    (true, false) => "change returning in mempool",
-                                    (false, true) => "incoming in mempool",
-                                    (false, false) => "in mempool",
-                                };
-                                metric_tile(
-                                    ui,
-                                    p,
-                                    "Unconfirmed",
-                                    &format!("+{}", fmt_xsl_sym(snap.unconfirmed_in_grains)),
-                                    Some(unconf_sub),
-                                    p.warning,
-                                    tile_w,
-                                );
-                            }
-                            if snap.frozen_count > 0 {
-                                metric_tile(
-                                    ui,
-                                    p,
-                                    "Frozen",
-                                    &fmt_xsl_sym(snap.frozen_balance),
-                                    Some(&format!("{} coin(s)", snap.frozen_count)),
-                                    p.cyan,
-                                    tile_w,
-                                );
-                            }
-                            metric_tile(
-                                ui,
-                                p,
-                                "Immature",
-                                &fmt_xsl_sym(bal.immature),
-                                Some(&format!("{} gr", bal.immature)),
-                                p.warning,
-                                tile_w,
-                            );
-                            let pending_sub = if bal.pending_outgoing > 0 {
-                                format!("{} gr · in mempool", bal.pending_outgoing)
-                            } else {
-                                format!("{} gr", bal.pending_outgoing)
-                            };
-                            metric_tile(
-                                ui,
-                                p,
-                                "Pending Out",
-                                &fmt_xsl_sym(bal.pending_outgoing),
-                                Some(&pending_sub),
-                                p.info,
-                                tile_w,
-                            );
-                            metric_tile(
-                                ui,
-                                p,
-                                "Coins (UTXOs)",
-                                &format!("{}", bal.utxo_count),
-                                Some(&format!("height #{}", snap.height)),
-                                p.accent,
-                                tile_w,
-                            );
+                        tiles.push(MetricTile {
+                            title: "Immature",
+                            value: &immature_val,
+                            subtitle: Some(&immature_sub),
+                            accent: p.warning,
                         });
+                        tiles.push(MetricTile {
+                            title: "Pending Out",
+                            value: &pending_val,
+                            subtitle: Some(&pending_sub),
+                            accent: p.info,
+                        });
+                        tiles.push(MetricTile {
+                            title: "Coins (UTXOs)",
+                            value: &coins_val,
+                            subtitle: Some(&coins_sub),
+                            accent: p.accent,
+                        });
+
+                        metric_tile_grid(ui, p, &tiles, 175.0);
                     });
                 }
 
@@ -1024,11 +1022,24 @@ impl ScrupleApp {
                                         .map(|i| format!("#{i}"))
                                         .unwrap_or_else(|| "legacy".into());
                                     pill_badge(ui, p, &idx_str, p.accent);
-                                    ui.label(
-                                        RichText::new(short(&addr, 18))
-                                            .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .color(p.text_primary),
+                                    let addr_url = explorer::address_url(&addr);
+                                    let addr_tip = explorer::explorer_tooltip(
+                                        "payout address",
+                                        &addr_url,
+                                        self.network,
                                     );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(&addr, 18),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &addr_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.open_explorer_url(&addr_url);
+                                    }
                                     let is_copied = self.was_just_copied(&addr);
                                     if small_pill_button(
                                         ui,
@@ -1144,9 +1155,13 @@ impl ScrupleApp {
                 });
             } else {
                 let mut open_tx: Option<ChainTxHistoryRow> = None;
+                let mut open_url: Option<String> = None;
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for row in merged.iter().take(6) {
                     let (icon, kind_col) = history_kind_style(row.kind, p);
+                    let mut ext_clicked = false;
+                    let tx_url = explorer::tx_url(&row.txid_hex);
+                    let tx_tip = explorer::explorer_tooltip("transaction", &tx_url, self.network);
                     let row_frame = egui::Frame::new()
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(8, 6));
@@ -1196,6 +1211,13 @@ impl ScrupleApp {
                                     );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if icon_button(ui, p, Icon::ExternalLink, 22.0, &tx_tip)
+                                        .clicked()
+                                    {
+                                        ext_clicked = true;
+                                        open_url = Some(tx_url.clone());
+                                    }
                                     let amt_col = if row.net_amount > 0 {
                                         p.success
                                     } else if row.net_amount < 0 {
@@ -1203,13 +1225,12 @@ impl ScrupleApp {
                                     } else {
                                         p.text_secondary
                                     };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} {TICKER}",
-                                            fmt_xsl_signed(row.net_amount)
-                                        ))
-                                        .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(amt_col),
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &format!("{} {TICKER}", fmt_xsl_signed(row.net_amount)),
+                                        FontId::new(12.5, FontFamily::Monospace),
+                                        amt_col,
                                     );
                                 });
                             });
@@ -1229,15 +1250,18 @@ impl ScrupleApp {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if click
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Inspect transaction details")
-                        .clicked()
+                    if !ext_clicked
+                        && click
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Inspect transaction details")
+                            .clicked()
                     {
                         open_tx = Some(row.clone());
                     }
                 }
-                if let Some(entry) = open_tx {
+                if let Some(url) = open_url {
+                    self.open_explorer_url(&url);
+                } else if let Some(entry) = open_tx {
                     self.dialog = Some(Dialog::TxDetail {
                         entry: Box::new(entry),
                     });
@@ -1299,6 +1323,7 @@ impl ScrupleApp {
                 ),
             ];
 
+            let mut open_url: Option<String> = None;
             inset_well(ui, p, |ui| {
                 ui.spacing_mut().item_spacing.y = 7.0;
                 for (i, (k, v)) in rows.iter().enumerate() {
@@ -1309,11 +1334,50 @@ impl ScrupleApp {
                                 .color(p.text_muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(v)
-                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                    .color(p.text_primary),
-                            );
+                            if i == 0 {
+                                let url = explorer::block_height_url(snap.height);
+                                let tip = explorer::explorer_tooltip(
+                                    &format!("block #{}", snap.height),
+                                    &url,
+                                    self.network,
+                                );
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    v,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(url);
+                                }
+                            } else if i == 1 && !snap.tip_hash.is_empty() {
+                                let url = explorer::block_hash_url(&snap.tip_hash);
+                                let tip =
+                                    explorer::explorer_tooltip("tip block", &url, self.network);
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    v,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(url);
+                                }
+                            } else {
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    v,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                );
+                            }
                         });
                     });
                     if i + 1 < rows.len() {
@@ -1321,6 +1385,9 @@ impl ScrupleApp {
                     }
                 }
             });
+            if let Some(url) = open_url {
+                self.open_explorer_url(&url);
+            }
         });
     }
 
@@ -1429,6 +1496,7 @@ impl ScrupleApp {
         }
 
         let mut open_tx: Option<ChainTxHistoryRow> = None;
+        let mut open_url: Option<String> = None;
         compact_card(ui, p, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("activity_scroll")
@@ -1482,53 +1550,104 @@ impl ScrupleApp {
                                 } else {
                                     p.text_muted
                                 };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {TICKER}",
-                                        fmt_xsl_signed(row.net_amount)
-                                    ))
-                                    .font(FontId::new(12.5, FontFamily::Monospace))
-                                    .color(amt_col),
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    &format!("{} {TICKER}", fmt_xsl_signed(row.net_amount)),
+                                    FontId::new(12.5, FontFamily::Monospace),
+                                    amt_col,
                                 );
 
                                 if row.coinbase && row.fee == 0 {
                                     ui.label(RichText::new("—").color(p.text_muted));
                                 } else {
                                     ui.label(
-                                        RichText::new(format!("{} gr", row.fee))
+                                        RichText::new(format!("{} gr", fmt_grains(row.fee)))
                                             .font(FontId::new(12.0, FontFamily::Monospace))
                                             .color(p.text_muted),
                                     );
                                 }
 
-                                if small_pill_button(ui, p, &short(&row.txid_hex, 9), None, None)
-                                    .on_hover_text("Inspect transaction details")
+                                let tx_url = explorer::tx_url(&row.txid_hex);
+                                let tx_tip = explorer::explorer_tooltip(
+                                    "transaction",
+                                    &tx_url,
+                                    self.network,
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(&row.txid_hex, 8),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &tx_tip,
+                                    )
                                     .clicked()
-                                {
-                                    open_tx = Some(row.clone());
-                                }
+                                    {
+                                        open_url = Some(tx_url);
+                                    }
+                                    if small_pill_button(ui, p, "Details", None, None)
+                                        .on_hover_text("Inspect transaction details in wallet")
+                                        .clicked()
+                                    {
+                                        open_tx = Some(row.clone());
+                                    }
+                                });
 
                                 match row.height {
-                                    Some(h) => ui.label(
-                                        RichText::new(format!("#{h} · {} conf", row.confirmations))
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(p.text_secondary),
-                                    ),
-                                    None if row.confirmed => {
-                                        ui.label(RichText::new("pruned").color(p.text_muted))
+                                    Some(h) => {
+                                        let blk_url = explorer::block_height_url(h);
+                                        let blk_tip = explorer::explorer_tooltip(
+                                            &format!("block #{h}"),
+                                            &blk_url,
+                                            self.network,
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            if explorer_link(
+                                                ui,
+                                                p,
+                                                &format!("#{h}"),
+                                                FontId::new(11.5, FontFamily::Monospace),
+                                                p.accent,
+                                                &blk_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_url = Some(blk_url);
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "· {} conf",
+                                                    row.confirmations
+                                                ))
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.text_secondary),
+                                            );
+                                        });
                                     }
-                                    None => ui.label(
-                                        RichText::new("0 conf · mempool")
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(p.warning),
-                                    ),
-                                };
+                                    None if row.confirmed => {
+                                        ui.label(RichText::new("pruned").color(p.text_muted));
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("0 conf · mempool")
+                                                .font(FontId::new(11.5, FontFamily::Monospace))
+                                                .color(p.warning),
+                                        );
+                                    }
+                                }
                                 ui.end_row();
                             }
                         });
                 });
         });
 
+        if let Some(url) = open_url {
+            self.open_explorer_url(&url);
+        }
         if let Some(entry) = open_tx {
             self.dialog = Some(Dialog::TxDetail {
                 entry: Box::new(entry),
@@ -1643,6 +1762,7 @@ impl ScrupleApp {
 
         let mut qr_for: Option<String> = None;
         let mut copied: Option<String> = None;
+        let mut open_url: Option<String> = None;
         let mut labels_changed = false;
 
         compact_card(ui, p, |ui| {
@@ -1676,32 +1796,31 @@ impl ScrupleApp {
                                 } else {
                                     pill_badge(ui, p, "Receive", p.accent);
                                 }
-                                let is_copied = self.was_just_copied(&address);
-                                let addr_btn_lbl = if is_copied {
-                                    "Copied!".to_string()
-                                } else {
-                                    short(&address, 10)
-                                };
-                                if small_pill_button(
+                                let addr_url = explorer::address_url(&address);
+                                let addr_tip =
+                                    explorer::explorer_tooltip("address", &addr_url, self.network);
+                                if explorer_link(
                                     ui,
                                     p,
-                                    &addr_btn_lbl,
-                                    Some(if is_copied { Icon::Check } else { Icon::Copy }),
-                                    if is_copied { Some(p.success) } else { None },
+                                    &short(&address, 10),
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &addr_tip,
                                 )
-                                .on_hover_text("Click to copy full address")
                                 .clicked()
                                 {
-                                    copied = Some(address.clone());
+                                    open_url = Some(addr_url);
                                 }
                                 if self.inline_label_cell(ui, &address, "Add label…", 165.0) {
                                     labels_changed = true;
                                 }
                                 let bal_col = if bal > 0 { p.success } else { p.text_muted };
-                                ui.label(
-                                    RichText::new(format!("{SYMBOL}{} ({count})", fmt_xsl(bal)))
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(bal_col),
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    &format!("{SYMBOL} {} ({count})", fmt_xsl(bal)),
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    bal_col,
                                 );
                                 pill_badge(
                                     ui,
@@ -1709,9 +1828,29 @@ impl ScrupleApp {
                                     if used { "Used" } else { "Fresh" },
                                     if used { p.text_muted } else { p.success },
                                 );
-                                if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked() {
-                                    qr_for = Some(address.clone());
-                                }
+                                let is_copied = self.was_just_copied(&address);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    if icon_button(
+                                        ui,
+                                        p,
+                                        if is_copied { Icon::Check } else { Icon::Copy },
+                                        26.0,
+                                        if is_copied {
+                                            "Copied!"
+                                        } else {
+                                            "Copy full address"
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        copied = Some(address.clone());
+                                    }
+                                    if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked()
+                                    {
+                                        qr_for = Some(address.clone());
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
@@ -1732,6 +1871,9 @@ impl ScrupleApp {
         }
         if let Some(addr) = qr_for {
             self.dialog = Some(Dialog::Qr { address: addr });
+        }
+        if let Some(url) = open_url {
+            self.open_explorer_url(&url);
         }
     }
 
@@ -1897,6 +2039,7 @@ impl ScrupleApp {
 
         let mut wallet_mutated = false;
         let mut status_msg: Option<String> = None;
+        let mut open_url: Option<String> = None;
 
         compact_card(ui, p, |ui| {
             egui::ScrollArea::vertical()
@@ -1942,11 +2085,24 @@ impl ScrupleApp {
                                     }
                                 }
 
-                                ui.label(
-                                    RichText::new(&key)
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(if frozen { p.text_muted } else { p.text_primary }),
+                                let blk_url = explorer::block_height_url(op.height);
+                                let blk_tip = explorer::explorer_tooltip(
+                                    &format!("block #{}", op.height),
+                                    &blk_url,
+                                    self.network,
                                 );
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &key,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    if frozen { p.text_muted } else { p.text_primary },
+                                    &blk_tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(blk_url);
+                                }
 
                                 if self.inline_label_cell(ui, &key, "Label UTXO…", 155.0) {
                                     wallet_mutated = true;
@@ -1957,15 +2113,25 @@ impl ScrupleApp {
                                     s.utxo.output.addr_version,
                                     &s.utxo.output.addr_hash,
                                 );
-                                ui.label(
-                                    RichText::new(short(&addr_str, 8))
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(if frozen {
-                                            p.text_muted
-                                        } else {
-                                            p.text_secondary
-                                        }),
-                                );
+                                let addr_url = explorer::address_url(&addr_str);
+                                let addr_tip =
+                                    explorer::explorer_tooltip("address", &addr_url, self.network);
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &short(&addr_str, 8),
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    if frozen {
+                                        p.text_muted
+                                    } else {
+                                        p.text_secondary
+                                    },
+                                    &addr_tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(addr_url);
+                                }
 
                                 let amt_col = if frozen {
                                     p.cyan
@@ -1976,10 +2142,12 @@ impl ScrupleApp {
                                 } else {
                                     p.success
                                 };
-                                ui.label(
-                                    RichText::new(fmt_xsl_sym(s.utxo.output.amount))
-                                        .font(FontId::new(12.5, FontFamily::Monospace))
-                                        .color(amt_col),
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    &fmt_xsl_sym(s.utxo.output.amount),
+                                    FontId::new(12.5, FontFamily::Monospace),
+                                    amt_col,
                                 );
 
                                 ui.horizontal(|ui| {
@@ -2031,6 +2199,10 @@ impl ScrupleApp {
                         });
                 });
         });
+
+        if let Some(url) = open_url {
+            self.open_explorer_url(&url);
+        }
 
         if wallet_mutated {
             self.save_active_wallet();
@@ -2131,6 +2303,7 @@ impl ScrupleApp {
             ui.spacing_mut().item_spacing.y = 14.0;
 
             // Recipient field
+            let mut open_url: Option<String> = None;
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal(|ui| {
@@ -2138,13 +2311,25 @@ impl ScrupleApp {
                     ui.with_layout(
                         Layout::right_to_left(Align::Center),
                         |ui| match parsed_recipient {
-                            Ok((v, _)) if *v == ADDR_VERSION_SQISIGN_L1 => {
-                                pill_badge(ui, p, "xsl1 · Single-Sig", p.success);
+                            Ok((v, _)) => {
+                                let trimmed = self.view.send_to.trim();
+                                let url = explorer::address_url(trimmed);
+                                let tip = explorer::explorer_tooltip(
+                                    "recipient address",
+                                    &url,
+                                    self.network,
+                                );
+                                if icon_button(ui, p, Icon::ExternalLink, 22.0, &tip).clicked() {
+                                    open_url = Some(url);
+                                }
+                                if *v == ADDR_VERSION_SQISIGN_L1 {
+                                    pill_badge(ui, p, "xsl1 · Single-Sig", p.success);
+                                } else if *v == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                                    pill_badge(ui, p, "xsl2 · Multisig Vault", p.info);
+                                } else {
+                                    pill_badge(ui, p, "Valid Address", p.success);
+                                }
                             }
-                            Ok((v, _)) if *v == ADDR_VERSION_MULTISIG_SQISIGN_L1 => {
-                                pill_badge(ui, p, "xsl2 · Multisig Vault", p.info);
-                            }
-                            Ok(_) => pill_badge(ui, p, "Valid Address", p.success),
                             Err(_) if !self.view.send_to.trim().is_empty() => {
                                 pill_badge(ui, p, "Invalid Address", p.danger);
                             }
@@ -2160,6 +2345,9 @@ impl ScrupleApp {
                         .desired_width(f32::INFINITY),
                 );
             });
+            if let Some(url) = open_url {
+                self.open_explorer_url(&url);
+            }
 
             // Amount field
             ui.vertical(|ui| {
@@ -2167,10 +2355,12 @@ impl ScrupleApp {
                 ui.horizontal(|ui| {
                     card_eyebrow(ui, p, &format!("Amount ({SYMBOL} {TICKER})"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("Spendable: {}", fmt_xsl_sym(spendable_unfrozen)))
-                                .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(p.text_muted),
+                        scruple_label(
+                            ui,
+                            p,
+                            &format!("Spendable: {}", fmt_xsl_sym(spendable_unfrozen)),
+                            FontId::new(11.5, FontFamily::Monospace),
+                            p.text_muted,
                         );
                     });
                 });
@@ -2411,17 +2601,19 @@ impl ScrupleApp {
                                             .color(p.text_secondary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(value)
-                                                .font(FontId::new(
-                                                    if bold { 13.5 } else { 12.5 },
-                                                    if bold {
-                                                        font_bold()
-                                                    } else {
-                                                        FontFamily::Monospace
-                                                    },
-                                                ))
-                                                .color(col),
+                                        scruple_label(
+                                            ui,
+                                            p,
+                                            &value,
+                                            FontId::new(
+                                                if bold { 13.5 } else { 12.5 },
+                                                if bold {
+                                                    font_bold()
+                                                } else {
+                                                    FontFamily::Monospace
+                                                },
+                                            ),
+                                            col,
                                         );
                                     });
                                 });
@@ -2455,7 +2647,11 @@ impl ScrupleApp {
                         kv(
                             ui,
                             "Network Fee",
-                            format!("{} gr ({})", preview.fee, fmt_xsl_sym(preview.fee)),
+                            format!(
+                                "{} gr ({})",
+                                fmt_grains(preview.fee),
+                                fmt_xsl_sym(preview.fee)
+                            ),
                             p.warning,
                             false,
                         );
@@ -2472,7 +2668,10 @@ impl ScrupleApp {
                             kv(
                                 ui,
                                 "Change",
-                                format!("0 ({} gr dust → fee)", preview.change_absorbed_as_fee),
+                                format!(
+                                    "0 ({} gr dust → fee)",
+                                    fmt_grains(preview.change_absorbed_as_fee)
+                                ),
                                 p.warning,
                                 false,
                             );
@@ -2558,6 +2757,7 @@ impl ScrupleApp {
         let mut derive = false;
         let mut copied: Option<String> = None;
         let mut qr_for: Option<String> = None;
+        let mut open_url: Option<String> = None;
 
         let keys_and_labels = {
             let guard = self.active_wallet.lock().unwrap();
@@ -2596,15 +2796,22 @@ impl ScrupleApp {
                                     pill_badge(ui, p, &idx_str, p.accent);
                                 });
 
+                                let addr_url = explorer::address_url(addr);
+                                let addr_tip =
+                                    explorer::explorer_tooltip("address", &addr_url, self.network);
                                 inset_well(ui, p, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(addr)
-                                                .font(FontId::new(14.0, FontFamily::Monospace))
-                                                .color(p.text_primary),
-                                        )
-                                        .wrap(),
-                                    );
+                                    if explorer_link_wrap(
+                                        ui,
+                                        p,
+                                        addr,
+                                        FontId::new(14.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &addr_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(addr_url.clone());
+                                    }
                                 });
 
                                 if let Some(l) = lbl {
@@ -2645,6 +2852,20 @@ impl ScrupleApp {
                                     .clicked()
                                     {
                                         derive = true;
+                                    }
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Explorer",
+                                        Some(Icon::ExternalLink),
+                                        ButtonTone::Secondary,
+                                        true,
+                                        false,
+                                    )
+                                    .on_hover_text(&addr_tip)
+                                    .clicked()
+                                    {
+                                        open_url = Some(addr_url);
                                     }
                                 });
 
@@ -2697,7 +2918,7 @@ impl ScrupleApp {
                         .spacing([12.0, 8.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            for hdr in ["Index", "Chain", "Address", "Label", "Balance", "QR"] {
+                            for hdr in ["Index", "Chain", "Address", "Label", "Balance", "Actions"] {
                                 card_eyebrow(ui, p, hdr);
                             }
                             ui.end_row();
@@ -2726,11 +2947,20 @@ impl ScrupleApp {
                                 } else {
                                     pill_badge(ui, p, "Receive", p.accent);
                                 }
-                                if small_pill_button(ui, p, &short(&k.address, 12), Some(Icon::Copy), None)
-                                    .on_hover_text("Copy address")
-                                    .clicked()
+                                let row_url = explorer::address_url(&k.address);
+                                let row_tip =
+                                    explorer::explorer_tooltip("address", &row_url, self.network);
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &short(&k.address, 12),
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &row_tip,
+                                )
+                                .clicked()
                                 {
-                                    copied = Some(k.address.clone());
+                                    open_url = Some(row_url);
                                 }
                                 ui.label(
                                     RichText::new(
@@ -2742,14 +2972,31 @@ impl ScrupleApp {
                                     )
                                     .color(p.text_secondary),
                                 );
-                                ui.label(
-                                    RichText::new(format!("{SYMBOL}{}", fmt_xsl(bal)))
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(if bal > 0 { p.success } else { p.text_muted }),
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    &format!("{SYMBOL} {}", fmt_xsl(bal)),
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    if bal > 0 { p.success } else { p.text_muted },
                                 );
-                                if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked() {
-                                    qr_for = Some(k.address.clone());
-                                }
+                                let is_copied = self.was_just_copied(&k.address);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    if icon_button(
+                                        ui,
+                                        p,
+                                        if is_copied { Icon::Check } else { Icon::Copy },
+                                        26.0,
+                                        if is_copied { "Copied!" } else { "Copy address" },
+                                    )
+                                    .clicked()
+                                    {
+                                        copied = Some(k.address.clone());
+                                    }
+                                    if icon_button(ui, p, Icon::Qr, 26.0, "Show QR code").clicked() {
+                                        qr_for = Some(k.address.clone());
+                                    }
+                                });
                                 ui.end_row();
                             }
                         });
@@ -2765,6 +3012,9 @@ impl ScrupleApp {
         if let Some(addr) = qr_for {
             self.dialog = Some(Dialog::Qr { address: addr });
         }
+        if let Some(url) = open_url {
+            self.open_explorer_url(&url);
+        }
         if derive {
             self.derive_next_receive(&snap.used_addr_hashes);
         }
@@ -2776,6 +3026,7 @@ impl ScrupleApp {
         let mut status_update: Option<(bool, String)> = None;
         let mut copy_text_req: Option<String> = None;
         let mut qr_req: Option<String> = None;
+        let mut open_url: Option<String> = None;
         let mut jump_send_to: Option<String> = None;
         let mut refresh_vault = false;
         let mut sign_active = false;
@@ -2976,15 +3227,28 @@ impl ScrupleApp {
                     });
 
                     if let Some(vault_addr) = self.multisig.derived_address.clone() {
+                        let vault_url = explorer::address_url(&vault_addr);
+                        let vault_tip = explorer::explorer_tooltip(
+                            "multisig vault",
+                            &vault_url,
+                            self.network,
+                        );
                         ui.add_space(10.0);
                         inset_well(ui, p, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 pill_badge(ui, p, "xsl2: VAULT", p.info);
-                                ui.label(
-                                    RichText::new(&vault_addr)
-                                        .font(FontId::new(13.0, FontFamily::Monospace))
-                                        .color(p.text_primary),
-                                );
+                                if explorer_link_wrap(
+                                    ui,
+                                    p,
+                                    &vault_addr,
+                                    FontId::new(13.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &vault_tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(vault_url.clone());
+                                }
                             });
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
@@ -2998,6 +3262,18 @@ impl ScrupleApp {
                                 }
                                 if small_pill_button(ui, p, "QR", Some(Icon::Qr), None).clicked() {
                                     qr_req = Some(vault_addr.clone());
+                                }
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Explorer",
+                                    Some(Icon::ExternalLink),
+                                    None,
+                                )
+                                .on_hover_text(&vault_tip)
+                                .clicked()
+                                {
+                                    open_url = Some(vault_url);
                                 }
                                 if wallet_open
                                     && small_pill_button(
@@ -3039,14 +3315,16 @@ impl ScrupleApp {
                                 ui.add_space(8.0);
                                 hairline(ui, p);
                                 ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(format!(
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    &format!(
                                         "Vault UTXOs: {} ({} mature)",
                                         self.multisig.vault_utxos.len(),
                                         fmt_xsl_sym(mature_sum)
-                                    ))
-                                    .font(FontId::new(12.5, font_semibold()))
-                                    .color(p.success),
+                                    ),
+                                    FontId::new(12.5, font_semibold()),
+                                    p.success,
                                 );
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -3090,7 +3368,8 @@ impl ScrupleApp {
                                                         status_update = Some((
                                                             false,
                                                             format!(
-                                                                "Proposed PartialTx (fee {fee} grains); ready for cosigners."
+                                                                "Proposed PartialTx (fee {} grains); ready for cosigners.",
+                                                                fmt_grains(fee)
                                                             ),
                                                         ));
                                                     }
@@ -3208,11 +3487,24 @@ impl ScrupleApp {
                                 inset_well(ui, p, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("TxID:").color(p.text_muted));
-                                        ui.label(
-                                            RichText::new(short(&sum.txid_hex, 12))
-                                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                                .color(p.text_primary),
+                                        let tx_url = explorer::tx_url(&sum.txid_hex);
+                                        let tx_tip = explorer::explorer_tooltip(
+                                            "transaction",
+                                            &tx_url,
+                                            self.network,
                                         );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(&sum.txid_hex, 12),
+                                            FontId::new(12.0, FontFamily::Monospace),
+                                            p.text_primary,
+                                            &tx_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            open_url = Some(tx_url);
+                                        }
                                         ui.label(RichText::new("·").color(p.text_muted));
                                         ui.label(RichText::new("Sighash:").color(p.text_muted));
                                         ui.label(
@@ -3225,7 +3517,12 @@ impl ScrupleApp {
                                     ui.horizontal_wrapped(|ui| {
                                         pill_badge(ui, p, &format!("In {}", fmt_xsl_sym(sum.total_in)), p.text_secondary);
                                         pill_badge(ui, p, &format!("Out {}", fmt_xsl_sym(sum.total_out)), p.success);
-                                        pill_badge(ui, p, &format!("Fee {} gr", sum.fee), p.warning);
+                                        pill_badge(
+                                            ui,
+                                            p,
+                                            &format!("Fee {} gr", fmt_grains(sum.fee)),
+                                            p.warning,
+                                        );
                                     });
 
                                     if let Some(ptx) = self.multisig.partial_tx.as_ref() {
@@ -3233,15 +3530,40 @@ impl ScrupleApp {
                                         card_eyebrow(ui, p, "Outputs");
                                         for (i, o) in ptx.outputs.iter().enumerate() {
                                             let a = format_output_addr(o.addr_version, &o.addr_hash);
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "#{i}  {}  →  {}",
-                                                    fmt_xsl_sym(o.amount),
-                                                    short(&a, 16)
-                                                ))
-                                                .font(FontId::new(12.0, FontFamily::Monospace))
-                                                .color(p.text_primary),
+                                            let out_url = explorer::address_url(&a);
+                                            let out_tip = explorer::explorer_tooltip(
+                                                "output address",
+                                                &out_url,
+                                                self.network,
                                             );
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    RichText::new(format!("#{i}"))
+                                                        .font(FontId::new(12.0, FontFamily::Monospace))
+                                                        .color(p.text_muted),
+                                                );
+                                                scruple_label(
+                                                    ui,
+                                                    p,
+                                                    &fmt_xsl_sym(o.amount),
+                                                    FontId::new(12.0, FontFamily::Monospace),
+                                                    p.text_primary,
+                                                );
+                                                ui.label(RichText::new("→").color(p.text_muted));
+                                                if explorer_link(
+                                                    ui,
+                                                    p,
+                                                    &short(&a, 16),
+                                                    FontId::new(12.0, FontFamily::Monospace),
+                                                    p.text_primary,
+                                                    &out_tip,
+                                                )
+                                                .clicked()
+                                                {
+                                                    open_url = Some(out_url);
+                                                }
+                                            });
                                         }
                                     }
 
@@ -3255,6 +3577,12 @@ impl ScrupleApp {
                                         } else {
                                             (*valid as f32 / *needed as f32).clamp(0.0, 1.0)
                                         };
+                                        let sig_url = explorer::address_url(addr);
+                                        let sig_tip = explorer::explorer_tooltip(
+                                            "address",
+                                            &sig_url,
+                                            self.network,
+                                        );
                                         ui.horizontal(|ui| {
                                             pill_badge(
                                                 ui,
@@ -3262,11 +3590,18 @@ impl ScrupleApp {
                                                 &format!("{valid} / {needed} sigs"),
                                                 if ok { p.success } else { p.warning },
                                             );
-                                            ui.label(
-                                                RichText::new(short(addr, 14))
-                                                    .font(FontId::new(12.0, FontFamily::Monospace))
-                                                    .color(p.text_secondary),
-                                            );
+                                            if explorer_link(
+                                                ui,
+                                                p,
+                                                &short(addr, 14),
+                                                FontId::new(12.0, FontFamily::Monospace),
+                                                p.text_secondary,
+                                                &sig_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                open_url = Some(sig_url);
+                                            }
                                         });
                                         progress_bar(
                                             ui,
@@ -3448,6 +3783,9 @@ impl ScrupleApp {
         if let Some(addr) = qr_req {
             self.dialog = Some(Dialog::Qr { address: addr });
         }
+        if let Some(url) = open_url {
+            self.open_explorer_url(&url);
+        }
         if let Some(addr) = jump_send_to {
             self.view.send_to = addr;
             self.tab = Tab::Send;
@@ -3560,47 +3898,54 @@ impl ScrupleApp {
                 ui.spacing_mut().item_spacing.y = 14.0;
 
                 // 1. TOP KPI STRIP
-                let gap = 10.0;
-                let tile_w = ((ui.available_width() - gap * 3.0) / 4.0).max(145.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-                    metric_tile(
-                        ui,
-                        p,
-                        "Chain Height",
-                        &format!("#{}", snap.height),
-                        Some(&format!("headers #{}", snap.header_height)),
-                        p.accent,
-                        tile_w,
-                    );
-                    metric_tile(
-                        ui,
-                        p,
-                        "Active Peers",
-                        &format!("{}", snap.peer_infos.len()),
-                        Some(&format!("{} known in book", snap.known_peers.len())),
-                        if snap.peer_infos.is_empty() { p.warning } else { p.success },
-                        tile_w,
-                    );
-                    metric_tile(
-                        ui,
-                        p,
-                        "Mempool",
-                        &format!("{} txs", snap.mempool_len),
-                        Some(&format!("{:.1} KB / {} MB", snap.mempool_bytes as f64 / 1024.0, MAX_MEMPOOL_BYTES / 1_000_000)),
-                        p.info,
-                        tile_w,
-                    );
-                    metric_tile(
-                        ui,
-                        p,
-                        "UTXO Set",
-                        &format!("{}", snap.utxo_count),
-                        Some(&format!("target 0x{:08x}", snap.target_bits)),
-                        p.cyan,
-                        tile_w,
-                    );
-                });
+                let height_val = format!("#{}", snap.height);
+                let height_sub = format!("headers #{}", snap.header_height);
+                let peers_val = format!("{}", snap.peer_infos.len());
+                let peers_sub = format!("{} known in book", snap.known_peers.len());
+                let mempool_val = format!("{} txs", snap.mempool_len);
+                let mempool_sub = format!(
+                    "{:.1} KB / {} MB",
+                    snap.mempool_bytes as f64 / 1024.0,
+                    MAX_MEMPOOL_BYTES / 1_000_000
+                );
+                let utxo_val = format!("{}", snap.utxo_count);
+                let utxo_sub = format!("target 0x{:08x}", snap.target_bits);
+
+                metric_tile_grid(
+                    ui,
+                    p,
+                    &[
+                        MetricTile {
+                            title: "Chain Height",
+                            value: &height_val,
+                            subtitle: Some(&height_sub),
+                            accent: p.accent,
+                        },
+                        MetricTile {
+                            title: "Active Peers",
+                            value: &peers_val,
+                            subtitle: Some(&peers_sub),
+                            accent: if snap.peer_infos.is_empty() {
+                                p.warning
+                            } else {
+                                p.success
+                            },
+                        },
+                        MetricTile {
+                            title: "Mempool",
+                            value: &mempool_val,
+                            subtitle: Some(&mempool_sub),
+                            accent: p.info,
+                        },
+                        MetricTile {
+                            title: "UTXO Set",
+                            value: &utxo_val,
+                            subtitle: Some(&utxo_sub),
+                            accent: p.cyan,
+                        },
+                    ],
+                    155.0,
+                );
 
                 // 2. P2P PEERS & NETWORK HEALTH
                 card(ui, p, |ui| {
@@ -3760,6 +4105,7 @@ impl ScrupleApp {
                 });
 
                 // 3. RECENT BLOCKS & MEMPOOL
+                let mut open_url: Option<String> = None;
                 card(ui, p, |ui| {
                     card_eyebrow(ui, p, "Recent Blocks");
                     ui.add_space(8.0);
@@ -3772,16 +4118,39 @@ impl ScrupleApp {
                             }
                             ui.end_row();
                             for (h, hash, txs, bytes, ts) in &snap.recent_blocks {
-                                ui.label(
-                                    RichText::new(format!("#{h}"))
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(p.accent),
+                                let h_url = explorer::block_height_url(*h);
+                                let h_tip = explorer::explorer_tooltip(
+                                    &format!("block #{h}"),
+                                    &h_url,
+                                    self.network,
                                 );
-                                ui.label(
-                                    RichText::new(&hash[..hash.len().min(30)])
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .color(p.text_primary),
-                                );
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &format!("#{h}"),
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.accent,
+                                    &h_tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(h_url);
+                                }
+                                let hash_url = explorer::block_hash_url(hash);
+                                let hash_tip =
+                                    explorer::explorer_tooltip("block", &hash_url, self.network);
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &hash[..hash.len().min(30)],
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.text_primary,
+                                    &hash_tip,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(hash_url);
+                                }
                                 ui.label(txs.to_string());
                                 ui.label(format!("{bytes} B"));
                                 ui.label(
@@ -3811,10 +4180,27 @@ impl ScrupleApp {
                                 }
                                 ui.end_row();
                                 for m in &snap.mempool_summary.txs {
-                                    ui.monospace(short(&m.txid, 12));
+                                    let tx_url = explorer::tx_url(&m.txid);
+                                    let tx_tip = explorer::explorer_tooltip(
+                                        "transaction",
+                                        &tx_url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &short(&m.txid, 12),
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &tx_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(tx_url);
+                                    }
                                     ui.label(format!("{}/{}", m.inputs, m.outputs));
                                     ui.label(format!("{} B", m.bytes));
-                                    ui.label(format!("{} gr", m.fee));
+                                    ui.label(format!("{} gr", fmt_grains(m.fee)));
                                     ui.label(
                                         RichText::new(format!("{:.2} gr/B", m.fee_per_byte))
                                             .color(p.warning),
@@ -3855,12 +4241,51 @@ impl ScrupleApp {
                                 ui.end_row();
 
                                 ui.label(RichText::new("Tip Hash").color(p.text_muted));
-                                ui.monospace(&snap.tip_hash);
+                                if snap.tip_hash.is_empty() {
+                                    ui.monospace("—");
+                                } else {
+                                    let tip_url = explorer::block_hash_url(&snap.tip_hash);
+                                    let tip_t = explorer::explorer_tooltip(
+                                        "tip block",
+                                        &tip_url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &snap.tip_hash,
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &tip_t,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(tip_url);
+                                    }
+                                }
                                 ui.end_row();
 
                                 ui.label(RichText::new("Genesis Hash").color(p.text_muted));
                                 ui.horizontal(|ui| {
-                                    ui.monospace(&self.static_info.genesis_hash);
+                                    let gen_url =
+                                        explorer::block_hash_url(&self.static_info.genesis_hash);
+                                    let gen_tip = explorer::explorer_tooltip(
+                                        "genesis block",
+                                        &gen_url,
+                                        self.network,
+                                    );
+                                    if explorer_link(
+                                        ui,
+                                        p,
+                                        &self.static_info.genesis_hash,
+                                        FontId::new(12.0, FontFamily::Monospace),
+                                        p.text_primary,
+                                        &gen_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_url = Some(gen_url);
+                                    }
                                     if small_pill_button(ui, p, "Copy", Some(Icon::Copy), None)
                                         .clicked()
                                     {
@@ -3896,16 +4321,25 @@ impl ScrupleApp {
                                 ui.end_row();
 
                                 ui.label(RichText::new("Monetary Policy").color(p.text_muted));
-                                ui.label(format!(
-                                    "{} / block forever · 5-min target · {} KB cap · dust {}",
-                                    fmt_xsl_sym(BLOCK_REWARD),
-                                    MAX_BLOCK_SIZE / 1000,
-                                    fmt_xsl_sym(DUST_FLOOR)
-                                ));
+                                scruple_label(
+                                    ui,
+                                    p,
+                                    &format!(
+                                        "{} / block forever · 5-min target · {} KB cap · dust {}",
+                                        fmt_xsl_sym(BLOCK_REWARD),
+                                        MAX_BLOCK_SIZE / 1000,
+                                        fmt_xsl_sym(DUST_FLOOR)
+                                    ),
+                                    FontId::new(13.0, FontFamily::Proportional),
+                                    p.text_primary,
+                                );
                                 ui.end_row();
                             });
                     });
                 });
+                if let Some(url) = open_url {
+                    self.open_explorer_url(&url);
+                }
 
                 // 5. ADVANCED / RECOVERY (COLLAPSED BY DEFAULT)
                 let pending_meta = {
@@ -3948,12 +4382,26 @@ impl ScrupleApp {
                                     } else {
                                         format!("{wallet_name}: no pending outgoing UTXO locks.")
                                     };
-                                    ui.label(
-                                        RichText::new(status_text)
-                                            .font(FontId::new(12.0, FontFamily::Proportional))
-                                            .color(if has_pending { p.info } else { p.text_muted }),
+                                    scruple_label(
+                                        ui,
+                                        p,
+                                        &status_text,
+                                        FontId::new(12.0, FontFamily::Proportional),
+                                        if has_pending { p.info } else { p.text_muted },
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            "Backup Seed",
+                                            Some(Icon::Key),
+                                            None,
+                                        )
+                                        .on_hover_text("View recovery phrase / seed backup")
+                                        .clicked()
+                                        {
+                                            self.open_backup_seed_dialog();
+                                        }
                                         ui.add_enabled_ui(has_pending, |ui| {
                                             if small_pill_button(
                                                 ui,

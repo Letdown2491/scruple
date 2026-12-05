@@ -35,6 +35,8 @@ pub enum Icon {
     Close,
     Alert,
     Snowflake,
+    Key,
+    ExternalLink,
 }
 
 /// Paint a crisp 1.5px-stroke vector icon centered inside `rect`.
@@ -286,6 +288,29 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter.line_segment([c - d, c + d], stroke);
             }
             painter.circle_filled(c, s * 0.08, color);
+        }
+        Icon::Key => {
+            // Classic key: circular bow on left + shaft + two teeth on right
+            let bow = p(0.32, 0.50);
+            painter.circle_stroke(bow, s * 0.17, stroke);
+            painter.line_segment([p(0.49, 0.50), p(0.86, 0.50)], stroke);
+            painter.line_segment([p(0.70, 0.50), p(0.70, 0.68)], stroke);
+            painter.line_segment([p(0.84, 0.50), p(0.84, 0.65)], stroke);
+        }
+        Icon::ExternalLink => {
+            // Open box with diagonal arrow pointing top-right
+            let box_pts = vec![
+                p(0.48, 0.22),
+                p(0.20, 0.22),
+                p(0.20, 0.80),
+                p(0.78, 0.80),
+                p(0.78, 0.52),
+            ];
+            painter.add(egui::Shape::line(box_pts, stroke));
+            let tip = p(0.84, 0.16);
+            painter.line_segment([p(0.48, 0.52), tip], stroke);
+            painter.line_segment([p(0.58, 0.16), tip], stroke);
+            painter.line_segment([p(0.84, 0.42), tip], stroke);
         }
     }
 }
