@@ -494,6 +494,8 @@ mod tests {
                 external_addr: None,
                 dns_seeds: Vec::new(),
                 peers_file: None,
+                max_inbound: None,
+                no_announce: false,
             },
         );
         let miner_ctrl = Arc::new(MinerControl::new());

@@ -62,7 +62,7 @@ This builds two binaries:
 
 ## Mainnet Launch & Solo Mining
 
-Both `scruple node` and `scruple-gui` default to `--network mainnet` (with localhost-safe `--p2p 127.0.0.1:18333` and `--rpc 127.0.0.1:18332`; use `--network testnet` or `--network devnet` for testing). Each network uses a deterministic built-in genesis block and RandomX Epoch-0 seed (`Heights 1..=2111`), which you can inspect at any time:
+Both `scruple node` and `scruple-gui` default to `--network mainnet` with discoverable P2P listening (`--p2p 0.0.0.0:18333`, opt out with `--no-listen`) and localhost-safe JSON-RPC (`--rpc 127.0.0.1:18332`; use `--network testnet` or `--network devnet` for testing). Each network uses a deterministic built-in genesis block and RandomX Epoch-0 seed (`Heights 1..=2111`), which you can inspect at any time:
 
 ```bash
 ./target/release/scruple genesis --network mainnet
@@ -78,14 +78,11 @@ Both `scruple node` and `scruple-gui` default to `--network mainnet` (with local
 # -> Write down the printed 24-word recovery phrase offline!
 
 # 2. Start your mainnet node
-#    (--p2p defaults to 127.0.0.1:18333; pass 0.0.0.0:18333 to accept inbound P2P,
-#    and pass numeric --external-addr <PUBLIC_IP>:18333 on a VPS for peer gossip)
+#    (listens on 0.0.0.0:18333 and auto-discovers/announces by default;
+#    pass --no-listen for outbound-only private mode, or --max-inbound <N> on public seeds)
 ./target/release/scruple node \
   --network mainnet \
   --data-dir ./mainnet-data \
-  --p2p 0.0.0.0:18333 \
-  --rpc 127.0.0.1:18332 \
-  --seed <SEED-HOST:18333> \
   --prune 2000
 
 # 3. Inspect chain status (automatically reads ./mainnet-data/.cookie, which is
