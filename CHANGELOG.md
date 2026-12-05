@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-04
+
+Backward-compatible P2P peer discovery, scalability, and backpressure bug-fix release (no consensus changes).
+
+### Fixed
+- **Discoverable-by-default P2P & Reachability Feeler:**
+  - Changed default `--p2p` bind address in `scruple node` and `scruple-gui` from `127.0.0.1:<port>` to `0.0.0.0:<port>` (`18333` mainnet/devnet, `28333` testnet) so reachable nodes accept inbound connections and announce by default with zero flags (while keeping JSON-RPC strictly on `127.0.0.1`).
+  - Added an SSRF-safe reachability feeler (`inferred_feeler_addr` / `probe_peer_reachability`) that verifies `remote_ip:<port>` speaks matching `p2p_magic` and `MSG_HELLO` before promoting wildcard/NAT-forwarded listeners into `advertised_addr` and `known_addrs`, preventing unreachable NAT'd clients from polluting peer tables.
+  - Added wire-compatible hairpin-NAT self-dial detection via an initial 64-bit random `MSG_PING` nonce on outbound sessions so nodes without `--external-addr` automatically detect and cache their own public `SocketAddr`.
+- **Peer Gossip Budget & Polling:**
+  - Counted only newly inserted addresses toward `MAX_PEERS_RECV_PER_SESSION` (`128`), fixing a bug where repeated `MSG_GET_PEERS` refreshes carrying already-known peers exhausted the session budget in ~2–5 minutes and prevented learning newly joined peers.
+  - Throttled periodic `MSG_GET_PEERS` refreshes to every `30s` whenever outbound slots are open or `known_addrs` is small, and prioritized shuffled active/healthy peers while excluding the requester's own address.
+- **Outbound Subnet Diversity & Send-Queue Backpressure:**
+  - Pre-filtered `/16` IPv4 and `/32` IPv6 subnet clashes in `select_dial_candidates()` and stopped counting local policy skips (`DialOutcome::SkippedPolicy`) as dial failures.
+  - Enforced the `PEER_SEND_BACKPRESSURE_FRAMES` (`32`-frame) non-control ceiling directly in `PeerSession::try_send_checked()` so rapid sync bursts (e.g. `MSG_GET_HEADERS`) can never fill all `64` queue slots and drop control frames (`MSG_HELLO` / `MSG_PING` / `MSG_PONG`).
+
+### Added
+- **`--no-listen` Flag (`scruple node` & `scruple-gui`):** Opt-out flag for outbound-only private mode (`127.0.0.1:0`, `max_inbound = 0`, empty `MSG_HELLO` listen address).
+- **Higher Inbound Capacity & `--max-inbound <N>`:** Raised default `MAX_INBOUND` from `32` to `128` and added configurable `--max-inbound` (up to `1,024`) for public seed nodes.
+
 ## [0.0.1] - 2026-12-04
 
 Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `2026-12-04 17:00:00 EST`, timestamp `1796421600`).
@@ -31,5 +51,6 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.1...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.2...HEAD
+[0.0.2]: https://github.com/scruple-money/scruple/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/scruple-money/scruple/releases/tag/v0.0.1

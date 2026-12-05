@@ -728,16 +728,33 @@ impl PeerSession {
 
     fn try_send_checked(&self, kind: u8, payload: Vec<u8>) -> Result<(), TrySendError<Frame>> {
         let len = payload.len();
-        // Allow tiny handshake and keepalive frames (HELLO/PING/PONG) past the data byte
-        // budget so slow peers never break handshakes or ping liveness checks.
+        // Allow tiny handshake and keepalive frames (HELLO/PING/PONG) past the data byte and
+        // frame-backpressure budgets so slow/flooding peers never drop handshakes or PING/PONG.
         let is_control = matches!(kind, MSG_HELLO | MSG_PING | MSG_PONG);
         if is_control {
+            self.queued_frames.fetch_add(1, Ordering::AcqRel);
             self.queued_bytes.fetch_add(len, Ordering::AcqRel);
         } else {
+            let mut cur_frames = self.queued_frames.load(Ordering::Acquire);
+            loop {
+                if cur_frames >= PEER_SEND_BACKPRESSURE_FRAMES {
+                    return Err(TrySendError::Full((kind, payload)));
+                }
+                match self.queued_frames.compare_exchange_weak(
+                    cur_frames,
+                    cur_frames + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur_frames = actual,
+                }
+            }
             let mut cur = self.queued_bytes.load(Ordering::Acquire);
             loop {
                 let Some(next) = cur.checked_add(len).filter(|&n| n <= MAX_PEER_QUEUED_BYTES)
                 else {
+                    self.queued_frames.fetch_sub(1, Ordering::AcqRel);
                     return Err(TrySendError::Full((kind, payload)));
                 };
                 match self.queued_bytes.compare_exchange_weak(
@@ -751,7 +768,6 @@ impl PeerSession {
                 }
             }
         }
-        self.queued_frames.fetch_add(1, Ordering::AcqRel);
         if let Err(e) = self.tx.try_send((kind, payload)) {
             self.queued_frames.fetch_sub(1, Ordering::AcqRel);
             self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
@@ -2152,7 +2168,9 @@ impl NodeContext {
         if let Some(id) = existing_id {
             let st = self.state.lock().unwrap();
             if let Some(sess) = st.sessions.get(&id) {
-                let _ = sess.send(MSG_GET_HEADERS, get_headers);
+                if sess.has_send_capacity_for(get_headers.len()) {
+                    let _ = sess.send(MSG_GET_HEADERS, get_headers);
+                }
             }
         } else {
             let _ = self.add_peer(&addr);
@@ -2168,7 +2186,9 @@ impl NodeContext {
         let payload = encode_get_headers(&locator);
         let st = self.state.lock().unwrap();
         if let Some(sess) = st.sessions.get(&session_id) {
-            let _ = sess.send(MSG_GET_HEADERS, payload);
+            if sess.has_send_capacity_for(payload.len()) {
+                let _ = sess.send(MSG_GET_HEADERS, payload);
+            }
         }
     }
 
