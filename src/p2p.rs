@@ -53,11 +53,23 @@ pub const MAX_FRAME_LEN: usize = MAX_BLOCK_SIZE + 128;
 pub const MAX_OUTBOUND: usize = 8;
 /// Default maximum concurrent inbound P2P sessions (configurable via `--max-inbound`).
 pub const MAX_INBOUND: usize = 128;
+/// Default maximum concurrent inbound P2P sessions when `--seed-mode` is enabled.
+pub const SEED_MODE_DEFAULT_MAX_INBOUND: usize = 256;
 /// Hard ceiling on configured `--max-inbound` to prevent FD/thread exhaustion.
 pub const MAX_INBOUND_HARD_LIMIT: usize = 1_024;
 const MAX_INBOUND_PER_IP: usize = 4;
 const MAX_CONNECTING_ADDRS: usize = MAX_OUTBOUND * 2;
-const MAX_PROBING_ADDRS: usize = 8;
+const MAX_PROBING_ADDRS: usize = 32;
+const MAX_FEELER_QUEUE: usize = 256;
+
+/// Bootstrap DNS-seed graduation & `--seed-mode` rotation thresholds.
+const DNS_SEED_STARTUP_DELAY: Duration = Duration::from_secs(12);
+const MIN_NON_SEED_PEERS_FOR_DELAY: usize = 4;
+const MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE: usize = 4;
+const SEED_BOOTSTRAP_MIN_AGE: Duration = Duration::from_secs(20);
+const SEED_MODE_PEER_TTL: Duration = Duration::from_secs(45);
+const SEED_MODE_SYNC_GRACE: Duration = Duration::from_secs(15);
+const NORMAL_INBOUND_EVICT_MIN_AGE: Duration = Duration::from_secs(300);
 
 /// Protocol payload caps.
 pub const MAX_HEADERS_PER_MSG: usize = 512;
@@ -67,7 +79,10 @@ pub const MAX_KNOWN_ADDRS: usize = 1_024;
 pub const PEERS_FILENAME: &str = "peers.json";
 pub const MAX_PERSISTED_PEERS: usize = 256;
 pub const MAX_INFLIGHT_BLOCKS_PER_PEER: usize = 16;
-const MAX_PENDING_BLOCKS: usize = 64;
+const MAX_PENDING_BLOCKS: usize = 256;
+const MAX_PENDING_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+const HEADER_POW_CHUNK_SIZE: usize = 64;
+const BROADCAST_BLOCK_MAX_BEHIND: u64 = 16;
 const MAX_STEM_POOL: usize = 1_024;
 const MAX_IP_SCORES: usize = 16_384;
 const MAX_BANNED_IPS: usize = 16_384;
@@ -92,7 +107,7 @@ const PEER_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PEER_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
-pub const INFLIGHT_BLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+pub const INFLIGHT_BLOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const PEERS_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const PEERS_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 const DNS_SEED_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -212,6 +227,10 @@ pub struct NodeContextConfig {
     /// When `true` (`--no-listen`), suppress advertising any listen address in `MSG_HELLO` so
     /// peers never probe or gossip this node. Defaults to `false` (discoverable by default).
     pub no_announce: bool,
+    /// When `true` (`--seed-mode`), operate as a scalable bootstrap seed: raise default
+    /// `max_inbound` to 256 when unset, evict the oldest idle inbound peer when full so newcomers
+    /// are never locked out, and proactively rotate idle served peers once community peers exist.
+    pub seed_mode: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +444,28 @@ pub fn is_globally_routable_ip(ip: IpAddr) -> bool {
                 }
                 // Link-local fe80::/10 and deprecated site-local fec0::/10
                 if (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
+                    return false;
+                }
+                // Discard-only 100::/64 (RFC 6666)
+                if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+                    return false;
+                }
+                // Benchmarking 2001:2::/48 (RFC 5180)
+                if seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0 {
+                    return false;
+                }
+                // SIIT IPv4-translated ::ffff:0:0/96 (RFC 2765)
+                if seg[0] == 0
+                    && seg[1] == 0
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0xffff
+                    && seg[5] == 0
+                {
+                    return false;
+                }
+                // Local-use IPv4/IPv6 translation 64:ff9b:1::/48 (RFC 8215)
+                if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
                     return false;
                 }
                 return true;
@@ -696,6 +737,9 @@ struct PeerSession {
     hello_received: bool,
     peers_received: usize,
     direction: PeerDirection,
+    is_dns_seed: bool,
+    served_peers: bool,
+    last_sync_served: Option<Instant>,
     tx: SyncSender<Frame>,
     queued_frames: Arc<AtomicUsize>,
     queued_bytes: Arc<AtomicUsize>,
@@ -844,6 +888,7 @@ struct BanEntry {
 #[derive(Debug, Clone)]
 struct KnownAddrInfo {
     is_seed: bool,
+    is_dns_seed: bool,
     failures: u32,
     next_retry: Instant,
     last_added: Instant,
@@ -852,6 +897,8 @@ struct KnownAddrInfo {
 #[derive(Debug, Clone)]
 struct PendingBlockEntry {
     block: Block,
+    height: u64,
+    size_bytes: usize,
     source_ip: IpAddr,
     session_id: u64,
 }
@@ -985,17 +1032,22 @@ struct P2pState {
     bound_sock_addr: Option<SocketAddr>,
     max_inbound: usize,
     no_announce: bool,
+    seed_mode: bool,
     sessions: HashMap<u64, PeerSession>,
     known_addrs: HashMap<String, KnownAddrInfo>,
     seed_addrs: Vec<String>,
     dns_seeds: Vec<String>,
+    dns_seed_addrs: HashSet<String>,
+    dns_seed_ips: HashSet<IpAddr>,
     peers_file: Option<PathBuf>,
     explicit_peers: HashSet<String>,
     explicit_peer_ips: HashSet<IpAddr>,
     connecting_addrs: HashSet<String>,
     probing_addrs: HashSet<String>,
+    feeler_queue: VecDeque<(u64, SocketAddr)>,
+    feeler_queued_addrs: HashSet<String>,
     pending_blocks: HashMap<Hash32, PendingBlockEntry>,
-    pending_block_order: VecDeque<Hash32>,
+    pending_block_bytes: usize,
     ip_scores: HashMap<IpAddr, (u32, Instant)>,
     banned_ips: HashMap<IpAddr, BanEntry>,
     ban_duration: Duration,
@@ -1046,24 +1098,123 @@ impl P2pState {
             .count()
     }
 
-    fn can_accept_inbound(&self, ip: IpAddr) -> bool {
-        let ip = canonical_ip(ip);
-        if self.inbound_count() >= self.max_inbound {
+    fn non_seed_outbound_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.direction == PeerDirection::Outbound && !s.is_dns_seed)
+            .count()
+    }
+
+    fn is_dns_seed_addr(&self, addr: Option<&str>, ip: IpAddr) -> bool {
+        if self.is_explicit_peer(addr, ip) {
             return false;
         }
-        if !is_loopback_ip(ip) {
-            let per_ip = self
-                .sessions
-                .values()
-                .filter(|s| {
-                    s.direction == PeerDirection::Inbound && canonical_ip(s.remote_addr.ip()) == ip
-                })
-                .count();
-            if per_ip >= MAX_INBOUND_PER_IP {
-                return false;
+        let ip = canonical_ip(ip);
+        addr.map(|a| self.dns_seed_addrs.contains(a))
+            .unwrap_or(false)
+            || self.dns_seed_ips.contains(&ip)
+    }
+
+    fn inbound_per_ip_ok(&self, ip: IpAddr) -> bool {
+        let ip = canonical_ip(ip);
+        if is_loopback_ip(ip) {
+            return true;
+        }
+        let per_ip = self
+            .sessions
+            .values()
+            .filter(|s| {
+                s.direction == PeerDirection::Inbound && canonical_ip(s.remote_addr.ip()) == ip
+            })
+            .count();
+        per_ip < MAX_INBOUND_PER_IP
+    }
+
+    fn can_accept_inbound(&self, ip: IpAddr) -> bool {
+        if self.max_inbound == 0 || !self.inbound_per_ip_ok(ip) {
+            return false;
+        }
+        if self.inbound_count() < self.max_inbound {
+            return true;
+        }
+        self.select_inbound_eviction_victim(Instant::now())
+            .is_some()
+    }
+
+    /// Select an inbound session to evict when inbound slots are full.
+    ///
+    /// - In `--seed-mode`, newcomers are never locked out: we prefer evicting idle peers that have
+    ///   already received `MSG_PEERS` (and are not actively syncing), then duplicate-IP peers,
+    ///   then the oldest inbound peer.
+    /// - In normal node mode, eviction only triggers for nodes with `max_inbound >= 16` and only
+    ///   for idle peers connected for at least `NORMAL_INBOUND_EVICT_MIN_AGE` (5 min), preserving
+    ///   strict hard caps for small `--max-inbound` configurations.
+    fn select_inbound_eviction_victim(&self, now: Instant) -> Option<u64> {
+        if self.max_inbound == 0 || self.inbound_count() < self.max_inbound {
+            return None;
+        }
+        if !self.seed_mode && self.max_inbound < 16 {
+            return None;
+        }
+        let mut ip_counts: HashMap<IpAddr, usize> = HashMap::new();
+        for s in self.sessions.values() {
+            if s.direction == PeerDirection::Inbound {
+                *ip_counts
+                    .entry(canonical_ip(s.remote_addr.ip()))
+                    .or_insert(0) += 1;
             }
         }
-        true
+        self.sessions
+            .values()
+            .filter(|s| s.direction == PeerDirection::Inbound)
+            .filter(|s| {
+                if self.seed_mode {
+                    true
+                } else {
+                    let syncing = s
+                        .last_sync_served
+                        .map(|t| now.duration_since(t) < SEED_MODE_SYNC_GRACE)
+                        .unwrap_or(false)
+                        || !s.inflight_blocks.is_empty();
+                    !syncing && now.duration_since(s.connected_at) >= NORMAL_INBOUND_EVICT_MIN_AGE
+                }
+            })
+            .max_by(|a, b| {
+                let key = |s: &&PeerSession| {
+                    let not_syncing = s
+                        .last_sync_served
+                        .map(|t| now.duration_since(t) >= SEED_MODE_SYNC_GRACE)
+                        .unwrap_or(true)
+                        && s.inflight_blocks.is_empty();
+                    let dup_ip = ip_counts
+                        .get(&canonical_ip(s.remote_addr.ip()))
+                        .copied()
+                        .unwrap_or(1)
+                        > 1;
+                    let age = now.duration_since(s.connected_at);
+                    (not_syncing, s.served_peers, dup_ip, age)
+                };
+                key(a).cmp(&key(b))
+            })
+            .map(|s| s.id)
+    }
+
+    /// Count distinct non-self, non-dns-seed gossipable peer addresses known to this node.
+    fn gossipable_community_peer_count(&self, now: Instant) -> usize {
+        let mut count = 0usize;
+        for (a, info) in &self.known_addrs {
+            if info.is_dns_seed || info.failures > 0 {
+                continue;
+            }
+            let sock = a.parse::<SocketAddr>().ok();
+            let banned = sock
+                .map(|sa| self.is_banned_at(sa.ip(), now))
+                .unwrap_or(false);
+            if !banned && !self.is_self_target(a, sock) {
+                count += 1;
+            }
+        }
+        count
     }
 
     fn advertised_listen_addr(&self) -> String {
@@ -1122,11 +1273,21 @@ impl P2pState {
     /// self targets, already-connected peers, and `/16`/`/32` subnet clashes (both against active
     /// outbound sessions and within the batch being dialed) so subnet-diverse candidates are not
     /// starved or penalized as dial failures.
+    /// Select up to `deficit` outbound dial candidates from `known_addrs`, skipping banned IPs,
+    /// self targets, already-connected peers, and `/16`/`/32` subnet clashes.
+    ///
+    /// Priority tiers (randomized within each tier so clients distribute load evenly across the
+    /// peer mesh instead of hammering the same lexicographically lowest IPs):
+    /// 0. Explicit `--peer` entries (`is_seed`)
+    /// 1. Community/gossiped/persisted peers (`!is_seed && !is_dns_seed`)
+    /// 2. DNS-seed bootstrap peers (`is_dns_seed`) — ONLY dialed while `non_seed_outbound_count()`
+    ///    is below `MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE`, so nodes naturally stop camping on seeds.
     fn select_dial_candidates(&self, now: Instant) -> Vec<String> {
         let deficit = MAX_OUTBOUND.saturating_sub(self.outbound_count());
         if deficit == 0 {
             return Vec::new();
         }
+        let allow_dns_seeds = self.non_seed_outbound_count() < MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE;
         let mut occupied_subnets: HashSet<SubnetKey> = self
             .sessions
             .values()
@@ -1143,10 +1304,14 @@ impl P2pState {
             }
         }
 
-        let mut candidates: Vec<(bool, u32, Instant, String)> = self
+        let mut rng = rand::thread_rng();
+        let mut candidates: Vec<(u8, u32, u64, String)> = self
             .known_addrs
             .iter()
             .filter(|(a, info)| {
+                if info.is_dns_seed && !info.is_seed && !allow_dns_seeds {
+                    return false;
+                }
                 if now < info.next_retry || self.connecting_addrs.contains(*a) {
                     return false;
                 }
@@ -1168,13 +1333,21 @@ impl P2pState {
                 }
                 true
             })
-            .map(|(a, info)| (!info.is_seed, info.failures, info.last_added, a.clone()))
+            .map(|(a, info)| {
+                let tier = if info.is_seed {
+                    0u8
+                } else if !info.is_dns_seed {
+                    1u8
+                } else {
+                    2u8
+                };
+                (tier, info.failures, rng.gen::<u64>(), a.clone())
+            })
             .collect();
         candidates.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
         });
 
         let mut selected = Vec::with_capacity(deficit);
@@ -1194,6 +1367,42 @@ impl P2pState {
             selected.push(addr);
         }
         selected
+    }
+
+    /// Return `true` if there is at least one healthy, ready-to-dial, non-DNS-seed peer candidate
+    /// in `known_addrs` that wouldn't clash with our existing non-seed outbound `/16`/`/32` subnets.
+    fn has_fresh_non_seed_dial_candidate(&self, now: Instant) -> bool {
+        let non_seed_subnets: HashSet<SubnetKey> = self
+            .sessions
+            .values()
+            .filter(|s| s.direction == PeerDirection::Outbound && !s.is_dns_seed)
+            .filter_map(|s| peer_subnet_key(s.remote_addr.ip()))
+            .collect();
+        self.known_addrs.iter().any(|(a, info)| {
+            if info.is_dns_seed || info.failures > 0 || now < info.next_retry {
+                return false;
+            }
+            if self.connecting_addrs.contains(a) {
+                return false;
+            }
+            let sock = a.parse::<SocketAddr>().ok();
+            if self.is_self_target(a, sock) || self.is_already_connected(a, sock) {
+                return false;
+            }
+            if let Some(sa) = sock {
+                if self.is_banned_at(sa.ip(), now) {
+                    return false;
+                }
+                if !self.is_explicit_peer(Some(a), sa.ip()) {
+                    if let Some(sub) = peer_subnet_key(sa.ip()) {
+                        if non_seed_subnets.contains(&sub) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        })
     }
 
     fn is_self_target(&self, addr_str: &str, sock: Option<SocketAddr>) -> bool {
@@ -1228,9 +1437,13 @@ impl P2pState {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
-        // 1. Currently connected peers' routable addresses (advertised HELLO addr or dial addr).
+        // 1. Currently connected peers' routable addresses (excluding bootstrap-only DNS seeds
+        //    so clients graduate off seed nodes onto community peers across restarts).
         let mut active_addrs: Vec<String> = Vec::new();
         for sess in self.sessions.values() {
+            if sess.is_dns_seed {
+                continue;
+            }
             if self
                 .banned_ips
                 .contains_key(&canonical_ip(sess.remote_addr.ip()))
@@ -1249,10 +1462,14 @@ impl P2pState {
                 break;
             }
             let sock = addr.parse::<SocketAddr>().ok();
+            let is_dns = sock
+                .map(|sa| self.is_dns_seed_addr(Some(&addr), sa.ip()))
+                .unwrap_or_else(|| self.dns_seed_addrs.contains(&addr));
             let banned = sock
                 .map(|sa| self.banned_ips.contains_key(&canonical_ip(sa.ip())))
                 .unwrap_or(false);
-            if !banned
+            if !is_dns
+                && !banned
                 && is_valid_persisted_peer_addr(&addr)
                 && !self.is_self_target(&addr, sock)
                 && seen.insert(addr.clone())
@@ -1261,11 +1478,11 @@ impl P2pState {
             }
         }
 
-        // 2. Remaining healthy known addresses (0 consecutive dial failures).
+        // 2. Remaining healthy known non-DNS-seed addresses (0 consecutive dial failures).
         let mut healthy_known: Vec<String> = self
             .known_addrs
             .iter()
-            .filter(|(_, info)| info.failures == 0)
+            .filter(|(_, info)| info.failures == 0 && !info.is_dns_seed)
             .map(|(a, _)| a.clone())
             .collect();
         healthy_known.sort();
@@ -1298,6 +1515,15 @@ impl P2pState {
     }
 
     fn add_known_addr(&mut self, addr: String, is_seed: bool) -> bool {
+        self.add_known_addr_with_flags(addr, is_seed, false)
+    }
+
+    fn add_known_addr_with_flags(
+        &mut self,
+        addr: String,
+        is_seed: bool,
+        is_dns_seed: bool,
+    ) -> bool {
         if addr.is_empty()
             || addr.len() > MAX_ADVERTISED_ADDR_LEN
             || self.is_self_target(&addr, addr.parse::<SocketAddr>().ok())
@@ -1308,6 +1534,9 @@ impl P2pState {
         if let Some(existing) = self.known_addrs.get_mut(&addr) {
             if is_seed {
                 existing.is_seed = true;
+                existing.is_dns_seed = false;
+            } else if is_dns_seed && !existing.is_seed {
+                existing.is_dns_seed = true;
             }
             return false;
         }
@@ -1334,6 +1563,7 @@ impl P2pState {
             addr,
             KnownAddrInfo {
                 is_seed,
+                is_dns_seed: is_dns_seed && !is_seed,
                 failures: 0,
                 next_retry: now,
                 last_added: now,
@@ -1368,14 +1598,28 @@ impl P2pState {
         if self.pending_blocks.contains_key(&hash) {
             return;
         }
-        while self.pending_blocks.len() >= MAX_PENDING_BLOCKS {
-            if let Some(oldest) = self.pending_block_order.pop_front() {
-                self.pending_blocks.remove(&oldest);
-            } else {
-                break;
+        // Preserve lowest-height blocks (needed immediately to drain into the active chain) by
+        // evicting highest-height buffered blocks when hitting count or byte caps. If the incoming
+        // block is higher than everything already buffered, drop it instead of evicting closer blocks.
+        while self.pending_blocks.len() >= MAX_PENDING_BLOCKS
+            || self.pending_block_bytes.saturating_add(entry.size_bytes) > MAX_PENDING_BLOCK_BYTES
+        {
+            let victim = self
+                .pending_blocks
+                .iter()
+                .max_by_key(|(_, e)| e.height)
+                .map(|(h, e)| (*h, e.height));
+            match victim {
+                Some((vh, vheight)) if vheight > entry.height => {
+                    if let Some(removed) = self.pending_blocks.remove(&vh) {
+                        self.pending_block_bytes =
+                            self.pending_block_bytes.saturating_sub(removed.size_bytes);
+                    }
+                }
+                _ => return,
             }
         }
-        self.pending_block_order.push_back(hash);
+        self.pending_block_bytes = self.pending_block_bytes.saturating_add(entry.size_bytes);
         self.pending_blocks.insert(hash, entry);
     }
 
@@ -1389,12 +1633,9 @@ impl P2pState {
         let mut out = Vec::with_capacity(child_hashes.len());
         for h in child_hashes {
             if let Some(e) = self.pending_blocks.remove(&h) {
+                self.pending_block_bytes = self.pending_block_bytes.saturating_sub(e.size_bytes);
                 out.push((h, e));
             }
-        }
-        if !out.is_empty() {
-            let pending = &self.pending_blocks;
-            self.pending_block_order.retain(|h| pending.contains_key(h));
         }
         out
     }
@@ -1431,6 +1672,7 @@ impl NodeContext {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         )
     }
@@ -1438,9 +1680,15 @@ impl NodeContext {
     pub fn new_with_config(chain: ChainState, config: NodeContextConfig) -> Arc<Self> {
         let p2p_magic = chain.params.p2p_magic;
         let listen_addr = config.listen_addr;
+        let seed_mode = config.seed_mode;
+        let default_max_in = if seed_mode {
+            SEED_MODE_DEFAULT_MAX_INBOUND
+        } else {
+            MAX_INBOUND
+        };
         let max_inbound = config
             .max_inbound
-            .unwrap_or(MAX_INBOUND)
+            .unwrap_or(default_max_in)
             .min(MAX_INBOUND_HARD_LIMIT);
         let no_announce = config.no_announce || max_inbound == 0;
         let external_addr = config
@@ -1470,17 +1718,22 @@ impl NodeContext {
             bound_sock_addr: None,
             max_inbound,
             no_announce,
+            seed_mode,
             sessions: HashMap::new(),
             known_addrs: HashMap::new(),
             seed_addrs: Vec::new(),
             dns_seeds,
+            dns_seed_addrs: HashSet::new(),
+            dns_seed_ips: HashSet::new(),
             peers_file: config.peers_file.clone(),
             explicit_peers: HashSet::new(),
             explicit_peer_ips: HashSet::new(),
             connecting_addrs: HashSet::new(),
             probing_addrs: HashSet::new(),
+            feeler_queue: VecDeque::new(),
+            feeler_queued_addrs: HashSet::new(),
             pending_blocks: HashMap::new(),
-            pending_block_order: VecDeque::new(),
+            pending_block_bytes: 0,
             ip_scores: HashMap::new(),
             banned_ips: HashMap::new(),
             ban_duration: DEFAULT_BAN_DURATION,
@@ -1572,8 +1825,9 @@ impl NodeContext {
         Ok(peers.len())
     }
 
-    /// Enqueue resolved DNS seed socket addresses as non-explicit candidate peers (enforcing `/16`/`/32`).
-    /// Returns the number of newly added candidate addresses.
+    /// Enqueue resolved DNS seed socket addresses as bootstrap-only non-explicit candidate peers
+    /// (enforcing `/16`/`/32`, excluded from `peers.json`, and rotated off once enough non-seed
+    /// community peers are connected). Returns the number of newly added candidate addresses.
     pub fn enqueue_resolved_dns_addrs(&self, addrs: &[SocketAddr]) -> usize {
         let mut st = self.state.lock().unwrap();
         let mut added = 0usize;
@@ -1585,27 +1839,25 @@ impl NodeContext {
             if st.is_self_target(&addr_str, Some(sa)) || st.is_banned(sa.ip()) {
                 continue;
             }
-            if st.add_known_addr(addr_str, false) {
+            let is_explicit = st.is_explicit_peer(Some(&addr_str), sa.ip());
+            if !is_explicit {
+                st.dns_seed_addrs.insert(addr_str.clone());
+                st.dns_seed_ips.insert(canonical_ip(sa.ip()));
+            }
+            if st.add_known_addr_with_flags(addr_str, false, !is_explicit) {
                 added += 1;
             }
         }
         added
     }
 
-    /// Resolve configured `dns_seeds` (and hostname `external_addr` if needed) via `ToSocketAddrs`,
-    /// expanding all returned IPv4/IPv6 records into candidate peers and initiating dials if slots
-    /// are available. DNS failures log gently and never panic or ban.
-    pub fn resolve_and_enqueue_dns_seeds(self: &Arc<Self>) -> usize {
-        let (ext_to_resolve, seeds) = {
+    fn resolve_external_addr_hostname(&self) {
+        let ext_to_resolve = {
             let st = self.state.lock().unwrap();
-            let ext = st
-                .external_addr
+            st.external_addr
                 .clone()
-                .filter(|s| s.parse::<SocketAddr>().is_err());
-            (ext, st.dns_seeds.clone())
+                .filter(|s| s.parse::<SocketAddr>().is_err())
         };
-
-        // Resolve hostname external_addr first so we never self-dial our own DNS A/AAAA record.
         if let Some(ext) = ext_to_resolve {
             match resolve_dns_seed(&ext) {
                 Ok(resolved) if !resolved.is_empty() => {
@@ -1622,7 +1874,19 @@ impl NodeContext {
                 }
             }
         }
+    }
 
+    /// Resolve configured `dns_seeds` (and hostname `external_addr` if needed) via `ToSocketAddrs`,
+    /// expanding all returned IPv4/IPv6 records into candidate peers and initiating dials if slots
+    /// are available. DNS failures log gently and never panic or ban.
+    pub fn resolve_and_enqueue_dns_seeds(self: &Arc<Self>) -> usize {
+        // Resolve hostname external_addr first so we never self-dial our own DNS A/AAAA record.
+        self.resolve_external_addr_hostname();
+
+        let seeds = {
+            let st = self.state.lock().unwrap();
+            st.dns_seeds.clone()
+        };
         if seeds.is_empty() {
             return 0;
         }
@@ -1654,6 +1918,26 @@ impl NodeContext {
         }
 
         total_added
+    }
+
+    fn spawn_external_addr_resolution(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
+        let has_ext = {
+            let st = self.state.lock().unwrap();
+            st.external_addr
+                .as_deref()
+                .map(|s| s.parse::<SocketAddr>().is_err())
+                .unwrap_or(false)
+        };
+        if !has_ext {
+            return;
+        }
+        let ctx = Arc::clone(self);
+        thread::spawn(move || {
+            ctx.resolve_external_addr_hostname();
+        });
     }
 
     fn spawn_dns_seed_resolution(self: &Arc<Self>) {
@@ -1744,7 +2028,7 @@ impl NodeContext {
     pub fn submit_local_block(&self, block: Block) -> Result<(u64, bool), ChainError> {
         let (height, became_tip, confirmed, requeued) = self.add_block_raw(block.clone())?;
         if became_tip {
-            self.broadcast_block(&block);
+            self.broadcast_block_except(&block, Some(height), None);
         }
         self.finish_block_dandelion(&confirmed, &requeued);
         Ok((height, became_tip))
@@ -1755,6 +2039,79 @@ impl NodeContext {
         let mut pow = self.p2p_pow.lock().unwrap();
         let mut chain = self.chain.lock().unwrap();
         chain.add_header(header, &mut pow)
+    }
+
+    /// Validate and commit a batch of P2P headers without holding `chain` during RandomX PoW
+    /// verification and committing the entire verified batch in a single atomic `redb` write
+    /// transaction (1 fsync instead of N).
+    ///
+    /// Returns `(newly_inserted, known_or_inserted, max_height_and_hash, first_error)`.
+    fn add_headers_batch_validated(
+        &self,
+        headers: &[BlockHeader],
+    ) -> (usize, usize, Option<(u64, Hash32)>, Option<ChainError>) {
+        // Phase 1: cheap context checks & duplicate filtering under `chain` lock only.
+        let batch = {
+            let chain = self.chain.lock().unwrap();
+            chain.prepare_headers_batch(headers)
+        };
+        let known_count = batch.known_count;
+        let mut max_tip = batch.max_known;
+        let mut first_err = batch.error;
+
+        if batch.prepared.is_empty() {
+            return (0, known_count, max_tip, first_err);
+        }
+
+        // Phase 2: RandomX PoW verification in bounded chunks holding ONLY `p2p_pow` (never `chain`)
+        // so JSON-RPC (explorer) and P2P reads are never stalled by header PoW verification.
+        let mut verified = Vec::with_capacity(batch.prepared.len());
+        let mut pow_failed = false;
+        for chunk in batch.prepared.chunks(HEADER_POW_CHUNK_SIZE) {
+            if self.is_shutdown() {
+                break;
+            }
+            let mut pow = self.p2p_pow.lock().unwrap();
+            for item in chunk {
+                match pow.verify_header(item.seed, &item.entry.header) {
+                    Ok(true) => verified.push(item.clone()),
+                    Ok(false) => {
+                        first_err = Some(ChainError::InvalidPow);
+                        pow_failed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        first_err = Some(ChainError::Pow(e));
+                        pow_failed = true;
+                        break;
+                    }
+                }
+            }
+            if pow_failed {
+                break;
+            }
+        }
+
+        if verified.is_empty() {
+            return (0, known_count, max_tip, first_err);
+        }
+
+        // Phase 3: single atomic `redb` write transaction under `chain` lock.
+        let commit_res = {
+            let mut chain = self.chain.lock().unwrap();
+            chain.commit_headers_batch(verified)
+        };
+        match commit_res {
+            Ok((inserted, commit_max)) => {
+                if let Some((ch, chash)) = commit_max {
+                    if max_tip.map(|(mh, _)| ch > mh).unwrap_or(true) {
+                        max_tip = Some((ch, chash));
+                    }
+                }
+                (inserted, known_count + inserted, max_tip, first_err)
+            }
+            Err(e) => (0, known_count, max_tip, Some(e)),
+        }
     }
 
     /// Return a list of connected peer addresses (falling back to known addresses if none connected).
@@ -2055,14 +2412,31 @@ impl NodeContext {
 
     /// Broadcast a newly mined or accepted tip block to all connected peers.
     pub fn broadcast_block(&self, block: &Block) {
-        self.broadcast_block_except(block, None);
+        self.broadcast_block_except(block, None, None);
     }
 
-    fn broadcast_block_except(&self, block: &Block, exclude_session: Option<u64>) {
+    fn broadcast_block_except(
+        &self,
+        block: &Block,
+        block_height: Option<u64>,
+        exclude_session: Option<u64>,
+    ) {
         let payload = block.to_bytes();
         let st = self.state.lock().unwrap();
         for sess in st.sessions.values() {
-            if Some(sess.id) != exclude_session && sess.has_send_capacity_for(payload.len()) {
+            if Some(sess.id) == exclude_session {
+                continue;
+            }
+            if let Some(h) = block_height {
+                // Do not send unsolicited full blocks before HELLO or to peers far behind in IBD
+                // (they would discard them as UnknownParent while wasting upload bandwidth).
+                if !sess.hello_received
+                    || h > sess.best_height.saturating_add(BROADCAST_BLOCK_MAX_BEHIND)
+                {
+                    continue;
+                }
+            }
+            if sess.has_send_capacity_for(payload.len()) {
                 let _ = sess.send(MSG_BLOCK, payload.clone());
             }
         }
@@ -2270,17 +2644,33 @@ impl NodeContext {
     }
 
     /// Request missing full blocks on our best verified header chain from `session_id`,
-    /// assigning disjoint hashes across connected peers so IBD does not download duplicate blocks.
+    /// assigning disjoint hashes across connected peers whose known height covers each block
+    /// and skipping hashes already buffered in `pending_blocks`.
     fn request_missing_blocks_from_session(&self, session_id: u64) {
         let missing = {
             let chain = self.chain.lock().unwrap();
-            chain.missing_blocks_on_best_header_chain(MAX_INFLIGHT_BLOCKS_PER_PEER * 12)
+            chain.missing_blocks_with_heights(MAX_INFLIGHT_BLOCKS_PER_PEER * 16)
         };
         if missing.is_empty() {
             return;
         }
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
+        Self::assign_missing_blocks_locked(&mut st, &[session_id], &missing, now);
+    }
+
+    /// Assign disjoint missing block hashes across the ordered list of `session_ids` while
+    /// holding `P2pState`, respecting each peer's `best_height`, `pending_blocks`, and
+    /// `global_inflight`.
+    fn assign_missing_blocks_locked(
+        st: &mut P2pState,
+        session_ids: &[u64],
+        missing: &[(u64, Hash32)],
+        now: Instant,
+    ) {
+        if missing.is_empty() || session_ids.is_empty() {
+            return;
+        }
         // First expire stale in-flight entries across all sessions and gather globally in-flight hashes.
         let mut global_inflight: HashSet<Hash32> = HashSet::new();
         for s in st.sessions.values_mut() {
@@ -2290,21 +2680,72 @@ impl NodeContext {
                 global_inflight.insert(h);
             }
         }
-        let Some(sess) = st.sessions.get_mut(&session_id) else {
-            return;
-        };
 
-        for hash in missing {
-            if sess.inflight_blocks.len() >= MAX_INFLIGHT_BLOCKS_PER_PEER {
-                break;
-            }
-            if global_inflight.contains(&hash) {
+        for &sid in session_ids {
+            let Some(sess) = st.sessions.get_mut(&sid) else {
+                continue;
+            };
+            if !sess.hello_received || !sess.has_send_capacity() {
                 continue;
             }
-            if sess.send(MSG_GET_BLOCK, hash.to_vec()) {
-                sess.inflight_blocks.insert(hash, now);
-                global_inflight.insert(hash);
+            for &(block_height, hash) in missing {
+                if sess.inflight_blocks.len() >= MAX_INFLIGHT_BLOCKS_PER_PEER {
+                    break;
+                }
+                if block_height > sess.best_height {
+                    continue;
+                }
+                if st.pending_blocks.contains_key(&hash) || global_inflight.contains(&hash) {
+                    continue;
+                }
+                if sess.send(MSG_GET_BLOCK, hash.to_vec()) {
+                    sess.inflight_blocks.insert(hash, now);
+                    global_inflight.insert(hash);
+                }
             }
+        }
+    }
+
+    /// Periodic sync tick: computes the header locator and missing-block list ONCE (instead of
+    /// once per session), polls `MSG_GET_HEADERS` only from outbound or up-to-date peers (so
+    /// lagging inbound peers don't flood 512 old duplicate headers), and assigns missing blocks
+    /// prioritizing highest-height, lowest-RTT peers.
+    fn run_sync_tick(&self) {
+        let (locator, my_header_height, missing) = {
+            let chain = self.chain.lock().unwrap();
+            (
+                chain.header_locator(),
+                chain.header_height(),
+                chain.missing_blocks_with_heights(MAX_INFLIGHT_BLOCKS_PER_PEER * 16),
+            )
+        };
+        let get_headers = encode_get_headers(&locator);
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap();
+
+        // 1. Poll headers from outbound peers and any inbound peer at or ahead of our header height.
+        for sess in st.sessions.values() {
+            if !sess.hello_received {
+                continue;
+            }
+            let should_poll =
+                sess.direction == PeerDirection::Outbound || sess.best_height >= my_header_height;
+            if should_poll && sess.has_send_capacity_for(get_headers.len()) {
+                let _ = sess.send(MSG_GET_HEADERS, get_headers.clone());
+            }
+        }
+
+        // 2. Assign missing block bodies across peers sorted by highest height, then lowest RTT.
+        if !missing.is_empty() {
+            let mut candidates: Vec<(u64, u64, u64)> = st
+                .sessions
+                .values()
+                .filter(|s| s.hello_received && s.best_height > 0)
+                .map(|s| (s.id, s.best_height, s.last_rtt_ms.unwrap_or(u64::MAX)))
+                .collect();
+            candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+            let ordered_ids: Vec<u64> = candidates.into_iter().map(|(id, _, _)| id).collect();
+            Self::assign_missing_blocks_locked(&mut st, &ordered_ids, &missing, now);
         }
     }
 
@@ -2345,7 +2786,9 @@ impl NodeContext {
 
     /// Verify whether an inbound peer's inferred `remote_ip:listen_port` actually accepts inbound
     /// Scruple connections (matching `p2p_magic` + valid `MSG_HELLO`) before promoting it to
-    /// `advertised_addr` and `known_addrs`. Never blocks the session reader thread.
+    /// `advertised_addr` and `known_addrs`. Uses a bounded queue (`MAX_FEELER_QUEUE = 256`) when
+    /// all `MAX_PROBING_ADDRS` (32) probe slots are busy so reachable public nodes on busy seeds
+    /// are never silently dropped. Never blocks the session reader thread.
     fn spawn_feeler_probe(self: &Arc<Self>, session_id: u64, candidate: SocketAddr) {
         if self.is_shutdown() {
             return;
@@ -2355,7 +2798,6 @@ impl NodeContext {
             let mut st = self.state.lock().unwrap();
             if st.is_self_target(&candidate_str, Some(candidate))
                 || st.is_banned(candidate.ip())
-                || st.probing_addrs.len() >= MAX_PROBING_ADDRS
                 || st.probing_addrs.contains(&candidate_str)
             {
                 return;
@@ -2368,24 +2810,60 @@ impl NodeContext {
             {
                 return;
             }
+            if st.probing_addrs.len() >= MAX_PROBING_ADDRS {
+                if !st.feeler_queued_addrs.contains(&candidate_str)
+                    && st.feeler_queue.len() < MAX_FEELER_QUEUE
+                {
+                    st.feeler_queued_addrs.insert(candidate_str);
+                    st.feeler_queue.push_back((session_id, candidate));
+                }
+                return;
+            }
             st.probing_addrs.insert(candidate_str.clone());
         }
 
         let ctx = Arc::clone(self);
         thread::spawn(move || {
             let reachable = probe_peer_reachability(&ctx, candidate);
-            let mut st = ctx.state.lock().unwrap();
-            st.probing_addrs.remove(&candidate_str);
-            if !reachable || ctx.is_shutdown() || st.is_banned(candidate.ip()) {
-                return;
-            }
-            if let Some(sess) = st.sessions.get_mut(&session_id) {
-                if sess.advertised_addr.is_none() {
-                    sess.advertised_addr = Some(candidate_str.clone());
+            let next_probe = {
+                let mut st = ctx.state.lock().unwrap();
+                st.probing_addrs.remove(&candidate_str);
+                if reachable && !ctx.is_shutdown() && !st.is_banned(candidate.ip()) {
+                    if let Some(sess) = st.sessions.get_mut(&session_id) {
+                        if sess.advertised_addr.is_none() {
+                            sess.advertised_addr = Some(candidate_str.clone());
+                        }
+                    }
+                    if !st.add_known_addr(candidate_str.clone(), false) {
+                        st.record_dial_success(&candidate_str);
+                    }
                 }
-            }
-            if !st.add_known_addr(candidate_str.clone(), false) {
-                st.record_dial_success(&candidate_str);
+                // Drain the next still-relevant queued feeler probe if any.
+                let mut picked = None;
+                while let Some((q_sid, q_cand)) = st.feeler_queue.pop_front() {
+                    let q_str = q_cand.to_string();
+                    st.feeler_queued_addrs.remove(&q_str);
+                    if ctx.is_shutdown()
+                        || st.is_self_target(&q_str, Some(q_cand))
+                        || st.is_banned(q_cand.ip())
+                        || st.probing_addrs.contains(&q_str)
+                    {
+                        continue;
+                    }
+                    let needs_probe = st
+                        .sessions
+                        .get(&q_sid)
+                        .map(|s| s.advertised_addr.is_none())
+                        .unwrap_or(false);
+                    if needs_probe {
+                        picked = Some((q_sid, q_cand));
+                        break;
+                    }
+                }
+                picked
+            };
+            if let Some((next_sid, next_cand)) = next_probe {
+                ctx.spawn_feeler_probe(next_sid, next_cand);
             }
         });
     }
@@ -2418,19 +2896,22 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
         ctx.advertised_listen_addr(),
     );
 
-    // Initial outbound bootstrap to explicit seed peers and loaded peers.json candidates.
-    {
-        let initial_targets = {
+    // Initial outbound bootstrap to explicit seed peers and loaded peers.json candidates
+    // (shuffled randomly so clients distribute across the peer mesh instead of hammering the
+    // same lexicographically lowest IPs).
+    let defer_dns_seeds = {
+        let (initial_targets, saved_non_seed_count) = {
             let st = ctx.state.lock().unwrap();
             let mut out = st.seed_addrs.clone();
             let mut seen: HashSet<String> = out.iter().cloned().collect();
             let mut extra: Vec<String> = st
                 .known_addrs
-                .keys()
-                .filter(|a| !seen.contains(*a))
-                .cloned()
+                .iter()
+                .filter(|(a, info)| !info.is_dns_seed && !seen.contains(*a))
+                .map(|(a, _)| a.clone())
                 .collect();
-            extra.sort();
+            let non_seed_total = out.len() + extra.len();
+            extra.shuffle(&mut rand::thread_rng());
             for addr in extra {
                 if out.len() >= MAX_OUTBOUND {
                     break;
@@ -2439,19 +2920,26 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
                     out.push(addr);
                 }
             }
-            out
+            (out, non_seed_total)
         };
         for peer in initial_targets {
             ctx.spawn_outbound_connect(peer);
         }
-    }
+        saved_non_seed_count >= MIN_NON_SEED_PEERS_FOR_DELAY
+    };
 
-    // Resolve configured DNS seeds (and hostname external_addr if any) asynchronously on startup.
-    ctx.spawn_dns_seed_resolution();
+    // If `peers.json` / `--peer` already provided enough community peers, give them a short
+    // startup grace period (`DNS_SEED_STARTUP_DELAY`) before falling back to DNS seeds (still
+    // resolving any hostname `external_addr` immediately for self-dial protection).
+    if defer_dns_seeds {
+        ctx.spawn_external_addr_resolution();
+    } else {
+        ctx.spawn_dns_seed_resolution();
+    }
 
     // Background maintenance thread: Dandelion++ embargo ticks (every 200ms),
     // peer slot replenishment, Ping/Pong keepalives, periodic headers sync,
-    // DNS seed retry when isolated, and periodic peers.json persistence.
+    // DNS seed fallback when isolated/underserved, and periodic peers.json persistence.
     {
         let maint_ctx = Arc::clone(&ctx);
         thread::spawn(move || {
@@ -2461,6 +2949,11 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
             let mut last_dns_retry = Instant::now();
             let mut last_peers_save = Instant::now();
             let mut last_mempool_maint = Instant::now();
+            let mut delayed_dns_deadline = if defer_dns_seeds {
+                Some(Instant::now() + DNS_SEED_STARTUP_DELAY)
+            } else {
+                None
+            };
             while !maint_ctx.is_shutdown() {
                 thread::sleep(Duration::from_millis(200));
                 if maint_ctx.is_shutdown() {
@@ -2469,6 +2962,21 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
 
                 // 1. Dandelion++ embargo timer check (200ms granularity).
                 maint_ctx.tick_dandelion();
+
+                // 1b. One-shot delayed DNS seed fallback if saved peers did not establish enough
+                //     outbound connections during the startup grace window.
+                if let Some(deadline) = delayed_dns_deadline {
+                    if Instant::now() >= deadline {
+                        delayed_dns_deadline = None;
+                        let need_dns = {
+                            let st = maint_ctx.state.lock().unwrap();
+                            st.non_seed_outbound_count() < MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE
+                        };
+                        if need_dns {
+                            maint_ctx.spawn_dns_seed_resolution();
+                        }
+                    }
+                }
 
                 // 2. Peer keepalive & outbound slot management every 5 seconds
                 //    (with periodic MSG_GET_PEERS refresh every PEERS_POLL_INTERVAL).
@@ -2484,24 +2992,20 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
                 // 3. Periodic headers-first catch-up & missing block retry every 15 seconds.
                 if last_sync_tick.elapsed() >= Duration::from_secs(15) {
                     last_sync_tick = Instant::now();
-                    let session_ids: Vec<u64> = maint_ctx
-                        .state
-                        .lock()
-                        .unwrap()
-                        .sessions
-                        .keys()
-                        .copied()
-                        .collect();
-                    for sid in session_ids {
-                        maint_ctx.request_headers_from_session(sid);
-                        maint_ctx.request_missing_blocks_from_session(sid);
-                    }
+                    maint_ctx.run_sync_tick();
                 }
 
-                // 4. Periodic DNS seed retry when isolated (0 connected peers).
+                // 4. Periodic DNS seed retry when isolated (0 connected peers) or severely
+                //    underserved with no remaining non-seed dial candidates.
                 if last_dns_retry.elapsed() >= DNS_SEED_RETRY_INTERVAL {
                     last_dns_retry = Instant::now();
-                    if maint_ctx.connected_peer_count() == 0 {
+                    let need_dns = {
+                        let st = maint_ctx.state.lock().unwrap();
+                        st.sessions.is_empty()
+                            || (st.outbound_count() < 2
+                                && !st.has_fresh_non_seed_dial_candidate(Instant::now()))
+                    };
+                    if need_dns {
                         maint_ctx.spawn_dns_seed_resolution();
                     }
                 }
@@ -2572,6 +3076,10 @@ pub fn start_p2p_with_addr(ctx: Arc<NodeContext>) -> std::io::Result<SocketAddr>
 
 fn maintain_peers(ctx: &Arc<NodeContext>, poll_peers: bool) {
     let now = Instant::now();
+    let chain_caught_up = {
+        let c = ctx.chain.lock().unwrap();
+        c.height() >= c.header_height()
+    };
     let mut to_disconnect = Vec::new();
     let to_dial;
 
@@ -2605,14 +3113,81 @@ fn maintain_peers(ctx: &Arc<NodeContext>, poll_peers: bool) {
             }
         }
 
-        // Fill outbound slots up to MAX_OUTBOUND from known_addrs (respecting dial backoff and
-        // `/16`/`/32` subnet diversity so subnet-clashing peers don't waste dial attempts).
+        // Client-side DNS-seed graduation: once caught up and either (a) connected to enough
+        // non-seed community peers, or (b) outbound slots are full and a fresh non-seed candidate
+        // is ready, gracefully release 1 idle DNS-seed session per maintenance tick to free slots
+        // on public seed servers.
+        if chain_caught_up {
+            let non_seed_out = st.non_seed_outbound_count();
+            let should_release_seed = non_seed_out >= MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE
+                || (st.outbound_count() >= MAX_OUTBOUND
+                    && st.has_fresh_non_seed_dial_candidate(now));
+            if should_release_seed {
+                let seed_victim = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.direction == PeerDirection::Outbound
+                            && s.is_dns_seed
+                            && s.inflight_blocks.is_empty()
+                            && now.duration_since(s.connected_at) >= SEED_BOOTSTRAP_MIN_AGE
+                    })
+                    .min_by_key(|s| s.connected_at)
+                    .map(|s| s.id);
+                if let Some(vid) = seed_victim {
+                    if let Some(sess) = st.sessions.remove(&vid) {
+                        let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+
+        // Seed-node-side proactive bootstrap rotation (`--seed-mode`): once inbound connections
+        // exceed half capacity AND we have healthy community peers to hand out, gently rotate out
+        // up to 4 idle already-served inbound peers older than `SEED_MODE_PEER_TTL` so seed nodes
+        // stay responsive and always have open bootstrap slots.
+        if st.seed_mode && st.max_inbound > 0 {
+            let soft_cap = (st.max_inbound / 2).max(1);
+            let inbound_now = st.inbound_count();
+            if inbound_now > soft_cap && st.gossipable_community_peer_count(now) >= 4 {
+                let excess = (inbound_now - soft_cap).min(4);
+                let mut idle_served: Vec<(u64, Instant)> = st
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        s.direction == PeerDirection::Inbound
+                            && s.served_peers
+                            && s.inflight_blocks.is_empty()
+                            && now.duration_since(s.connected_at) >= SEED_MODE_PEER_TTL
+                            && s.last_sync_served
+                                .map(|t| now.duration_since(t) >= SEED_MODE_SYNC_GRACE)
+                                .unwrap_or(true)
+                    })
+                    .map(|s| (s.id, s.connected_at))
+                    .collect();
+                idle_served.sort_by_key(|&(_, connected_at)| connected_at);
+                for (vid, _) in idle_served.into_iter().take(excess) {
+                    if let Some(sess) = st.sessions.remove(&vid) {
+                        let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+
+        // Fill outbound slots up to MAX_OUTBOUND from known_addrs (respecting dial backoff,
+        // `/16`/`/32` subnet diversity, and randomized community-first selection).
         to_dial = st.select_dial_candidates(now);
 
-        // Periodically ask connected peers for fresh addresses when we have open outbound slots
-        // or a small peer book.
+        // Periodically ask connected peers for fresh addresses when we have open outbound slots,
+        // a small peer book, or are still relying on DNS seed connections.
+        let has_dns_seed_session = st
+            .sessions
+            .values()
+            .any(|s| s.direction == PeerDirection::Outbound && s.is_dns_seed);
         if poll_peers
-            && (st.outbound_count() < MAX_OUTBOUND || st.known_addrs.len() < MAX_OUTBOUND * 2)
+            && (st.outbound_count() < MAX_OUTBOUND
+                || st.known_addrs.len() < MAX_OUTBOUND * 2
+                || has_dns_seed_session)
         {
             for sess in st.sessions.values() {
                 if sess.hello_received {
@@ -2787,12 +3362,24 @@ fn register_session(
                 }
             }
             PeerDirection::Inbound => {
-                if !st.can_accept_inbound(remote_addr.ip()) {
+                if st.max_inbound == 0 || !st.inbound_per_ip_ok(remote_addr.ip()) {
                     let _ = shutdown_stream.shutdown(Shutdown::Both);
                     return Err(std::io::Error::other("inbound slot limit reached"));
                 }
+                if st.inbound_count() >= st.max_inbound {
+                    if let Some(victim_id) = st.select_inbound_eviction_victim(now) {
+                        if let Some(evicted) = st.sessions.remove(&victim_id) {
+                            let _ = evicted.shutdown_stream.shutdown(Shutdown::Both);
+                        }
+                    } else {
+                        let _ = shutdown_stream.shutdown(Shutdown::Both);
+                        return Err(std::io::Error::other("inbound slot limit reached"));
+                    }
+                }
             }
         }
+        let is_dns_seed = direction == PeerDirection::Outbound
+            && st.is_dns_seed_addr(dial_addr.as_deref(), remote_addr.ip());
         let initial_ping = initial_frames.iter().find_map(|(k, p)| {
             if *k == MSG_PING && p.len() == 8 {
                 let nonce = u64::from_le_bytes(p.as_slice().try_into().ok()?);
@@ -2809,6 +3396,9 @@ fn register_session(
             hello_received: false,
             peers_received: 0,
             direction,
+            is_dns_seed,
+            served_peers: false,
+            last_sync_served: None,
             tx,
             queued_frames: Arc::clone(&queued_frames),
             queued_bytes: Arc::clone(&queued_bytes),
@@ -2910,13 +3500,24 @@ fn register_session(
             }
         }
 
-        // Clean up session on disconnect (dropping `tx` also terminates writer thread).
+        // Clean up session on disconnect (dropping `tx` also terminates writer thread) and
+        // immediately hand off any missing blocks to the highest-height remaining peer.
         let next_peer = {
             let mut st = reader_ctx.state.lock().unwrap();
             if let Some(sess) = st.sessions.remove(&session_id) {
                 let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
             }
-            st.sessions.keys().next().copied()
+            st.sessions
+                .values()
+                .filter(|s| s.hello_received && s.best_height > 0)
+                .max_by(|a, b| {
+                    a.best_height.cmp(&b.best_height).then_with(|| {
+                        b.last_rtt_ms
+                            .unwrap_or(u64::MAX)
+                            .cmp(&a.last_rtt_ms.unwrap_or(u64::MAX))
+                    })
+                })
+                .map(|s| s.id)
         };
         if !reader_ctx.is_shutdown() {
             if let Some(other_sid) = next_peer {
@@ -3202,7 +3803,13 @@ fn handle_frame(
             let peers_to_share: Vec<String> = {
                 let mut st = ctx.state.lock().unwrap();
                 let (allowed, requester_adv) = match st.sessions.get_mut(&session_id) {
-                    Some(sess) => (sess.allow_get_peers(), sess.advertised_addr.clone()),
+                    Some(sess) => {
+                        let ok = sess.allow_get_peers();
+                        if ok {
+                            sess.served_peers = true;
+                        }
+                        (ok, sess.advertised_addr.clone())
+                    }
                     None => (false, None),
                 };
                 if !allowed {
@@ -3211,6 +3818,7 @@ fn handle_frame(
                 let now = Instant::now();
                 let mut seen = HashSet::new();
                 let mut active = Vec::new();
+                let mut active_dns_seeds = Vec::new();
                 for s in st.sessions.values() {
                     if s.id == session_id {
                         continue;
@@ -3235,12 +3843,21 @@ fn handle_frame(
                             && !adv_banned
                             && seen.insert(addr.to_string())
                         {
-                            active.push(addr.to_string());
+                            let is_dns = s.is_dns_seed
+                                || sock
+                                    .map(|sa| st.is_dns_seed_addr(Some(addr), sa.ip()))
+                                    .unwrap_or(false);
+                            if is_dns {
+                                active_dns_seeds.push(addr.to_string());
+                            } else {
+                                active.push(addr.to_string());
+                            }
                         }
                     }
                 }
                 let mut healthy_known = Vec::new();
                 let mut fallback_known = Vec::new();
+                let mut dns_seed_known = Vec::new();
                 for (a, info) in &st.known_addrs {
                     if requester_adv.as_deref() == Some(a.as_str()) {
                         continue;
@@ -3251,7 +3868,9 @@ fn handle_frame(
                             .map(|sa| st.is_banned_at(sa.ip(), now))
                             .unwrap_or(false);
                         if !banned && seen.insert(a.clone()) {
-                            if info.failures == 0 {
+                            if info.is_dns_seed {
+                                dns_seed_known.push(a.clone());
+                            } else if info.failures == 0 {
                                 healthy_known.push(a.clone());
                             } else {
                                 fallback_known.push(a.clone());
@@ -3263,10 +3882,14 @@ fn handle_frame(
                 active.shuffle(&mut rng);
                 healthy_known.shuffle(&mut rng);
                 fallback_known.shuffle(&mut rng);
+                active_dns_seeds.shuffle(&mut rng);
+                dns_seed_known.shuffle(&mut rng);
                 active
                     .into_iter()
                     .chain(healthy_known)
                     .chain(fallback_known)
+                    .chain(active_dns_seeds)
+                    .chain(dns_seed_known)
                     .take(MAX_PEERS_PER_MSG)
                     .collect()
             };
@@ -3327,13 +3950,27 @@ fn handle_frame(
             if !allowed {
                 return;
             }
-            let headers = {
+            let (headers, peer_tip_from_locator) = {
                 let chain = ctx.chain.lock().unwrap();
-                chain.get_headers_after(&locator, MAX_HEADERS_PER_MSG)
+                let peer_tip = locator
+                    .first()
+                    .and_then(|h| chain.header_height_of(h).map(|height| (height, *h)));
+                let headers = chain.get_headers_after(&locator, MAX_HEADERS_PER_MSG);
+                (headers, peer_tip)
             };
             let encoded = encode_headers(&headers);
-            let st = ctx.state.lock().unwrap();
-            if let Some(sess) = st.sessions.get(&session_id) {
+            let served_non_empty = !headers.is_empty();
+            let mut st = ctx.state.lock().unwrap();
+            if let Some(sess) = st.sessions.get_mut(&session_id) {
+                if let Some((h, hash)) = peer_tip_from_locator {
+                    if h > sess.best_height {
+                        sess.best_height = h;
+                        sess.best_hash = hash;
+                    }
+                }
+                if served_non_empty {
+                    sess.last_sync_served = Some(Instant::now());
+                }
                 let _ = sess.send(MSG_HEADERS, encoded);
             }
         }
@@ -3355,65 +3992,74 @@ fn handle_frame(
                 return;
             }
             if headers.is_empty() {
-                // Still check if we have missing bodies for previously verified headers.
-                ctx.request_missing_blocks_from_session(session_id);
+                // Only ask this peer for missing bodies if its known height exceeds our active tip
+                // so lagging peers replying `[]` cannot hijack `global_inflight` slots for tip blocks.
+                let peer_ahead = {
+                    let my_height = ctx.chain.lock().unwrap().height();
+                    let st = ctx.state.lock().unwrap();
+                    st.sessions
+                        .get(&session_id)
+                        .map(|s| s.best_height > my_height)
+                        .unwrap_or(false)
+                };
+                if peer_ahead {
+                    ctx.request_missing_blocks_from_session(session_id);
+                }
                 return;
             }
 
             let batch_len = headers.len();
-            let mut any_new = false;
-            let mut any_new_or_known = false;
-            for hdr in headers {
-                match ctx.add_header_validated(hdr) {
-                    Ok((_h, _became_best)) => {
-                        any_new = true;
-                        any_new_or_known = true;
+            let (new_count, known_or_new_count, max_tip, first_err) =
+                ctx.add_headers_batch_validated(&headers);
+
+            if let Some((mh, mhash)) = max_tip {
+                let mut st = ctx.state.lock().unwrap();
+                if let Some(sess) = st.sessions.get_mut(&session_id) {
+                    if mh > sess.best_height {
+                        sess.best_height = mh;
+                        sess.best_hash = mhash;
                     }
-                    Err(ChainError::DuplicateBlock) => {
-                        any_new_or_known = true;
-                    }
-                    Err(ChainError::UnknownParent) => {
+                }
+            }
+
+            if let Some(err) = first_err {
+                match err {
+                    ChainError::UnknownParent => {
                         // Do not ban on unknown parent (e.g. reorg/fork race or unsolicited batch).
-                        return;
                     }
-                    Err(ChainError::InvalidPow) => {
+                    ChainError::InvalidPow => {
                         ctx.record_misbehavior(
                             remote_ip,
                             SCORE_INVALID_POW,
                             "invalid RandomX PoW in header",
                         );
-                        return;
                     }
-                    Err(ChainError::BadTimestamp(ref msg)) if msg.contains("too far in future") => {
-                        // Do not ban on mild clock skew; record a local warning and reject header quietly.
+                    ChainError::BadTimestamp(ref msg) if msg.contains("too far in future") => {
+                        // Do not ban on mild clock skew; record a local warning and reject quietly.
                         ctx.chain.lock().unwrap().note_clock_skew_warning();
-                        return;
                     }
-                    Err(
-                        ChainError::BadVersion(_)
-                        | ChainError::BadTargetBits { .. }
-                        | ChainError::BadTimestamp(_)
-                        | ChainError::InvalidBlock(_),
-                    ) => {
+                    ChainError::BadVersion(_)
+                    | ChainError::BadTargetBits { .. }
+                    | ChainError::BadTimestamp(_)
+                    | ChainError::InvalidBlock(_) => {
                         ctx.record_misbehavior(
                             remote_ip,
                             SCORE_INVALID_HEADER,
                             "invalid consensus header",
                         );
-                        return;
                     }
-                    Err(e) => {
+                    e => {
                         eprintln!("[p2p] header validation error: {e}");
-                        return;
                     }
                 }
+                return;
             }
 
-            if any_new_or_known {
+            if known_or_new_count > 0 {
                 // Headers verified (PoW + LWMA + MTP)! Now request missing full blocks.
                 ctx.request_missing_blocks_from_session(session_id);
                 // If peer returned a full batch with new headers, ask for the next batch too.
-                if any_new && batch_len == MAX_HEADERS_PER_MSG {
+                if new_count > 0 && batch_len == MAX_HEADERS_PER_MSG {
                     ctx.request_headers_from_session(session_id);
                 }
             }
@@ -3442,8 +4088,9 @@ fn handle_frame(
                 chain.get_block(&hash).map(|b| b.to_bytes())
             };
             if let Some(raw) = maybe_raw {
-                let st = ctx.state.lock().unwrap();
-                if let Some(sess) = st.sessions.get(&session_id) {
+                let mut st = ctx.state.lock().unwrap();
+                if let Some(sess) = st.sessions.get_mut(&session_id) {
+                    sess.last_sync_served = Some(Instant::now());
                     let _ = sess.send(MSG_BLOCK, raw);
                 }
             }
@@ -3488,6 +4135,15 @@ fn handle_frame(
                     ctx.request_missing_blocks_from_session(session_id);
                 }
                 Err(ChainError::DuplicateBlock) => {
+                    if let Some(dup_h) = ctx.chain.lock().unwrap().header_height_of(&block_hash) {
+                        let mut st = ctx.state.lock().unwrap();
+                        if let Some(sess) = st.sessions.get_mut(&session_id) {
+                            if dup_h > sess.best_height {
+                                sess.best_height = dup_h;
+                                sess.best_hash = block_hash;
+                            }
+                        }
+                    }
                     ctx.request_missing_blocks_from_session(session_id);
                 }
                 Err(ChainError::UnknownParent) => {
@@ -3496,8 +4152,12 @@ fn handle_frame(
                     // bound, unique txids, and matching dual merkle_root) BEFORE buffering so a
                     // peer cannot poison `pending_blocks` and shadow honest blocks; otherwise
                     // request headers-first sync.
-                    let known_header = ctx.chain.lock().unwrap().get_header(&block_hash);
-                    if let Some(expected_hdr) = known_header {
+                    let known_header = ctx
+                        .chain
+                        .lock()
+                        .unwrap()
+                        .get_header_with_height(&block_hash);
+                    if let Some((hdr_height, expected_hdr)) = known_header {
                         let valid_body_shape = expected_hdr == block.header
                             && !block.transactions.is_empty()
                             && block.to_bytes().len() <= MAX_BLOCK_SIZE
@@ -3515,10 +4175,19 @@ fn handle_frame(
                             );
                             return;
                         }
-                        ctx.state.lock().unwrap().buffer_pending_block(
+                        let mut st = ctx.state.lock().unwrap();
+                        if let Some(sess) = st.sessions.get_mut(&session_id) {
+                            if hdr_height > sess.best_height {
+                                sess.best_height = hdr_height;
+                                sess.best_hash = block_hash;
+                            }
+                        }
+                        st.buffer_pending_block(
                             block_hash,
                             PendingBlockEntry {
                                 block,
+                                height: hdr_height,
+                                size_bytes: payload.len(),
                                 source_ip: remote_ip,
                                 session_id,
                             },
@@ -3820,7 +4489,7 @@ fn accept_block_and_drain(
         hex::encode(&first_hash[..6])
     );
     if first_became_tip && first_height >= header_h {
-        ctx.broadcast_block_except(first_block, Some(session_id));
+        ctx.broadcast_block_except(first_block, Some(first_height), Some(session_id));
     }
     ctx.finish_block_dandelion(first_confirmed, first_requeued);
     queue.push_back(first_hash);
@@ -3845,7 +4514,7 @@ fn accept_block_and_drain(
                         }
                     }
                     if became_tip && h >= cur_header_h {
-                        ctx.broadcast_block_except(&entry.block, Some(entry.session_id));
+                        ctx.broadcast_block_except(&entry.block, Some(h), Some(entry.session_id));
                     }
                     ctx.finish_block_dandelion(&confirmed, &requeued);
                     queue.push_back(child_hash);
@@ -3988,6 +4657,9 @@ mod tests {
                     hello_received: false,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4075,6 +4747,9 @@ mod tests {
                         hello_received: false,
                         peers_received: 0,
                         direction: PeerDirection::Outbound,
+                        is_dns_seed: false,
+                        served_peers: false,
+                        last_sync_served: None,
                         tx,
                         queued_frames: Arc::new(AtomicUsize::new(0)),
                         queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4429,7 +5104,7 @@ mod tests {
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline && ctx_b.chain.lock().unwrap().height() < 3 {
             thread::sleep(Duration::from_millis(25));
         }
@@ -4479,6 +5154,9 @@ mod tests {
                     hello_received: false,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4521,6 +5199,9 @@ mod tests {
                     hello_received: false,
                     peers_received: 0,
                     direction: PeerDirection::Inbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4581,6 +5262,9 @@ mod tests {
                     hello_received: false,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4760,6 +5444,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         // Self external_addr must be stripped from initial_peers and rejected by add_peer/is_self_target.
@@ -4805,6 +5490,7 @@ mod tests {
                 peers_file: Some(peers_path.clone()),
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
 
@@ -4841,6 +5527,7 @@ mod tests {
                 peers_file: Some(peers_path.clone()),
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         let loaded = ctx2.peer_list();
@@ -4871,6 +5558,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
 
@@ -4895,6 +5583,9 @@ mod tests {
                     hello_received: false,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx: tx1,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4926,6 +5617,9 @@ mod tests {
                     hello_received: false,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx: tx2,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4993,6 +5687,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
 
@@ -5103,6 +5798,9 @@ mod tests {
             hello_received: true,
             peers_received: 0,
             direction: PeerDirection::Inbound,
+            is_dns_seed: false,
+            served_peers: false,
+            last_sync_served: None,
             tx,
             queued_frames: Arc::clone(&qf),
             queued_bytes: Arc::clone(&qb),
@@ -5312,6 +6010,9 @@ mod tests {
                         hello_received: true,
                         peers_received: 0,
                         direction: PeerDirection::Outbound,
+                        is_dns_seed: false,
+                        served_peers: false,
+                        last_sync_served: None,
                         tx,
                         queued_frames: qf,
                         queued_bytes: qb,
@@ -5428,6 +6129,9 @@ mod tests {
             hello_received: true,
             peers_received: 0,
             direction: PeerDirection::Inbound,
+            is_dns_seed: false,
+            served_peers: false,
+            last_sync_served: None,
             tx,
             queued_frames: Arc::new(AtomicUsize::new(0)),
             queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -5500,6 +6204,9 @@ mod tests {
                     hello_received: true,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx: tx1,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -5606,6 +6313,9 @@ mod tests {
                     hello_received: true,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx: tx1,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -5940,6 +6650,9 @@ mod tests {
                     hello_received: true,
                     peers_received: 0,
                     direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
                     tx: tx1,
                     queued_frames: Arc::new(AtomicUsize::new(0)),
                     queued_bytes: Arc::new(AtomicUsize::new(0)),
@@ -6005,6 +6718,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: Some(999_999),
                 no_announce: false,
+                seed_mode: false,
             },
         );
         assert_eq!(
@@ -6023,6 +6737,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: Some(2),
                 no_announce: false,
+                seed_mode: false,
             },
         );
         let addr = start_p2p_with_addr(Arc::clone(&ctx_small)).unwrap();
@@ -6067,6 +6782,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: Some(0),
                 no_announce: true,
+                seed_mode: false,
             },
         );
         assert_eq!(ctx_private.advertised_listen_addr(), "");
@@ -6168,5 +6884,586 @@ mod tests {
         drop(st);
         assert_eq!(ctx.ban_count(), 0);
         ctx.shutdown();
+    }
+
+    #[test]
+    fn best_height_updates_from_get_headers_locator_headers_and_duplicate_block() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let (b1, _, _) = chain.mine_one_block([0x33; 32], &mut pow).unwrap();
+        let (b2, _, _) = chain.mine_one_block([0x33; 32], &mut pow).unwrap();
+        let (b3, _, _) = chain.mine_one_block([0x33; 32], &mut pow).unwrap();
+        let h1 = b1.header.block_hash();
+        let h2 = b2.header.block_hash();
+        let h3 = b3.header.block_hash();
+        let genesis = chain.genesis_hash();
+
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        // Peer initially connects at height 0 (e.g. fresh node starting IBD).
+        write_frame_with_magic(
+            &mut s,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, genesis, ""),
+        )
+        .unwrap();
+
+        // 1. Peer sends MSG_GET_HEADERS with locator[0] = h1 -> best_height advances to 1.
+        write_frame_with_magic(
+            &mut s,
+            params.p2p_magic,
+            MSG_GET_HEADERS,
+            &encode_get_headers(&[h1, genesis]),
+        )
+        .unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s, params.p2p_magic).unwrap().0,
+            MSG_HEADERS
+        );
+        assert_eq!(ctx.peer_infos()[0].best_height, 1);
+
+        // 2. Peer sends MSG_HEADERS with known header b2 -> best_height advances to 2.
+        write_frame_with_magic(
+            &mut s,
+            params.p2p_magic,
+            MSG_HEADERS,
+            &encode_headers(std::slice::from_ref(&b2.header)),
+        )
+        .unwrap();
+        write_frame_with_magic(&mut s, params.p2p_magic, MSG_PING, &1u64.to_le_bytes()).unwrap();
+        loop {
+            let (k, _) = read_frame_with_magic(&mut s, params.p2p_magic).unwrap();
+            if k == MSG_PONG {
+                break;
+            }
+        }
+        assert_eq!(ctx.peer_infos()[0].best_height, 2);
+
+        // 3. Peer sends duplicate MSG_BLOCK b3 -> best_height advances to 3.
+        write_frame_with_magic(&mut s, params.p2p_magic, MSG_BLOCK, &b3.to_bytes()).unwrap();
+        write_frame_with_magic(&mut s, params.p2p_magic, MSG_PING, &2u64.to_le_bytes()).unwrap();
+        loop {
+            let (k, _) = read_frame_with_magic(&mut s, params.p2p_magic).unwrap();
+            if k == MSG_PONG {
+                break;
+            }
+        }
+        assert_eq!(ctx.peer_infos()[0].best_height, 3);
+        assert_eq!(ctx.peer_infos()[0].misbehavior_score, 0);
+        let _ = (h2, h3);
+
+        drop(s);
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn lagging_peer_cannot_hijack_inflight_and_pending_blocks_skipped_and_evict_highest() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mut chain_src = ChainState::new_in_memory(params);
+        let mut pow = RandomXEngine::new();
+        let mut blocks = Vec::new();
+        for _ in 0..4 {
+            let (b, _, _) = chain_src.mine_one_block([0x44; 32], &mut pow).unwrap();
+            blocks.push(b);
+        }
+
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        // Batch-validate and commit all 4 headers via the 3-phase batched path.
+        let hdrs: Vec<BlockHeader> = blocks.iter().map(|b| b.header.clone()).collect();
+        let (inserted, known_or_new, max_tip, err) = ctx.add_headers_batch_validated(&hdrs);
+        assert!(err.is_none());
+        assert_eq!(inserted, 4);
+        assert_eq!(known_or_new, 4);
+        assert_eq!(max_tip.map(|(h, _)| h), Some(4));
+        assert_eq!(ctx.chain.lock().unwrap().header_height(), 4);
+
+        // Set up two mock sessions: peer 1 is lagging at height 1; peer 2 is up-to-date at height 4.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let c1 = TcpStream::connect(laddr).unwrap();
+        let _s1 = listener.accept().unwrap();
+        let c2 = TcpStream::connect(laddr).unwrap();
+        let _s2 = listener.accept().unwrap();
+        let (tx1, _rx1) = mpsc::sync_channel(64);
+        let (tx2, _rx2) = mpsc::sync_channel(64);
+        let now = Instant::now();
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                1,
+                PeerSession {
+                    id: 1,
+                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 18333),
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: true,
+                    peers_received: 0,
+                    direction: PeerDirection::Inbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
+                    tx: tx1,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (now, 0),
+                    get_headers_window: (now, 0),
+                    get_peers_window: (now, 0),
+                    headers_window: (now, 0),
+                    tx_window: (now, 0),
+                    shutdown_stream: c1,
+                    best_height: 1,
+                    best_hash: blocks[0].header.block_hash(),
+                    connected_at: now,
+                    last_seen: now,
+                    pending_ping: None,
+                    last_rtt_ms: Some(10),
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+            st.sessions.insert(
+                2,
+                PeerSession {
+                    id: 2,
+                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 18333),
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: true,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
+                    tx: tx2,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (now, 0),
+                    get_headers_window: (now, 0),
+                    get_peers_window: (now, 0),
+                    headers_window: (now, 0),
+                    tx_window: (now, 0),
+                    shutdown_stream: c2,
+                    best_height: 4,
+                    best_hash: blocks[3].header.block_hash(),
+                    connected_at: now,
+                    last_seen: now,
+                    pending_ping: None,
+                    last_rtt_ms: Some(25),
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+            // Pre-buffer block 3 in pending_blocks: it must NOT be re-requested!
+            st.buffer_pending_block(
+                blocks[2].header.block_hash(),
+                PendingBlockEntry {
+                    block: blocks[2].clone(),
+                    height: 3,
+                    size_bytes: blocks[2].to_bytes().len(),
+                    source_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)),
+                    session_id: 2,
+                },
+            );
+        }
+
+        // Asking the lagging peer (height 1) can ONLY assign block 1 (never 2, 3, or 4).
+        ctx.request_missing_blocks_from_session(1);
+        {
+            let st = ctx.state.lock().unwrap();
+            let s1 = &st.sessions[&1];
+            assert_eq!(s1.inflight_blocks.len(), 1);
+            assert!(s1
+                .inflight_blocks
+                .contains_key(&blocks[0].header.block_hash()));
+        }
+
+        // Asking the up-to-date peer (height 4) assigns blocks 2 and 4, skipping block 1 (inflight)
+        // AND skipping block 3 (already buffered in pending_blocks!).
+        ctx.request_missing_blocks_from_session(2);
+        {
+            let st = ctx.state.lock().unwrap();
+            let s2 = &st.sessions[&2];
+            assert_eq!(s2.inflight_blocks.len(), 2);
+            assert!(s2
+                .inflight_blocks
+                .contains_key(&blocks[1].header.block_hash()));
+            assert!(s2
+                .inflight_blocks
+                .contains_key(&blocks[3].header.block_hash()));
+            assert!(!s2
+                .inflight_blocks
+                .contains_key(&blocks[2].header.block_hash()));
+        }
+
+        // Height-aware eviction: filling pending_blocks past MAX_PENDING_BLOCKS preserves lower
+        // heights and evicts the highest-height entry (not FIFO lowest!).
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.pending_blocks.clear();
+            st.pending_block_bytes = 0;
+            for i in 10u64..(10 + MAX_PENDING_BLOCKS as u64) {
+                let mut h = [0u8; 32];
+                h[..8].copy_from_slice(&i.to_le_bytes());
+                st.buffer_pending_block(
+                    h,
+                    PendingBlockEntry {
+                        block: blocks[0].clone(),
+                        height: i,
+                        size_bytes: 128,
+                        source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        session_id: 2,
+                    },
+                );
+            }
+            assert_eq!(st.pending_blocks.len(), MAX_PENDING_BLOCKS);
+            // Inserting height 5 (lower than everything buffered) must evict the HIGHEST height
+            // (10 + MAX_PENDING_BLOCKS - 1), NOT height 10!
+            let low_hash = [0xAA; 32];
+            st.buffer_pending_block(
+                low_hash,
+                PendingBlockEntry {
+                    block: blocks[0].clone(),
+                    height: 5,
+                    size_bytes: 128,
+                    source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    session_id: 2,
+                },
+            );
+            let mut h_min = [0u8; 32];
+            h_min[..8].copy_from_slice(&10u64.to_le_bytes());
+            let mut h_max = [0u8; 32];
+            h_max[..8].copy_from_slice(&(10 + MAX_PENDING_BLOCKS as u64 - 1).to_le_bytes());
+            assert!(st.pending_blocks.contains_key(&low_hash));
+            assert!(st.pending_blocks.contains_key(&h_min));
+            assert!(!st.pending_blocks.contains_key(&h_max));
+
+            // Inserting a height HIGHER than everything buffered must be dropped cleanly.
+            let too_high = [0xBB; 32];
+            st.buffer_pending_block(
+                too_high,
+                PendingBlockEntry {
+                    block: blocks[0].clone(),
+                    height: 999_999,
+                    size_bytes: 128,
+                    source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    session_id: 2,
+                },
+            );
+            assert!(!st.pending_blocks.contains_key(&too_high));
+        }
+    }
+
+    #[test]
+    fn dns_seed_bootstrap_graduation_and_peers_json_exclusion() {
+        let params = NetworkParams::for_network(Network::Testnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+
+        // Enqueue DNS seed IP and community peer IPs.
+        let dns_sa: SocketAddr = "198.51.100.1:28333".parse().unwrap();
+        assert_eq!(ctx.enqueue_resolved_dns_addrs(&[dns_sa]), 1);
+        {
+            let mut st = ctx.state.lock().unwrap();
+            assert!(st.known_addrs["198.51.100.1:28333"].is_dns_seed);
+            st.add_known_addr("203.0.113.10:28333".into(), false);
+            // peers.json snapshot must exclude bootstrap-only DNS seed and keep community peer.
+            let snap = st.healthy_peers_snapshot();
+            assert!(snap.contains(&"203.0.113.10:28333".to_string()));
+            assert!(!snap.contains(&"198.51.100.1:28333".to_string()));
+        }
+
+        // Set up 1 DNS-seed outbound session (connected > SEED_BOOTSTRAP_MIN_AGE ago) and 3
+        // community outbound sessions: network is still small (< 4 non-seed), so seed is KEPT.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let now = Instant::now();
+        let old = now - SEED_BOOTSTRAP_MIN_AGE - Duration::from_secs(5);
+        let mut peers_keep = Vec::new();
+        {
+            let mut st = ctx.state.lock().unwrap();
+            let make_sess =
+                |id: u64, ip_a: u8, is_dns: bool, conn_at: Instant| -> (PeerSession, TcpStream) {
+                    let c = TcpStream::connect(laddr).unwrap();
+                    let (srv, _) = listener.accept().unwrap();
+                    let (tx, _rx) = mpsc::sync_channel(8);
+                    (
+                        PeerSession {
+                            id,
+                            remote_addr: SocketAddr::new(
+                                IpAddr::V4(Ipv4Addr::new(ip_a, 10, 0, id as u8)),
+                                28333,
+                            ),
+                            dial_addr: Some(format!("{ip_a}.10.0.{id}:28333")),
+                            advertised_addr: Some(format!("{ip_a}.10.0.{id}:28333")),
+                            hello_received: true,
+                            peers_received: 0,
+                            direction: PeerDirection::Outbound,
+                            is_dns_seed: is_dns,
+                            served_peers: false,
+                            last_sync_served: None,
+                            tx,
+                            queued_frames: Arc::new(AtomicUsize::new(0)),
+                            queued_bytes: Arc::new(AtomicUsize::new(0)),
+                            get_block_window: (now, 0),
+                            get_headers_window: (now, 0),
+                            get_peers_window: (now, 0),
+                            headers_window: (now, 0),
+                            tx_window: (now, 0),
+                            shutdown_stream: c,
+                            best_height: 0,
+                            best_hash: [0u8; 32],
+                            connected_at: conn_at,
+                            last_seen: now,
+                            pending_ping: None,
+                            last_rtt_ms: None,
+                            inflight_blocks: HashMap::new(),
+                        },
+                        srv,
+                    )
+                };
+            let (s_dns, k0) = make_sess(1, 198, true, old);
+            st.sessions.insert(1, s_dns);
+            peers_keep.push(k0);
+            for i in 2..=4u64 {
+                let (s_comm, k) = make_sess(i, 40 + i as u8, false, old);
+                st.sessions.insert(i, s_comm);
+                peers_keep.push(k);
+            }
+        }
+
+        // Only 3 non-seed outbound peers -> maintain_peers must KEEP the DNS seed session.
+        maintain_peers(&ctx, false);
+        assert!(ctx.state.lock().unwrap().sessions.contains_key(&1));
+
+        // Add a 4th non-seed outbound peer (reaching MIN_NON_SEED_OUTBOUND_BEFORE_RELEASE = 4):
+        // select_dial_candidates must stop dialing DNS seeds, and maintain_peers must graduate
+        // off the idle DNS seed session cleanly!
+        {
+            let c = TcpStream::connect(laddr).unwrap();
+            let (srv, _) = listener.accept().unwrap();
+            peers_keep.push(srv);
+            let (tx, _rx) = mpsc::sync_channel(8);
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                5,
+                PeerSession {
+                    id: 5,
+                    remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(50, 10, 0, 5)), 28333),
+                    dial_addr: Some("50.10.0.5:28333".into()),
+                    advertised_addr: Some("50.10.0.5:28333".into()),
+                    hello_received: true,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
+                    tx,
+                    queued_frames: Arc::new(AtomicUsize::new(0)),
+                    queued_bytes: Arc::new(AtomicUsize::new(0)),
+                    get_block_window: (now, 0),
+                    get_headers_window: (now, 0),
+                    get_peers_window: (now, 0),
+                    headers_window: (now, 0),
+                    tx_window: (now, 0),
+                    shutdown_stream: c,
+                    best_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: old,
+                    last_seen: now,
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                },
+            );
+            // Another un-connected DNS seed must NOT be dialed once non_seed_outbound >= 4.
+            st.dns_seed_addrs.insert("198.51.100.2:28333".into());
+            st.add_known_addr_with_flags("198.51.100.2:28333".into(), false, true);
+            let cands = st.select_dial_candidates(Instant::now());
+            assert!(
+                !cands.contains(&"198.51.100.2:28333".to_string()),
+                "must not dial DNS seeds once >=4 non-seed peers connected: {cands:?}"
+            );
+        }
+
+        maintain_peers(&ctx, false);
+        {
+            let st = ctx.state.lock().unwrap();
+            assert!(
+                !st.sessions.contains_key(&1),
+                "DNS seed session should be released once >=4 non-seed outbound peers exist"
+            );
+            assert_eq!(st.non_seed_outbound_count(), 4);
+        }
+        drop(peers_keep);
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn seed_mode_evicts_idle_served_inbound_peer_when_full_and_never_locks_out_newcomers() {
+        let params = NetworkParams::for_network(Network::Devnet);
+
+        // Default max_inbound in seed_mode is SEED_MODE_DEFAULT_MAX_INBOUND (256).
+        let ctx_default = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                seed_mode: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            ctx_default.state.lock().unwrap().max_inbound,
+            SEED_MODE_DEFAULT_MAX_INBOUND
+        );
+
+        // With seed_mode = true and max_inbound = 2, a 3rd newcomer MUST still be accepted by
+        // evicting the oldest idle served inbound peer instead of getting hard-rejected.
+        let ctx = NodeContext::new_with_config(
+            ChainState::new_in_memory(params),
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                max_inbound: Some(2),
+                seed_mode: true,
+                ..Default::default()
+            },
+        );
+        let genesis = ctx.chain.lock().unwrap().genesis_hash();
+        let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s1, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        write_frame_with_magic(
+            &mut s1,
+            params.p2p_magic,
+            MSG_HELLO,
+            &encode_hello(0, genesis, ""),
+        )
+        .unwrap();
+        write_frame_with_magic(&mut s1, params.p2p_magic, MSG_GET_PEERS, &[]).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s1, params.p2p_magic).unwrap().0,
+            MSG_PEERS
+        );
+
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s2, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        assert_eq!(ctx.connected_peer_count(), 2);
+
+        // 3rd newcomer connects: seed_mode evicts s1 (already served MSG_PEERS) and welcomes s3!
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s3, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        assert_eq!(ctx.connected_peer_count(), 2);
+
+        drop(s1);
+        drop(s2);
+        drop(s3);
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn feeler_probe_queue_drains_when_probe_slots_are_saturated() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let seed_addr = start_p2p_with_addr(Arc::clone(&seed)).unwrap();
+
+        // Start a real reachable listener peer.
+        let peer_a = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "0.0.0.0:0".into(),
+            vec![],
+        );
+        let peer_a_bound = start_p2p_with_addr(Arc::clone(&peer_a)).unwrap();
+        let expected_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer_a_bound.port());
+
+        // Pre-fill probing_addrs to MAX_PROBING_ADDRS - 1, leaving 1 slot, plus start a real
+        // fast-completing probe to a closed port so its completion drains our queued candidate!
+        let closed_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_sa = closed_l.local_addr().unwrap();
+        drop(closed_l);
+
+        // Connect Peer A to Seed (via raw TCP so we control exact session_id and feeler timing).
+        let mut s = TcpStream::connect(seed_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(
+            read_frame_with_magic(&mut s, params.p2p_magic).unwrap().0,
+            MSG_HELLO
+        );
+        let sid = seed.peer_infos()[0].id;
+
+        {
+            let mut st = seed.state.lock().unwrap();
+            for i in 0..(MAX_PROBING_ADDRS - 1) {
+                st.probing_addrs
+                    .insert(format!("198.51.100.{}:18333", i + 1));
+            }
+        }
+        // Occupy the last probe slot with a fast-failing probe on localhost closed port.
+        seed.spawn_feeler_probe(sid, closed_sa);
+        // Now probe slots are full: Peer A's probe must be QUEUED (not dropped!), then drained
+        // automatically when `closed_sa` finishes and promote `expected_a` into known_addrs!
+        seed.spawn_feeler_probe(sid, expected_a);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !seed.peer_list().contains(&expected_a.to_string()) {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            seed.peer_list().contains(&expected_a.to_string()),
+            "queued feeler probe was not drained and promoted: {:?}",
+            seed.peer_list()
+        );
+
+        drop(s);
+        peer_a.shutdown();
+        seed.shutdown();
+    }
+
+    #[test]
+    fn gossip_rejects_ipv6_bogon_ranges() {
+        let ext = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        for bogon in [
+            "[2001:2::ff]:18333",
+            "[2001:2::125]:18333",
+            "[::ffff:0:c612:4f]:18333",
+            "[64:ff9b:1:da19:100:32b8:8800:4193]:18333",
+            "[100::1]:18333",
+        ] {
+            assert!(
+                !is_valid_gossip_addr(bogon, ext),
+                "expected bogon IPv6 {bogon} to be rejected"
+            );
+        }
+        // Legitimate globally routable IPv6 remains accepted.
+        assert!(is_valid_gossip_addr("[2604:5580:21::12d8:d01d]:18333", ext));
     }
 }

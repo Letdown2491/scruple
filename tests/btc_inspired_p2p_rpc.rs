@@ -734,22 +734,23 @@ fn btc_p2p_unsolicited_orphan_block_flood_bounded_and_triggers_headers_sync() {
 }
 
 #[test]
-fn btc_p2p_pending_blocks_fifo_cap_bounded_during_out_of_order_flood() {
+fn btc_p2p_pending_blocks_height_cap_bounded_during_out_of_order_flood() {
     // Use easy target_bits and 300s-spaced timestamps so LWMA stays at minimum difficulty
-    // across all 68 blocks (~1-2 RandomX hashes/block -> < 1s total).
+    // across all 260 blocks (~1-2 RandomX hashes/block -> < 2s total).
+    let total = 260usize;
     let mut params = NetworkParams::for_network(Network::Devnet);
     params.initial_target_bits = 0x207f_ffff;
     params.max_target_bits = 0x207f_ffff;
     params.genesis_timestamp =
-        now_unix_secs().saturating_sub(68 * params.target_block_time_secs + 600);
+        now_unix_secs().saturating_sub(total as u64 * params.target_block_time_secs + 600);
     let magic = params.p2p_magic;
     let mut pow = RandomXEngine::new();
 
-    // Mine 68 valid blocks (exceeds MAX_PENDING_BLOCKS = 64).
+    // Mine 260 valid blocks (exceeds MAX_PENDING_BLOCKS = 256).
     let mut ref_chain = ChainState::new_in_memory(params);
-    let mut blocks = Vec::with_capacity(68);
+    let mut blocks = Vec::with_capacity(total);
     let mut next_ts = params.genesis_timestamp + params.target_block_time_secs;
-    for _ in 0..68 {
+    for _ in 0..total {
         let (mut blk, seed, _) = ref_chain.build_block_template([0x22; 32]);
         blk.header.timestamp = next_ts;
         next_ts += params.target_block_time_secs;
@@ -770,35 +771,39 @@ fn btc_p2p_pending_blocks_fifo_cap_bounded_during_out_of_order_flood() {
     let addr = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
     let mut s = connect_and_handshake(addr, magic, 0, gen, "");
-    // Send all 68 valid headers first.
+    // Send all 260 valid headers first.
     write_frame_with_magic(&mut s, magic, MSG_HEADERS, &encode_headers(&headers)).unwrap();
     assert!(wait_until(Duration::from_secs(15), || {
-        ctx.chain.lock().unwrap().header_height() == 68
+        ctx.chain.lock().unwrap().header_height() == total as u64
     }));
 
-    // Deliver blocks 2..=68 (67 out-of-order blocks > MAX_PENDING_BLOCKS = 64) BEFORE block 1!
+    // Deliver blocks 2..=260 (259 out-of-order blocks > MAX_PENDING_BLOCKS = 256) BEFORE block 1!
     for blk in &blocks[1..] {
         write_frame_with_magic(&mut s, magic, MSG_BLOCK, &blk.to_bytes()).unwrap();
     }
     let _ = ping_fence(&mut s, magic, 501);
     assert_eq!(ctx.chain.lock().unwrap().height(), 0);
 
-    // Now deliver block 1 -> blocks 2, 3, 4 were evicted by FIFO cap (67 - 64 = 3), so chain
-    // connects block 1 (height 1) and stops at block 2 (requesting missing blocks via MSG_GET_BLOCK).
+    // Deliver block 1 -> height-aware cap preserved blocks 2..=257 (dropping only the 3 highest
+    // blocks 258, 259, 260), so chain immediately cascades all the way to height 257!
     write_frame_with_magic(&mut s, magic, MSG_BLOCK, &blocks[0].to_bytes()).unwrap();
-    assert!(wait_until(Duration::from_secs(10), || {
-        ctx.chain.lock().unwrap().height() == 1
-    }));
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            ctx.chain.lock().unwrap().height() == 257
+        }),
+        "expected immediate height-aware cascade to 257, got {}",
+        ctx.chain.lock().unwrap().height()
+    );
 
-    // Deliver the 3 FIFO-evicted blocks (2, 3, 4) -> triggers cascading drain of 5..=68 all the way to 68!
-    for blk in &blocks[1..4] {
+    // Deliver the 3 dropped highest blocks (258, 259, 260) -> finishes cleanly at 260!
+    for blk in &blocks[257..] {
         write_frame_with_magic(&mut s, magic, MSG_BLOCK, &blk.to_bytes()).unwrap();
     }
     assert!(
         wait_until(Duration::from_secs(15), || {
-            ctx.chain.lock().unwrap().height() == 68
+            ctx.chain.lock().unwrap().height() == total as u64
         }),
-        "expected cascading drain to height 68, got {}",
+        "expected final tip height {total}, got {}",
         ctx.chain.lock().unwrap().height()
     );
     assert_eq!(ctx.chain.lock().unwrap().tip_hash(), ref_chain.tip_hash());

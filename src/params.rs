@@ -81,6 +81,7 @@ pub const MAINNET_DNS_SEEDS: &[&str] = &[
     "seed1.scruple.money:18333",
     "seed2.scruple.money:18333",
     "seed3.scruple.money:18333",
+    "vm-2294.lnvps.cloud:18333",
 ];
 
 /// Default DNS seed host:port entries for Testnet.
@@ -202,6 +203,7 @@ mod tests {
                 "seed1.scruple.money:18333",
                 "seed2.scruple.money:18333",
                 "seed3.scruple.money:18333",
+                "vm-2294.lnvps.cloud:18333",
             ]
         );
         assert_eq!(

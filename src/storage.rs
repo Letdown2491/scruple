@@ -834,11 +834,29 @@ impl ChainStore {
         entry: &StoredHeaderEntry,
         best_header_update: Option<BestHeaderUpdate>,
     ) -> Result<(), StorageError> {
-        let encoded = encode_header_entry(entry);
+        self.put_headers_batch(std::slice::from_ref(entry), best_header_update)
+    }
+
+    /// Atomically persist a batch of validated headers in a single redb write transaction
+    /// (1 fsync instead of N) and optionally update the best header chain pointer.
+    pub fn put_headers_batch(
+        &self,
+        entries: &[StoredHeaderEntry],
+        best_header_update: Option<BestHeaderUpdate>,
+    ) -> Result<(), StorageError> {
+        if entries.is_empty() && best_header_update.is_none() {
+            return Ok(());
+        }
+        let encoded_entries: Vec<(&Hash32, [u8; 126])> = entries
+            .iter()
+            .map(|e| (&e.hash, encode_header_entry(e)))
+            .collect();
         let w = self.db.begin_write()?;
         {
             let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
-            hdr_tbl.insert(&entry.hash, encoded.as_slice())?;
+            for (hash, encoded) in &encoded_entries {
+                hdr_tbl.insert(*hash, encoded.as_slice())?;
+            }
 
             if let Some((old_best_h, updates, new_best_hash, new_best_h)) = best_header_update {
                 let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
