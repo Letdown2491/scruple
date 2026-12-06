@@ -2084,14 +2084,21 @@ impl ChainState {
     }
 
     /// Non-consensus mempool/relay anti-inscription check on `TxAuth::Multisig` entries:
-    /// verifies that every cosigner public key (including the `N - M` non-signing keys) encodes
-    /// a valid SQIsign Level 1 supersingular curve with canonical `hint_pk` and full `E[2^f]`
-    /// torsion basis. Prevents stuffing arbitrary raw payloads into unused multisig key slots
-    /// without altering consensus rules or wire formats.
+    /// verifies that every **non-signing** cosigner public key encodes a valid SQIsign Level 1
+    /// supersingular curve with canonical `hint_pk` and full `E[2^f]` torsion basis.
+    ///
+    /// Must run **after** `verify_tx_sigs` so forged-signature spam is rejected (and banned) first
+    /// and the `M` signing pubkeys (already verified by `verify_tx_sigs`) are not checked twice.
     fn check_mempool_multisig_pubkeys(tx: &Transaction) -> Result<(), ChainError> {
         for a in &tx.auth {
-            if let TxAuth::Multisig { pubkeys, .. } = a {
+            if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
                 for (idx, pk) in pubkeys.iter().enumerate() {
+                    if sigs
+                        .iter()
+                        .any(|(signer_idx, _)| *signer_idx as usize == idx)
+                    {
+                        continue;
+                    }
                     validate_public_key_curve(pk).map_err(|_| {
                         ChainError::InvalidTx(format!(
                             "non-standard tx: invalid SQIsign curve in cosigner pubkey #{idx}"
@@ -2312,8 +2319,8 @@ impl ChainState {
         let empty_excl = HashSet::new();
         let to_evict = self.plan_mempool_evictions(size, fee, self.mempool_bytes, &empty_excl)?;
 
-        Self::check_mempool_multisig_pubkeys(&tx)?;
         Self::verify_tx_sigs(&tx, &spent_utxos)?;
+        Self::check_mempool_multisig_pubkeys(&tx)?;
 
         for vid in to_evict {
             if let Some(evicted) = self.mempool.remove(&vid) {
@@ -2567,8 +2574,8 @@ impl ChainState {
             }
             return Err(err);
         }
-        Self::check_mempool_multisig_pubkeys(&bump.tx)?;
         Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
+        Self::check_mempool_multisig_pubkeys(&bump.tx)?;
 
         // 5. Atomically remove replaced conflicted entries and any capacity evictions, then insert `new_tx`.
         for old_id in &conflicted_ids {

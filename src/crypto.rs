@@ -2,7 +2,7 @@ use rand::rngs::OsRng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use sqisign_rs::{CompressedSignature, Level1, PublicKey, SigningKey};
-use sqisign_verify::ec::basis::ec_curve_to_basis_2f_to_hint;
+use sqisign_verify::ec::basis::{ec_curve_to_basis_2f_from_hint, ec_curve_to_basis_2f_to_hint};
 use sqisign_verify::ec::point::ec_dbl_iter;
 use sqisign_verify::ec::EcCurve;
 use sqisign_verify::precomp::EXTRA_TORSION;
@@ -418,7 +418,11 @@ pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> Result<[u8; SIG_LEN], Crypto
 ///
 /// Unlike `PublicKey::from_bytes` (which only checks that the two `Fp` coordinates are `< p`),
 /// this rejects arbitrary / non-curve byte payloads stuffed into unused `TxAuth::Multisig` key
-/// slots with overwhelming probability (`~1 - 2^-259`) while accepting every genuine SQIsign key.
+/// slots with overwhelming probability (`~1 - 2^-259`) while accepting genuine SQIsign keys.
+///
+/// Runs O(1) hint-guided basis reconstruction and torsion checks **first** (rejecting crafted
+/// ordinary curves such as `Re(A^2) = 2` in constant time without ever triggering the bounded
+/// 1,024-candidate NQR search), and only checks canonical `hint_pk` once supersingularity is proven.
 pub fn validate_public_key_curve(pk_bytes: &[u8; PK_LEN]) -> Result<(), CryptoError> {
     let params = sqisign_level1_params();
     let pk =
@@ -427,12 +431,27 @@ pub fn validate_public_key_curve(pk_bytes: &[u8; PK_LEN]) -> Result<(), CryptoEr
         return Err(CryptoError::InvalidPublicKey);
     }
     let f_chall = params.challenge_bits + EXTRA_TORSION;
-    let mut curve = pk.curve.clone();
-    let (basis, expected_hint) = ec_curve_to_basis_2f_to_hint(&mut curve, f_chall, 0)
-        .ok_or(CryptoError::InvalidPublicKey)?;
-    if pk.hint_pk != expected_hint {
+    if bool::from(pk.curve.a.ct_is_zero()) {
+        return if pk.hint_pk == 0 {
+            Ok(())
+        } else {
+            Err(CryptoError::InvalidPublicKey)
+        };
+    }
+
+    // Reject `hint_p == 0` (the search-past-128 fallback) on `A != 0` so crafted ordinary curves
+    // can never trigger a candidate search loop; genuine SQIsign keys hit `hint_p == 0` with
+    // probability `< (3/4)^127` (~1.3e-16). Also check `hint_a` parity against `is_square(A)`.
+    let hint_a = (pk.hint_pk & 1) == 1;
+    let hint_p = pk.hint_pk >> 1;
+    if hint_p == 0 || hint_a != bool::from(pk.curve.a.is_square()) {
         return Err(CryptoError::InvalidPublicKey);
     }
+
+    // O(1) hint-guided basis reconstruction (no search loop) + exact independent 2^f-torsion proof.
+    let mut curve = pk.curve.clone();
+    let basis = ec_curve_to_basis_2f_from_hint(&mut curve, f_chall, pk.hint_pk)
+        .ok_or(CryptoError::InvalidPublicKey)?;
     let steps = (f_chall - 1) as usize;
     let p_half = ec_dbl_iter(&basis.p, steps, &mut curve);
     let q_half = ec_dbl_iter(&basis.q, steps, &mut curve);
@@ -440,6 +459,16 @@ pub fn validate_public_key_curve(pk_bytes: &[u8; PK_LEN]) -> Result<(), CryptoEr
         || !bool::from(q_half.is_two_torsion(&curve))
         || bool::from(p_half.ct_equal(&q_half))
     {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+
+    // Curve is now proven to have full E[2^f] torsion (genuine supersingular curve); verify
+    // `hint_pk` is canonical (finishes in a few trials on any genuine supersingular curve).
+    let mut canonical_curve = pk.curve.clone();
+    let (_canonical_basis, expected_hint) =
+        ec_curve_to_basis_2f_to_hint(&mut canonical_curve, f_chall, 0)
+            .ok_or(CryptoError::InvalidPublicKey)?;
+    if pk.hint_pk != expected_hint {
         return Err(CryptoError::InvalidPublicKey);
     }
     Ok(())
@@ -691,7 +720,9 @@ mod tests {
             Err(CryptoError::InvalidPublicKey)
         ));
 
-        // 4. Out-of-range Fp bytes and singular curves (A = ±2) must fail.
+        // 4. Out-of-range Fp bytes, singular curves (A = ±2), E0 bad hint, and crafted curves
+        //    (e.g., A^2 = 2 which triggers the 1,024-iteration NQR search if not rejected early)
+        //    must all fail cleanly and fast.
         assert!(matches!(
             validate_public_key_curve(&[0xffu8; PK_LEN]),
             Err(CryptoError::InvalidPublicKey)
@@ -702,5 +733,25 @@ mod tests {
             validate_public_key_curve(&singular_two),
             Err(CryptoError::InvalidPublicKey)
         ));
+        // E0 (A = 0): canonical hint_pk == 0 passes, non-zero hint_pk fails.
+        assert!(validate_public_key_curve(&[0u8; PK_LEN]).is_ok());
+        let mut e0_bad_hint = [0u8; PK_LEN];
+        e0_bad_hint[PK_LEN - 1] = 1;
+        assert!(matches!(
+            validate_public_key_curve(&e0_bad_hint),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+        // Crafted curve where A is a square in Fp2 with Re(A^2) == 2 (worst-case NQR search curve).
+        let a_crafted = sqisign_verify::fp::Fp2::<Level1>::from_small(2).sqrt();
+        let a_enc = a_crafted.encode();
+        for hint in [0u8, 1, 2, 3, 5] {
+            let mut crafted = [0u8; PK_LEN];
+            crafted[..a_enc.len()].copy_from_slice(&a_enc);
+            crafted[PK_LEN - 1] = hint;
+            assert!(matches!(
+                validate_public_key_curve(&crafted),
+                Err(CryptoError::InvalidPublicKey)
+            ));
+        }
     }
 }

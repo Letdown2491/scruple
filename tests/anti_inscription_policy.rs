@@ -122,6 +122,23 @@ fn fake_multisig_cosigner_inscription_blocked_in_mempool_but_consensus_compatibl
     tx.auth
         .push(TxAuth::multisig(1, pubkeys, vec![(real_idx, sig)]));
 
+    // 0. Forged signature on the same 1-of-15 fake-pubkey tx MUST fail with a signature error
+    //    (which triggers P2P ban) rather than a non-standard policy error.
+    let mut forged_tx = tx.clone();
+    if let TxAuth::Multisig { ref mut sigs, .. } = forged_tx.auth[0] {
+        sigs[0].1[0] ^= 0xff;
+    }
+    let forged_err = chain
+        .add_to_mempool(forged_tx)
+        .expect_err("forged multisig sig must fail signature verification");
+    match forged_err {
+        ChainError::InvalidTx(msg) => assert!(
+            msg.contains("SQIsign multisig verification failed"),
+            "expected signature verification failure before policy check, got: {msg}"
+        ),
+        other => panic!("expected InvalidTx(SQIsign multisig verification failed), got {other:?}"),
+    }
+
     // 1. Standard mempool admission MUST reject the fake cosigner pubkeys as non-standard.
     let err = chain
         .add_to_mempool(tx.clone())
@@ -303,4 +320,117 @@ fn standard_output_cap_blocks_excess_outputs_in_mempool_rbf_and_wallet_without_f
         .expect("consensus-valid 65-output tx in a mined block must remain accepted");
     assert!(became_tip);
     assert!(chain.get_utxo(&op2).is_none());
+}
+
+#[test]
+fn rbf_bump_64_output_tx_refuses_large_extra_input_burn_and_uses_small_utxo_when_available() {
+    let params = devnet_params();
+    let mut pow = RandomXEngine::new();
+    let mut chain = ChainState::new_in_memory(params);
+    let (mut sender, _) = Wallet::create_new();
+    let sender_addr = sender.keys[0].addr_hash().unwrap();
+
+    // Mine mature coinbases so sender can create exact-sized UTXOs.
+    for _ in 0..(params.coinbase_maturity + 3) {
+        chain.mine_one_block(sender_addr, &mut pow).unwrap();
+    }
+
+    // Split one coinbase into:
+    // - one funding UTXO sized for a 64-output batch tx (~2,510 B fee + 320,000 sent + 1,500 sub-dust)
+    // - one small extra UTXO (6,000 grains) that can fund a +1 gr/B RBF bump with < DUST_FLOOR absorbed
+    // - remaining change (~99.6 XSL)
+    let init_spendable = chain.utxos_for_addresses(&[sender_addr]);
+    let batch_utxo_amount = (MAX_STANDARD_TX_OUTPUTS as u64) * DUST_FLOOR + 4_000;
+    let small_extra_amount = 6_000;
+    let (split_tx, _) = sender
+        .build_and_sign_multi_recipient_tx(
+            &init_spendable,
+            Some(&[init_spendable[0].clone()]),
+            &[
+                (ADDR_VERSION_SQISIGN_L1, sender_addr, batch_utxo_amount),
+                (ADDR_VERSION_SQISIGN_L1, sender_addr, small_extra_amount),
+            ],
+            MIN_RELAY_FEE_PER_BYTE,
+            None,
+            |_| false,
+        )
+        .unwrap();
+    chain.add_to_mempool(split_tx).unwrap();
+    chain.mine_one_block(sender_addr, &mut pow).unwrap();
+
+    // Build a 64-output batch tx spending ONLY the exact-sized `batch_utxo_amount` UTXO (0 change).
+    let spendable = chain.utxos_for_addresses(&[sender_addr]);
+    let batch_coin = spendable
+        .iter()
+        .find(|(_, u)| u.output.amount == batch_utxo_amount)
+        .expect("batch funding UTXO")
+        .clone();
+    let small_extra_coin = spendable
+        .iter()
+        .find(|(_, u)| u.output.amount == small_extra_amount)
+        .expect("small extra UTXO")
+        .clone();
+    let huge_coin = spendable
+        .iter()
+        .find(|(_, u)| u.output.amount == scruple::params::BLOCK_REWARD)
+        .expect("1 XSL UTXO")
+        .clone();
+
+    let recipients_64: Vec<(u8, Hash32, u64)> = (0..MAX_STANDARD_TX_OUTPUTS)
+        .map(|i| {
+            let mut h = [0u8; 32];
+            h[0] = (i & 0xff) as u8;
+            h[1] = 0x55;
+            (ADDR_VERSION_SQISIGN_L1, h, DUST_FLOOR)
+        })
+        .collect();
+    let (old_tx, old_prev) = sender
+        .build_and_sign_multi_recipient_tx(
+            &spendable,
+            Some(std::slice::from_ref(&batch_coin)),
+            &recipients_64,
+            MIN_RELAY_FEE_PER_BYTE,
+            None,
+            |_| false,
+        )
+        .unwrap();
+    assert_eq!(old_tx.outputs.len(), MAX_STANDARD_TX_OUTPUTS);
+    assert_eq!(old_prev.change_amount, 0);
+    let (old_txid, _) = chain.add_to_mempool(old_tx.clone()).unwrap();
+
+    // 1. With ONLY the 1 XSL extra UTXO available, RBF bump MUST refuse rather than silently
+    //    burning ~0.9999 XSL as excess fee when MAX_STANDARD_TX_OUTPUTS blocks adding change.
+    let burn_err = sender
+        .build_fee_bump_tx(
+            &old_tx,
+            &[batch_coin.clone(), huge_coin.clone()],
+            MIN_RELAY_FEE_PER_BYTE + 1,
+            |_| false,
+        )
+        .expect_err("must refuse to silently burn 1 XSL extra input on 64-output RBF bump");
+    assert!(
+        burn_err.to_string().contains("MAX_STANDARD_TX_OUTPUTS")
+            && burn_err.to_string().contains("refusing to burn"),
+        "unexpected error: {burn_err}"
+    );
+
+    // 2. When BOTH the small 6,000-grain UTXO and the 1 XSL UTXO are available, RBF bump picks
+    //    the small UTXO first (smallest-first), absorbs < DUST_FLOOR, and succeeds in mempool.
+    let (bump, bump_prev) = sender
+        .build_fee_bump_tx(
+            &old_tx,
+            &[batch_coin, huge_coin, small_extra_coin],
+            MIN_RELAY_FEE_PER_BYTE + 1,
+            |_| false,
+        )
+        .expect("64-output RBF bump with small extra UTXO (< DUST_FLOOR absorbed) must succeed");
+    assert_eq!(bump.tx.outputs.len(), MAX_STANDARD_TX_OUTPUTS);
+    assert!(bump_prev.change_absorbed_as_fee < DUST_FLOOR);
+    assert!(bump_prev.fee < 15_000, "fee must not burn large UTXO");
+
+    let (new_txid, _, replaced) = chain
+        .add_rbf_bump(bump)
+        .expect("valid 64-output RBF bump must replace original in mempool");
+    assert_eq!(replaced, vec![old_txid]);
+    assert!(chain.mempool_contains(&new_txid));
 }
