@@ -8,6 +8,7 @@ use scruple::crypto::Hash32;
 use scruple::p2p::NodeContext;
 use scruple::pow::{RandomXMiner, RandomXMode};
 
+use crate::power::ActivityGuard;
 use crate::wallet_store::{
     resolve_unused_mining_address, rotate_mining_address_after_block, ActiveWallet,
 };
@@ -151,6 +152,10 @@ pub fn spawn_continuous_miner(
     miner_ctrl.total_hashes.store(0, Ordering::Relaxed);
 
     thread::spawn(move || {
+        // Hold macOS App Nap & idle-system-sleep inhibition for the entire
+        // lifetime of the mining worker so background mining never stalls.
+        let _activity_guard = ActivityGuard::begin_mining();
+
         let initial_payout = match prepare_mining_payout(&ctx, &active_wallet, &known_used) {
             Ok(p) => p,
             Err(e) => {
@@ -320,6 +325,10 @@ pub fn spawn_single_block_miner(
     full_mem: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        // Hold macOS App Nap & idle-system-sleep inhibition for the entire
+        // lifetime of the single-block mine.
+        let _activity_guard = ActivityGuard::begin_mining();
+
         let initial_payout = match prepare_mining_payout(&ctx, &active_wallet, &known_used) {
             Ok(p) => p,
             Err(e) => {

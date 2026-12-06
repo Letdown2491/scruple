@@ -8,6 +8,7 @@ mod fees;
 mod icons;
 mod miner;
 mod multisig;
+mod power;
 mod snapshot;
 mod theme;
 mod ui_kit;
@@ -15,8 +16,9 @@ mod views;
 mod wallet_store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +43,7 @@ use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 use byoe::ByoeWizardState;
 use miner::{spawn_continuous_miner, spawn_single_block_miner, MinerControl};
 use multisig::MultisigState;
+use power::ActivityGuard;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
 use wallet_store::{ActiveWallet, WalletFileInfo};
@@ -64,9 +67,10 @@ struct Args {
     /// Network preset (mainnet, testnet, or devnet)
     #[arg(long, default_value = "mainnet")]
     network: Network,
-    /// Node data directory (redb chainstate, peers.json, .cookie, and default wallets/ dir)
-    #[arg(long, default_value = "./data")]
-    data_dir: PathBuf,
+    /// Node data directory (redb chainstate, peers.json, .cookie, and default wallets/ dir;
+    /// defaults to the OS application data directory, e.g. ~/Library/Application Support/Scruple on macOS)
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
     /// Direct wallet file path to open/create (e.g. --wallet ./home1.json)
     #[arg(long)]
     wallet: Option<PathBuf>,
@@ -473,12 +477,15 @@ pub(crate) struct ScrupleApp {
     // Embedded full node & snapshot worker
     pub(crate) ctx: Arc<NodeContext>,
     pub(crate) network: Network,
+    pub(crate) data_dir: PathBuf,
     pub(crate) rpc_addr: String,
     pub(crate) static_info: StaticChainInfo,
     pub(crate) snapshot: Arc<Mutex<UiSnapshot>>,
     pub(crate) wallet_dirty: Arc<AtomicBool>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
+    /// Keeps macOS App Nap from throttling the embedded P2P/RPC node when backgrounded.
+    _node_activity_guard: ActivityGuard,
 
     // Multi-wallet management
     pub(crate) wallets_dir: PathBuf,
@@ -513,6 +520,7 @@ impl ScrupleApp {
     #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: Arc<NodeContext>,
+        data_dir: PathBuf,
         wallets_dir: PathBuf,
         explicit_wallet_path: Option<PathBuf>,
         initial_wallet: Option<ActiveWallet>,
@@ -561,12 +569,14 @@ impl ScrupleApp {
         Self {
             ctx,
             network,
+            data_dir,
             rpc_addr,
             static_info,
             snapshot,
             wallet_dirty,
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
+            _node_activity_guard: ActivityGuard::begin_node(),
             wallets_dir,
             explicit_wallet_path,
             wallets,
@@ -1442,16 +1452,119 @@ fn parse_tab(tab_str: &str) -> Tab {
     }
 }
 
+fn default_data_dir_from_env(
+    network: Network,
+    target_os: &str,
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    appdata: Option<&str>,
+    userprofile: Option<&str>,
+) -> PathBuf {
+    let base = match target_os {
+        "macos" => home
+            .filter(|s| !s.is_empty())
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Scruple")
+            })
+            .unwrap_or_else(|| PathBuf::from("./data")),
+        "windows" => appdata
+            .filter(|s| !s.is_empty())
+            .map(|d| PathBuf::from(d).join("Scruple"))
+            .or_else(|| {
+                userprofile.filter(|s| !s.is_empty()).map(|u| {
+                    PathBuf::from(u)
+                        .join("AppData")
+                        .join("Roaming")
+                        .join("Scruple")
+                })
+            })
+            .unwrap_or_else(|| PathBuf::from("./data")),
+        _ => xdg_data_home
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("scruple"))
+            .or_else(|| {
+                home.filter(|s| !s.is_empty()).map(|h| {
+                    PathBuf::from(h)
+                        .join(".local")
+                        .join("share")
+                        .join("scruple")
+                })
+            })
+            .unwrap_or_else(|| PathBuf::from("./data")),
+    };
+
+    match network {
+        Network::Mainnet => base,
+        Network::Testnet => base.join("testnet"),
+        Network::Devnet => base.join("devnet"),
+    }
+}
+
+fn resolve_data_dir(explicit: Option<PathBuf>, network: Network) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    let home = std::env::var("HOME").ok();
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let appdata = std::env::var("APPDATA").ok();
+    let userprofile = std::env::var("USERPROFILE").ok();
+    default_data_dir_from_env(
+        network,
+        std::env::consts::OS,
+        home.as_deref(),
+        xdg.as_deref(),
+        appdata.as_deref(),
+        userprofile.as_deref(),
+    )
+}
+
+/// Filter out legacy macOS LaunchServices `-psn_*` process-serial-number arguments
+/// so `clap` never rejects Finder launches with an unknown-flag error.
+fn filter_launch_args<I>(raw: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut iter = raw.into_iter();
+    let mut out = Vec::new();
+    if let Some(bin) = iter.next() {
+        out.push(bin);
+    }
+    for arg in iter {
+        if arg.to_str().is_some_and(|s| s.starts_with("-psn_")) {
+            continue;
+        }
+        out.push(arg);
+    }
+    out
+}
+
 fn run_gui() -> Result<(), String> {
-    let args = Args::parse();
+    let args = match Args::try_parse_from(filter_launch_args(std::env::args_os())) {
+        Ok(a) => a,
+        Err(e) => {
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                e.exit();
+            }
+            return Err(e.to_string().trim().to_string());
+        }
+    };
     let params = NetworkParams::for_network(args.network);
     check_storage_flags(args.prune, args.txindex)?;
+    let data_dir = resolve_data_dir(args.data_dir, args.network);
     let p2p_addr = resolve_p2p_addr(args.p2p, &params, args.no_listen);
     let rpc_addr = resolve_rpc_addr(args.rpc, &params);
     let wallets_dir = args
         .wallets
         .clone()
-        .unwrap_or_else(|| args.data_dir.join("wallets"));
+        .unwrap_or_else(|| data_dir.join("wallets"));
     let initial_tab = parse_tab(&args.tab);
 
     if let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() {
@@ -1508,7 +1621,7 @@ fn run_gui() -> Result<(), String> {
     let mut pow = RandomXEngine::new();
     let chain = ChainState::open_with_config(
         params,
-        &args.data_dir,
+        &data_dir,
         ChainConfig {
             prune_keep_blocks: args.prune,
             txindex: args.txindex,
@@ -1520,12 +1633,12 @@ fn run_gui() -> Result<(), String> {
         if msg.contains("Database already open") {
             format!(
                 "data directory {} is already locked by another running scruple/scruple-gui process ({msg})",
-                args.data_dir.display()
+                data_dir.display()
             )
         } else {
             format!(
                 "failed to open chain state in {}: {msg}",
-                args.data_dir.display()
+                data_dir.display()
             )
         }
     })?;
@@ -1547,7 +1660,7 @@ fn run_gui() -> Result<(), String> {
             initial_peers,
             external_addr: args.external_addr,
             dns_seeds,
-            peers_file: Some(args.data_dir.join(PEERS_FILENAME)),
+            peers_file: Some(data_dir.join(PEERS_FILENAME)),
             max_inbound: if args.no_listen {
                 Some(0)
             } else {
@@ -1561,7 +1674,7 @@ fn run_gui() -> Result<(), String> {
         ctx.shutdown();
         return Err(format!("failed to start P2P listener: {e}"));
     }
-    let cookie = match start_rpc(ctx.clone(), rpc_addr.clone(), &args.data_dir) {
+    let cookie = match start_rpc(ctx.clone(), rpc_addr.clone(), &data_dir) {
         Ok(c) => c,
         Err(e) => {
             ctx.shutdown();
@@ -1569,7 +1682,7 @@ fn run_gui() -> Result<(), String> {
         }
     };
     if let Some(extra_cookie_path) = args.rpc_cookie {
-        let default_cookie_path = args.data_dir.join(RPC_COOKIE_FILENAME);
+        let default_cookie_path = data_dir.join(RPC_COOKIE_FILENAME);
         if extra_cookie_path != default_cookie_path {
             if let Err(e) = write_cookie_file_0600(&extra_cookie_path, &cookie) {
                 ctx.shutdown();
@@ -1600,6 +1713,7 @@ fn run_gui() -> Result<(), String> {
             theme::apply_theme(&cc.egui_ctx, ThemeMode::Dark);
             Ok(Box::new(ScrupleApp::new(
                 ctx,
+                data_dir,
                 wallets_dir,
                 explicit_wallet_path,
                 initial_wallet,
@@ -1613,9 +1727,98 @@ fn run_gui() -> Result<(), String> {
     .map_err(|e| format!("GUI error: {e}"))
 }
 
+struct StartupErrorApp {
+    message: String,
+    copied: bool,
+}
+
+impl eframe::App for StartupErrorApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let p = Palette::for_mode(ThemeMode::Dark);
+        let frame = egui::Frame::new()
+            .fill(p.bg_canvas)
+            .inner_margin(Margin::symmetric(24, 20));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!("{SYMBOL} Scruple — Startup Error"))
+                    .size(18.0)
+                    .strong()
+                    .color(p.danger),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Scruple could not start. Check the details below (for example, another Scruple instance may already be using the same data directory).",
+                )
+                .color(p.text_secondary),
+            );
+            ui.add_space(12.0);
+            egui::Frame::new()
+                .fill(p.bg_inset)
+                .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.message)
+                                        .monospace()
+                                        .color(p.text_primary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let copy_label = if self.copied { "Copied!" } else { "Copy Error" };
+                if ui.button(copy_label).clicked() {
+                    ui.ctx().copy_text(self.message.clone());
+                    self.copied = true;
+                }
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
+}
+
+fn show_startup_error_window(message: &str) {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(format!("{SYMBOL} Scruple — Startup Error"))
+            .with_icon(Arc::new(icons::build_window_icon()))
+            .with_inner_size([560.0, 300.0])
+            .with_min_inner_size([420.0, 220.0]),
+        ..Default::default()
+    };
+    let msg = message.to_string();
+    let _ = eframe::run_native(
+        "scruple-gui-error",
+        options,
+        Box::new(move |cc| {
+            theme::install_modern_fonts(&cc.egui_ctx);
+            theme::apply_theme(&cc.egui_ctx, ThemeMode::Dark);
+            Ok(Box::new(StartupErrorApp {
+                message: msg,
+                copied: false,
+            }))
+        }),
+    );
+}
+
 fn main() {
     if let Err(e) = run_gui() {
         eprintln!("error: {e}");
+        // When launched from Finder / a desktop icon (no attached TTY), show a visible
+        // window instead of exiting silently. Skip in CI environments.
+        if !std::io::stderr().is_terminal() && std::env::var_os("CI").is_none() {
+            show_startup_error_window(&e);
+        }
         std::process::exit(1);
     }
 }
@@ -1655,6 +1858,7 @@ mod tests {
 
         let args = Args::try_parse_from(["scruple-gui"]).unwrap();
         assert_eq!(args.network, Network::Mainnet);
+        assert!(args.data_dir.is_none());
         assert!(args.wallet.is_none());
         assert!(args.wallets.is_none());
         assert!(args.open.is_none());
@@ -1698,6 +1902,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(args_multi.network, Network::Testnet);
+        assert_eq!(args_multi.data_dir, Some(PathBuf::from("./t1")));
         assert_eq!(args_multi.wallets, Some(PathBuf::from("./my-wallets")));
         assert_eq!(args_multi.open.as_deref(), Some("alice"));
         assert_eq!(args_multi.wallet, Some(PathBuf::from("./home1.json")));
@@ -1721,6 +1926,77 @@ mod tests {
 
         assert!(Args::try_parse_from(["scruple-gui", "--nostr-anchor", "00"]).is_err());
         assert!(Args::try_parse_from(["scruple-gui", "--genesis-time", "1800000000"]).is_err());
+
+        // Platform default data-dir resolution (Finder launches with cwd = `/` must never use `./data`)
+        assert_eq!(
+            default_data_dir_from_env(
+                Network::Mainnet,
+                "macos",
+                Some("/Users/alice"),
+                None,
+                None,
+                None
+            ),
+            PathBuf::from("/Users/alice/Library/Application Support/Scruple")
+        );
+        assert_eq!(
+            default_data_dir_from_env(
+                Network::Testnet,
+                "macos",
+                Some("/Users/alice"),
+                None,
+                None,
+                None
+            ),
+            PathBuf::from("/Users/alice/Library/Application Support/Scruple/testnet")
+        );
+        assert_eq!(
+            default_data_dir_from_env(
+                Network::Mainnet,
+                "linux",
+                Some("/home/alice"),
+                Some("/custom/xdg"),
+                None,
+                None
+            ),
+            PathBuf::from("/custom/xdg/scruple")
+        );
+        assert_eq!(
+            default_data_dir_from_env(
+                Network::Devnet,
+                "linux",
+                Some("/home/alice"),
+                Some("relative/ignored"),
+                None,
+                None
+            ),
+            PathBuf::from("/home/alice/.local/share/scruple/devnet")
+        );
+        assert_eq!(
+            default_data_dir_from_env(
+                Network::Mainnet,
+                "windows",
+                None,
+                None,
+                Some("C:\\Users\\Alice\\AppData\\Roaming"),
+                None
+            ),
+            PathBuf::from("C:\\Users\\Alice\\AppData\\Roaming").join("Scruple")
+        );
+        assert_eq!(
+            resolve_data_dir(Some(PathBuf::from("/tmp/custom")), Network::Testnet),
+            PathBuf::from("/tmp/custom")
+        );
+
+        // Legacy macOS LaunchServices `-psn_*` args are stripped before clap parsing.
+        let filtered = filter_launch_args([
+            OsString::from("scruple-gui"),
+            OsString::from("-psn_0_123456"),
+            OsString::from("--network"),
+            OsString::from("testnet"),
+        ]);
+        let parsed = Args::try_parse_from(filtered).unwrap();
+        assert_eq!(parsed.network, Network::Testnet);
     }
 
     #[test]
@@ -1790,6 +2066,7 @@ mod tests {
         };
         let mut app = ScrupleApp::new(
             ctx,
+            tmp_dir.clone(),
             tmp_dir.clone(),
             Some(tmp_wallet.clone()),
             Some(active),
@@ -1883,6 +2160,7 @@ mod tests {
         };
         let mut app = ScrupleApp::new(
             ctx,
+            tmp_dir.clone(),
             tmp_dir.clone(),
             None,
             Some(active),

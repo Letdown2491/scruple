@@ -60,8 +60,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run library unit tests
-        run: cargo test --release --lib --locked
+      - name: Run library & GUI unit tests
+        run: |
+          cargo test --release --lib --locked
+          cargo test --release -p scruple-gui --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
@@ -199,8 +201,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run library unit tests
-        run: cargo test --release --lib --locked
+      - name: Run library & GUI unit tests
+        run: |
+          cargo test --release --lib --locked
+          cargo test --release -p scruple-gui --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
@@ -269,6 +273,16 @@ jobs:
           </plist>
           EOF
 
+          # Ad-hoc sign the app bundle inside-out so Contents/_CodeSignature seals
+          # Info.plist, Resources, and both Mach-O executables.
+          codesign --force --sign - "${APP}/Contents/MacOS/scruple"
+          codesign --force --sign - "${APP}/Contents/MacOS/scruple-gui"
+          codesign --force --sign - "${APP}"
+          codesign --verify --deep --strict --verbose=2 "${APP}"
+
+          # Smoke-test launching the bundled binary from `/` (Finder's working directory)
+          (cd / && "${PWD}/${APP}/Contents/MacOS/scruple-gui" --version)
+
           ln -s /Applications staging/dmg/Applications
           hdiutil create \
             -volname "Scruple ${TAG}" \
@@ -315,8 +329,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run library unit tests
-        run: cargo test --release --lib --locked
+      - name: Run library & GUI unit tests
+        run: |
+          cargo test --release --lib --locked
+          cargo test --release -p scruple-gui --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked
@@ -388,5 +404,11 @@ jobs:
           draft: true
           prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
+          body: |
+            ### macOS Installation Note (Unsigned / Ad-Hoc Signed Build)
+            Because these releases are ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper quarantines downloaded `.dmg` files. After dragging **Scruple.app** into `/Applications`, run once in Terminal before opening:
+            ```bash
+            xattr -cr /Applications/Scruple.app
+            ```
           files: |
             release-files/*
