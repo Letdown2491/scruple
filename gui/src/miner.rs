@@ -67,7 +67,8 @@ impl MinerControl {
     }
 }
 
-/// Returns `true` if `hash` is already known used in `known_used`, live UTXOs, or mempool outputs.
+/// Returns `true` if `hash` is already known used in `known_used`, live UTXOs, persistent
+/// ever-seen confirmed outputs (`SEEN_ADDRS_TABLE`), or mempool outputs.
 pub fn is_addr_used_on_node(
     ctx: &NodeContext,
     known_used: &HashSet<Hash32>,
@@ -77,7 +78,8 @@ pub fn is_addr_used_on_node(
         return true;
     }
     let chain = ctx.chain.lock().unwrap();
-    if !chain.utxos_for_addresses(&[*hash]).is_empty() {
+    if !chain.utxos_for_addresses(&[*hash]).is_empty() || !chain.seen_addresses(&[*hash]).is_empty()
+    {
         return true;
     }
     chain

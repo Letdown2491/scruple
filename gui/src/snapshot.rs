@@ -1129,8 +1129,12 @@ pub fn spawn_snapshot_worker(
                                 }
                             }
 
-                            // Combine all observed used address hashes (UTXOs + chain history + mempool).
+                            // Combine all observed used address hashes (UTXOs + persistent ever-seen
+                            // on-chain/mempool index + scanned chain history + mempool).
                             let mut used = history_state.used_in_history.clone();
+                            for h in c.seen_addresses(&addrs) {
+                                used.insert(h);
+                            }
                             for u in &next_snap.utxos {
                                 used.insert(u.utxo.output.addr_hash);
                             }

@@ -877,18 +877,19 @@ impl ScrupleApp {
                 return;
             };
             match wallet_store::rescan_wallet_local(&self.ctx, &mut aw.wallet, DEFAULT_GAP_LIMIT) {
-                Ok(summary) => aw.save_locked().map(|()| summary),
+                Ok(outcome) => aw.save_locked().map(|()| outcome),
                 Err(e) => Err(e),
             }
         };
         match res {
-            Ok(summary) => {
+            Ok(outcome) => {
                 self.mark_wallet_dirty();
                 self.set_ok(format!(
-                    "Rescan done: +{} derived keys, {} UTXOs, {} total.",
-                    summary.derived_keys,
-                    summary.matched_utxos,
-                    fmt_xsl_sym(summary.total_balance)
+                    "Rescan done: +{} derived keys, {} UTXOs, {} total{}.",
+                    outcome.summary.derived_keys,
+                    outcome.summary.matched_utxos,
+                    fmt_xsl_sym(outcome.summary.total_balance),
+                    outcome.sync_suffix()
                 ));
             }
             Err(e) => self.set_err(e),
@@ -912,6 +913,7 @@ impl ScrupleApp {
                                 known_used.contains(hash)
                                     || mp_hashes.contains(hash)
                                     || !chain.utxos_for_addresses(&[*hash]).is_empty()
+                                    || !chain.seen_addresses(&[*hash]).is_empty()
                             })
                             .map_err(|e| e.to_string());
                         drop(chain);
@@ -1116,6 +1118,7 @@ impl ScrupleApp {
                                     known_used.contains(hash)
                                         || mp_hashes.contains(hash)
                                         || !chain.utxos_for_addresses(&[*hash]).is_empty()
+                                        || !chain.seen_addresses(&[*hash]).is_empty()
                                 },
                             )
                             .map_err(|e| format!("Build failed: {e}"));
@@ -1493,9 +1496,8 @@ fn default_data_dir_from_env(
             })
             .unwrap_or_else(|| PathBuf::from("./data")),
         _ => xdg_data_home
-            .filter(|s| !s.is_empty())
+            .filter(|s| s.starts_with('/'))
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
             .map(|p| p.join("scruple"))
             .or_else(|| {
                 home.filter(|s| !s.is_empty()).map(|h| {
@@ -1515,6 +1517,43 @@ fn default_data_dir_from_env(
     }
 }
 
+fn dir_has_existing_scruple_data(dir: &Path) -> bool {
+    dir.join("wallets").is_dir() || dir.join("chain.redb").is_file()
+}
+
+fn legacy_cwd_data_dir(cwd: &Path, network: Network) -> PathBuf {
+    let base = cwd.join("data");
+    match network {
+        Network::Mainnet => base,
+        Network::Testnet => base.join("testnet"),
+        Network::Devnet => base.join("devnet"),
+    }
+}
+
+fn choose_data_dir(
+    explicit: Option<PathBuf>,
+    os_default: PathBuf,
+    cwd: Option<&Path>,
+    network: Network,
+) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir;
+    }
+    // Preserve seamless upgrades from v0.0.1/v0.0.2 where the default data directory was `./data`:
+    // if the new OS application data directory has no `wallets/` yet and a legacy `./data` in the
+    // current working directory already contains `wallets/` or `chain.redb`, continue using it.
+    // macOS Finder launches (`cwd = /`) have no `/data` and therefore always use `os_default`.
+    if !os_default.join("wallets").is_dir() {
+        if let Some(cwd) = cwd {
+            let legacy = legacy_cwd_data_dir(cwd, network);
+            if legacy != os_default && dir_has_existing_scruple_data(&legacy) {
+                return legacy;
+            }
+        }
+    }
+    os_default
+}
+
 fn resolve_data_dir(explicit: Option<PathBuf>, network: Network) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
@@ -1523,14 +1562,16 @@ fn resolve_data_dir(explicit: Option<PathBuf>, network: Network) -> PathBuf {
     let xdg = std::env::var("XDG_DATA_HOME").ok();
     let appdata = std::env::var("APPDATA").ok();
     let userprofile = std::env::var("USERPROFILE").ok();
-    default_data_dir_from_env(
+    let os_default = default_data_dir_from_env(
         network,
         std::env::consts::OS,
         home.as_deref(),
         xdg.as_deref(),
         appdata.as_deref(),
         userprofile.as_deref(),
-    )
+    );
+    let cwd = std::env::current_dir().ok();
+    choose_data_dir(None, os_default, cwd.as_deref(), network)
 }
 
 /// Filter out legacy macOS LaunchServices `-psn_*` process-serial-number arguments
@@ -1947,7 +1988,10 @@ mod tests {
                 None,
                 None
             ),
-            PathBuf::from("/Users/alice/Library/Application Support/Scruple")
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("Scruple")
         );
         assert_eq!(
             default_data_dir_from_env(
@@ -1958,7 +2002,11 @@ mod tests {
                 None,
                 None
             ),
-            PathBuf::from("/Users/alice/Library/Application Support/Scruple/testnet")
+            PathBuf::from("/Users/alice")
+                .join("Library")
+                .join("Application Support")
+                .join("Scruple")
+                .join("testnet")
         );
         assert_eq!(
             default_data_dir_from_env(
@@ -1969,7 +2017,7 @@ mod tests {
                 None,
                 None
             ),
-            PathBuf::from("/custom/xdg/scruple")
+            PathBuf::from("/custom/xdg").join("scruple")
         );
         assert_eq!(
             default_data_dir_from_env(
@@ -1980,7 +2028,11 @@ mod tests {
                 None,
                 None
             ),
-            PathBuf::from("/home/alice/.local/share/scruple/devnet")
+            PathBuf::from("/home/alice")
+                .join(".local")
+                .join("share")
+                .join("scruple")
+                .join("devnet")
         );
         assert_eq!(
             default_data_dir_from_env(
@@ -1997,6 +2049,39 @@ mod tests {
             resolve_data_dir(Some(PathBuf::from("/tmp/custom")), Network::Testnet),
             PathBuf::from("/tmp/custom")
         );
+
+        // Legacy `./data` fallback for upgrading v0.0.1/v0.0.2 users:
+        // - Fresh install (no `./data`) uses `os_default`.
+        // - Existing `./data/wallets` with empty `os_default` keeps using `./data`.
+        // - Once `os_default/wallets` exists, `os_default` takes precedence.
+        let tmp_root = std::env::temp_dir().join(format!(
+            "scruple-gui-datadir-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let fake_cwd = tmp_root.join("cwd");
+        let fake_os = tmp_root.join("os_default");
+        std::fs::create_dir_all(&fake_cwd).unwrap();
+        std::fs::create_dir_all(&fake_os).unwrap();
+        assert_eq!(
+            choose_data_dir(None, fake_os.clone(), Some(&fake_cwd), Network::Mainnet),
+            fake_os
+        );
+        std::fs::create_dir_all(fake_cwd.join("data").join("wallets")).unwrap();
+        assert_eq!(
+            choose_data_dir(None, fake_os.clone(), Some(&fake_cwd), Network::Mainnet),
+            fake_cwd.join("data")
+        );
+        assert_eq!(
+            choose_data_dir(None, fake_os.clone(), Some(&fake_cwd), Network::Testnet),
+            fake_os
+        );
+        std::fs::create_dir_all(fake_os.join("wallets")).unwrap();
+        assert_eq!(
+            choose_data_dir(None, fake_os.clone(), Some(&fake_cwd), Network::Mainnet),
+            fake_os
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
 
         // Legacy macOS LaunchServices `-psn_*` args are stripped before clap parsing.
         let filtered = filter_launch_args([
