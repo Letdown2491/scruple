@@ -98,3 +98,26 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check --hide-inclusion-graph
+
+  macos:
+    name: macOS Check, Clippy & GUI Tests
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy on macOS (deny all warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run library & GUI unit tests on macOS
+        run: |
+          cargo test --release --lib --locked
+          cargo test --release -p scruple-gui --locked

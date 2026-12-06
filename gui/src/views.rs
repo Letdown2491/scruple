@@ -4230,6 +4230,13 @@ impl ScrupleApp {
                         egui::Grid::new("node_chain_stats_grid")
                             .spacing([18.0, 8.0])
                             .show(ui, |ui| {
+                                ui.label(RichText::new("Data Directory").color(p.text_muted));
+                                ui.label(
+                                    RichText::new(self.data_dir.display().to_string())
+                                        .font(FontId::new(12.0, FontFamily::Monospace)),
+                                );
+                                ui.end_row();
+
                                 ui.label(RichText::new("P2P / RPC").color(p.text_muted));
                                 ui.label(
                                     RichText::new(format!(

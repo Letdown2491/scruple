@@ -113,6 +113,13 @@ Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scrupl
 
 `scruple-gui` embeds the full validating node in-process (`P2P`, cookie-auth `JSON-RPC`, `redb`, optional `--prune` / `--txindex` / `--rpc-cookie`) and provides eight Sparrow-grade tabs: **Overview & Miner** (live RandomX solo miner with per-block rotating payout address), **Activity** (chain-synced tx history + full Tx Detail modal), **Addresses** (even receive / odd change separation + inline labels), **Coins** (UTXO freeze/unfreeze, labels, multi-select Coin Control), **Send** (live mempool fee presets, `Send Max`, exact `TxBuildPreview`, two-step confirmation), **Receive** (fresh unused even address + QR code), **Multisig / Cosign** (`xsl2:` vault derivation & `PartialTx` sign/merge/finalize/broadcast), and **Node & Peers** (genesis info, recent blocks, mempool, active peers, ban list).
 
+When `--data-dir` is omitted, `scruple-gui` stores its chainstate, `.cookie`, and default `wallets/` directory in the OS application data directory (`~/Library/Application Support/Scruple` on macOS, `$XDG_DATA_HOME/scruple` or `~/.local/share/scruple` on Linux, `%APPDATA%\Scruple` on Windows; non-mainnet networks append `/testnet` or `/devnet`).
+
+> **macOS Prebuilt `.dmg` Note:** Prebuilt macOS releases are ad-hoc signed without an Apple Developer ID certificate, so Gatekeeper quarantines downloads from the browser. After dragging `Scruple.app` into `/Applications`, strip the quarantine attribute once before opening:
+> ```bash
+> xattr -cr /Applications/Scruple.app
+> ```
+
 ---
 
 ## Public Testnet, VPS Seed & Home-LAN Cluster
