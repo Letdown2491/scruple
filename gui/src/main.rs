@@ -13,6 +13,7 @@ mod snapshot;
 mod theme;
 mod ui_kit;
 mod views;
+mod visualizer;
 mod wallet_store;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -291,6 +292,7 @@ pub(crate) enum Tab {
     Send,
     Receive,
     Multisig,
+    Visualizer,
     Node,
 }
 
@@ -482,6 +484,7 @@ pub(crate) struct ScrupleApp {
     pub(crate) static_info: StaticChainInfo,
     pub(crate) snapshot: Arc<Mutex<UiSnapshot>>,
     pub(crate) wallet_dirty: Arc<AtomicBool>,
+    pub(crate) visualizer_active: Arc<AtomicBool>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
     /// Keeps macOS App Nap from throttling the embedded P2P/RPC node when backgrounded.
@@ -545,12 +548,14 @@ impl ScrupleApp {
             ..UiSnapshot::default()
         }));
         let wallet_dirty = Arc::new(AtomicBool::new(true));
+        let visualizer_active = Arc::new(AtomicBool::new(initial_tab == Tab::Visualizer));
         let snapshot_stop = Arc::new(AtomicBool::new(false));
         let snapshot_handle = spawn_snapshot_worker(
             Arc::clone(&ctx),
             Arc::clone(&active_wallet),
             Arc::clone(&snapshot),
             Arc::clone(&wallet_dirty),
+            Arc::clone(&visualizer_active),
             Arc::clone(&snapshot_stop),
         );
         let max_threads = thread::available_parallelism()
@@ -574,6 +579,7 @@ impl ScrupleApp {
             static_info,
             snapshot,
             wallet_dirty,
+            visualizer_active,
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
             _node_activity_guard: ActivityGuard::begin_node(),
@@ -1346,6 +1352,8 @@ impl eframe::App for ScrupleApp {
 
         // Left navigation & wallet rail
         self.render_sidebar(ui, &snap, &palette);
+        self.visualizer_active
+            .store(self.tab == Tab::Visualizer, Ordering::Release);
 
         // Main content canvas with generous margins
         let central_frame = egui::Frame::new()
@@ -1364,6 +1372,7 @@ impl eframe::App for ScrupleApp {
                     Tab::Send => self.tab_send(ui, &snap, &palette),
                     Tab::Receive => self.tab_receive(ui, &snap, &palette),
                     Tab::Multisig => self.tab_multisig(ui, &palette),
+                    Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
                     Tab::Node => self.tab_node(ui, &snap, &palette),
                 }
             });
@@ -1447,6 +1456,7 @@ fn parse_tab(tab_str: &str) -> Tab {
         "send" => Tab::Send,
         "receive" => Tab::Receive,
         "multisig" | "cosign" => Tab::Multisig,
+        "visualizer" | "charts" | "richlist" => Tab::Visualizer,
         "node" | "blocks" | "peers" => Tab::Node,
         _ => Tab::Overview,
     }
@@ -2200,5 +2210,14 @@ mod tests {
             format_output_addr(dummy.addr_version, &dummy.addr_hash),
             format!("xsl2:{}", "11".repeat(32))
         );
+    }
+
+    #[test]
+    fn parse_tab_handles_visualizer_aliases() {
+        assert_eq!(parse_tab("visualizer"), Tab::Visualizer);
+        assert_eq!(parse_tab("  VISUALIZER "), Tab::Visualizer);
+        assert_eq!(parse_tab("charts"), Tab::Visualizer);
+        assert_eq!(parse_tab("richlist"), Tab::Visualizer);
+        assert_eq!(parse_tab("unknown-tab"), Tab::Overview);
     }
 }

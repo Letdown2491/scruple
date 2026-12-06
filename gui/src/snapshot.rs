@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -19,6 +19,23 @@ use crate::wallet_store::ActiveWallet;
 
 pub const HISTORY_SCAN_BATCH_BLOCKS: u64 = 64;
 pub const MAX_UI_HISTORY_ROWS: usize = 500;
+pub const RICH_LIST_LIMIT: usize = 20;
+const UTXO_ANALYTICS_MIN_INTERVAL: Duration = Duration::from_secs(30);
+const IBD_BLOCK_ANALYTICS_MIN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Expected number of RandomX hashes required on average to meet `target_bits`,
+/// computed via `scruple::pow::work_from_bits`.
+pub(crate) fn target_expected_hashes(target_bits: u32) -> f64 {
+    let Ok(work) = scruple::pow::work_from_bits(target_bits) else {
+        return 0.0;
+    };
+    let two64 = 2.0_f64.powi(64);
+    let mut acc = 0.0_f64;
+    for &limb in work.0.iter().rev() {
+        acc = acc * two64 + (limb as f64);
+    }
+    acc
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryKind {
@@ -74,6 +91,240 @@ pub struct ChainTxHistoryRow {
     pub raw_hex: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichListEntry {
+    pub address: String,
+    pub balance: u64,
+    pub utxo_count: usize,
+    pub coinbase_utxo_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockAnalyticsPoint {
+    pub height: u64,
+    pub timestamp: u64,
+    pub interval_secs: Option<u64>,
+    pub target_bits: u32,
+    pub expected_hashes: f64,
+    pub implied_hashrate: f64,
+    pub tx_count: usize,
+    pub bytes: usize,
+    pub miner_address: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MinerDominanceEntry {
+    pub address: String,
+    pub blocks_won: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChainAnalytics {
+    pub total_supply_grains: u64,
+    pub unique_funded_addresses: usize,
+    pub single_coin_addresses: usize,
+    pub non_top5_solo_addresses: usize,
+    pub non_top5_solo_grains: u64,
+    pub utxo_scan_deferred: bool,
+    pub rich_list: Vec<RichListEntry>,
+    pub block_series: Vec<BlockAnalyticsPoint>,
+    pub recent_dominance: Vec<MinerDominanceEntry>,
+    pub dominance_window: usize,
+    pub unique_recent_miners: usize,
+    pub avg_block_interval_secs: f64,
+    pub current_implied_hashrate: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UtxoAnalyticsSummary {
+    pub total_supply_grains: u64,
+    pub unique_funded_addresses: usize,
+    pub single_coin_addresses: usize,
+    pub non_top5_solo_addresses: usize,
+    pub non_top5_solo_grains: u64,
+    pub rich_list: Vec<RichListEntry>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BlockAnalyticsSummary {
+    pub block_series: Vec<BlockAnalyticsPoint>,
+    pub recent_dominance: Vec<MinerDominanceEntry>,
+    pub dominance_window: usize,
+    pub unique_recent_miners: usize,
+    pub avg_block_interval_secs: f64,
+    pub current_implied_hashrate: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AddrUtxoAgg {
+    balance: u64,
+    utxo_count: usize,
+    coinbase_utxo_count: usize,
+}
+
+fn is_single_coinbase_solo(agg: AddrUtxoAgg) -> bool {
+    agg.utxo_count == 1 && agg.coinbase_utxo_count == 1
+}
+
+fn cmp_rich_candidate(
+    a: &((u8, Hash32), AddrUtxoAgg),
+    b: &((u8, Hash32), AddrUtxoAgg),
+) -> std::cmp::Ordering {
+    b.1.balance
+        .cmp(&a.1.balance)
+        .then_with(|| b.1.utxo_count.cmp(&a.1.utxo_count))
+        .then_with(|| b.1.coinbase_utxo_count.cmp(&a.1.coinbase_utxo_count))
+        .then_with(|| a.0.cmp(&b.0))
+}
+
+pub(crate) fn compute_utxo_analytics<I>(utxos: I) -> UtxoAnalyticsSummary
+where
+    I: IntoIterator<Item = Utxo>,
+{
+    let mut addr_totals: HashMap<(u8, Hash32), AddrUtxoAgg> = HashMap::new();
+    let mut total_supply_grains: u64 = 0;
+    for u in utxos {
+        total_supply_grains = total_supply_grains.saturating_add(u.output.amount);
+        let entry = addr_totals
+            .entry((u.output.addr_version, u.output.addr_hash))
+            .or_default();
+        entry.balance = entry.balance.saturating_add(u.output.amount);
+        entry.utxo_count += 1;
+        if u.is_coinbase {
+            entry.coinbase_utxo_count += 1;
+        }
+    }
+
+    let unique_funded_addresses = addr_totals.len();
+    let mut single_coin_addresses = 0usize;
+    let mut candidates: Vec<((u8, Hash32), AddrUtxoAgg)> = Vec::with_capacity(addr_totals.len());
+    for (k, agg) in addr_totals {
+        if is_single_coinbase_solo(agg) {
+            single_coin_addresses += 1;
+        }
+        candidates.push((k, agg));
+    }
+
+    let top_len = candidates.len().min(RICH_LIST_LIMIT);
+    if candidates.len() > RICH_LIST_LIMIT {
+        candidates.select_nth_unstable_by(RICH_LIST_LIMIT - 1, cmp_rich_candidate);
+    }
+    candidates[..top_len].sort_unstable_by(cmp_rich_candidate);
+
+    let top5_end = top_len.min(5);
+    let mut non_top5_solo_addresses = 0usize;
+    let mut non_top5_solo_grains = 0u64;
+    for &(_, agg) in &candidates[top5_end..] {
+        if is_single_coinbase_solo(agg) {
+            non_top5_solo_addresses += 1;
+            non_top5_solo_grains = non_top5_solo_grains.saturating_add(agg.balance);
+        }
+    }
+
+    let rich_list = candidates[..top_len]
+        .iter()
+        .map(|&((ver, hash), agg)| RichListEntry {
+            address: format_address(ver, &hash),
+            balance: agg.balance,
+            utxo_count: agg.utxo_count,
+            coinbase_utxo_count: agg.coinbase_utxo_count,
+        })
+        .collect();
+
+    UtxoAnalyticsSummary {
+        total_supply_grains,
+        unique_funded_addresses,
+        single_coin_addresses,
+        non_top5_solo_addresses,
+        non_top5_solo_grains,
+        rich_list,
+    }
+}
+
+/// Compute 100-block miner dominance and the 60-block cadence/hashrate series.
+/// `raw_recent` must be ordered newest -> oldest (`<= 100` blocks), and `newest_60_bytes`
+/// contains precomputed serialized byte lengths indexed parallel to `raw_recent[..min(60)]`.
+pub(crate) fn compute_block_analytics(
+    raw_recent: &[(u64, Block)],
+    newest_60_bytes: &[usize],
+    target_block_time_secs: u64,
+    next_target_bits: u32,
+) -> BlockAnalyticsSummary {
+    let target_secs = target_block_time_secs.max(1) as f64;
+    let chart_count = raw_recent.len().min(60);
+    let mut dominance_counts: HashMap<String, usize> = HashMap::new();
+    let mut block_series: Vec<BlockAnalyticsPoint> = Vec::with_capacity(chart_count);
+    let mut prev_ts: Option<u64> = None;
+
+    for orig_idx in (0..raw_recent.len()).rev() {
+        let (h, b) = &raw_recent[orig_idx];
+        let miner_address = b
+            .transactions
+            .first()
+            .and_then(|tx| tx.outputs.first())
+            .map(|o| format_address(o.addr_version, &o.addr_hash))
+            .unwrap_or_else(|| "unknown".into());
+        if *h > 0 {
+            *dominance_counts.entry(miner_address.clone()).or_insert(0) += 1;
+        }
+        let interval_secs = prev_ts.map(|pts| b.header.timestamp.saturating_sub(pts));
+        prev_ts = Some(b.header.timestamp);
+
+        if orig_idx < 60 {
+            let expected_hashes = target_expected_hashes(b.header.target_bits);
+            let implied_hashrate = expected_hashes / target_secs;
+            let bytes = newest_60_bytes.get(orig_idx).copied().unwrap_or(0);
+            block_series.push(BlockAnalyticsPoint {
+                height: *h,
+                timestamp: b.header.timestamp,
+                interval_secs,
+                target_bits: b.header.target_bits,
+                expected_hashes,
+                implied_hashrate,
+                tx_count: b.transactions.len(),
+                bytes,
+                miner_address,
+            });
+        }
+    }
+
+    let unique_recent_miners = dominance_counts.len();
+    let dominance_window = raw_recent.iter().filter(|(h, _)| *h > 0).count();
+    let mut dom_vec: Vec<MinerDominanceEntry> = dominance_counts
+        .into_iter()
+        .map(|(address, blocks_won)| MinerDominanceEntry {
+            address,
+            blocks_won,
+        })
+        .collect();
+    dom_vec.sort_by(|a, b| {
+        b.blocks_won
+            .cmp(&a.blocks_won)
+            .then_with(|| a.address.cmp(&b.address))
+    });
+    dom_vec.truncate(8);
+
+    let (sum_iv, cnt_iv) = block_series
+        .iter()
+        .filter_map(|p| p.interval_secs)
+        .fold((0u64, 0usize), |(s, c), iv| (s.saturating_add(iv), c + 1));
+    let avg_block_interval_secs = if cnt_iv == 0 {
+        target_secs
+    } else {
+        sum_iv as f64 / cnt_iv as f64
+    };
+    let current_implied_hashrate = target_expected_hashes(next_target_bits) / target_secs;
+
+    BlockAnalyticsSummary {
+        block_series,
+        recent_dominance: dom_vec,
+        dominance_window,
+        unique_recent_miners,
+        avg_block_interval_secs,
+        current_implied_hashrate,
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct UiSnapshot {
     pub height: u64,
@@ -107,6 +358,7 @@ pub struct UiSnapshot {
     pub known_peers: Vec<String>,
     pub ban_list: Vec<BanInfo>,
     pub dandelion_stem_len: usize,
+    pub analytics: Arc<ChainAnalytics>,
 }
 
 /// Summary of live mempool transactions touching the active wallet.
@@ -545,10 +797,14 @@ pub fn spawn_snapshot_worker(
     active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
     snapshot: Arc<Mutex<UiSnapshot>>,
     wallet_dirty: Arc<AtomicBool>,
+    visualizer_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut last_tip: Option<Hash32> = None;
+        let mut last_block_analytics_tip: Option<Hash32> = None;
+        let mut last_block_analytics_at: Option<Instant> = None;
+        let mut last_utxo_scan: Option<(Hash32, Instant)> = None;
         let mut last_mempool_key: Option<(usize, usize, u64, Hash32)> = None;
         let mut last_wallet_tip: Option<Hash32> = None;
         let mut last_wallet_mempool_key: Option<(usize, usize, u64, Hash32)> = None;
@@ -561,6 +817,7 @@ pub fn spawn_snapshot_worker(
             let known_peers = ctx.peer_list();
             let ban_list = ctx.ban_list();
             let dandelion_stem_len = ctx.dandelion_stem_pool_len();
+            let vis_open_start = visualizer_active.load(Ordering::Acquire);
 
             // Lock ordering: acquire & release `active_wallet` BEFORE touching `ctx.chain` or `snapshot`.
             let wallet_query = {
@@ -580,6 +837,14 @@ pub fn spawn_snapshot_worker(
             let has_wallet = wallet_query.is_some();
             let mut updated_chain = false;
             let mut history_more_batches = false;
+            let mut did_tip_change = false;
+            let mut tip_for_snapshot: Option<Hash32> = None;
+            let mut did_block_analytics = false;
+            let mut target_block_time_secs = 300u64;
+            let mut in_ibd = false;
+            let mut fetched_blocks: Option<Vec<(u64, Block)>> = None;
+            let mut fetched_utxos: Option<HashMap<OutPoint, Utxo>> = None;
+
             let mut next_snap = snapshot.lock().unwrap().clone();
             next_snap.effective_listen_addr = effective_listen_addr;
             next_snap.peer_infos = peer_infos;
@@ -592,12 +857,15 @@ pub fn spawn_snapshot_worker(
                     updated_chain = true;
                     let tip = c.tip_hash();
                     let height = c.height();
+                    let header_height = c.header_height();
                     let mempool_len = c.mempool_len();
                     let mempool_bytes = c.mempool_bytes();
+                    target_block_time_secs = c.params.target_block_time_secs;
+                    in_ibd = height < header_height;
 
                     next_snap.chain_busy = false;
                     next_snap.height = height;
-                    next_snap.header_height = c.header_height();
+                    next_snap.header_height = header_height;
                     next_snap.mempool_len = mempool_len;
                     next_snap.mempool_bytes = mempool_bytes;
                     next_snap.utxo_count = c.utxo_count();
@@ -605,21 +873,38 @@ pub fn spawn_snapshot_worker(
                     next_snap.pruned_below = c.pruned_below_height();
                     next_snap.txindex = c.txindex_enabled();
 
-                    if last_tip != Some(tip) {
-                        next_snap.tip_hash = hex::encode(tip);
-                        next_snap.recent_blocks = c
-                            .recent_blocks(30)
-                            .into_iter()
-                            .map(|(h, b)| {
-                                (
-                                    h,
-                                    hex::encode(b.header.block_hash()),
-                                    b.transactions.len(),
-                                    b.to_bytes().len(),
-                                    b.header.timestamp,
-                                )
-                            })
-                            .collect();
+                    let vis_open = visualizer_active.load(Ordering::Acquire);
+                    let now = Instant::now();
+                    did_tip_change = last_tip != Some(tip);
+                    did_block_analytics = vis_open
+                        && last_block_analytics_tip != Some(tip)
+                        && (!in_ibd
+                            || last_block_analytics_at
+                                .is_none_or(|t| t.elapsed() >= IBD_BLOCK_ANALYTICS_MIN_INTERVAL));
+                    let need_utxo_analytics = vis_open
+                        && !in_ibd
+                        && match last_utxo_scan {
+                            None => true,
+                            Some((t, at)) => {
+                                t != tip && at.elapsed() >= UTXO_ANALYTICS_MIN_INTERVAL
+                            }
+                        };
+
+                    if did_block_analytics {
+                        fetched_blocks = Some(c.recent_blocks(100));
+                        last_block_analytics_tip = Some(tip);
+                        last_block_analytics_at = Some(now);
+                    } else if did_tip_change {
+                        fetched_blocks = Some(c.recent_blocks(30));
+                    }
+
+                    if need_utxo_analytics {
+                        fetched_utxos = Some(c.utxos());
+                        last_utxo_scan = Some((tip, now));
+                    }
+
+                    if did_tip_change {
+                        tip_for_snapshot = Some(tip);
                         last_tip = Some(tip);
                     }
 
@@ -891,6 +1176,87 @@ pub fn spawn_snapshot_worker(
                 }
             }
 
+            if let Some(tip) = tip_for_snapshot {
+                next_snap.tip_hash = hex::encode(tip);
+            }
+
+            // Compute heavy serialization and ChainAnalytics strictly outside `ctx.chain` lock.
+            let mut newest_60_bytes: Vec<usize> = Vec::new();
+            if let Some(ref raw_recent) = fetched_blocks {
+                let bytes_count = raw_recent
+                    .len()
+                    .min(if did_block_analytics { 60 } else { 30 });
+                newest_60_bytes.reserve(bytes_count);
+                for (idx, (h, b)) in raw_recent.iter().take(bytes_count).enumerate() {
+                    let len = if !did_tip_change
+                        && idx < 30
+                        && next_snap.recent_blocks.get(idx).is_some_and(|r| r.0 == *h)
+                    {
+                        next_snap.recent_blocks[idx].3
+                    } else {
+                        b.to_bytes().len()
+                    };
+                    newest_60_bytes.push(len);
+                }
+                if did_tip_change {
+                    next_snap.recent_blocks = raw_recent
+                        .iter()
+                        .zip(newest_60_bytes.iter())
+                        .take(30)
+                        .map(|((h, b), &len)| {
+                            (
+                                *h,
+                                hex::encode(b.header.block_hash()),
+                                b.transactions.len(),
+                                len,
+                                b.header.timestamp,
+                            )
+                        })
+                        .collect();
+                }
+            }
+
+            let vis_open_now = visualizer_active.load(Ordering::Acquire);
+            if updated_chain
+                && (did_block_analytics
+                    || fetched_utxos.is_some()
+                    || (vis_open_now && next_snap.analytics.utxo_scan_deferred != in_ibd))
+            {
+                let mut analytics = (*next_snap.analytics).clone();
+                if did_block_analytics {
+                    if let Some(ref raw_recent) = fetched_blocks {
+                        let summary = compute_block_analytics(
+                            raw_recent,
+                            &newest_60_bytes,
+                            target_block_time_secs,
+                            next_snap.target_bits,
+                        );
+                        analytics.block_series = summary.block_series;
+                        analytics.recent_dominance = summary.recent_dominance;
+                        analytics.dominance_window = summary.dominance_window;
+                        analytics.unique_recent_miners = summary.unique_recent_miners;
+                        analytics.avg_block_interval_secs = summary.avg_block_interval_secs;
+                        analytics.current_implied_hashrate = summary.current_implied_hashrate;
+                    }
+                }
+                if let Some(raw_utxos) = fetched_utxos {
+                    let summary = compute_utxo_analytics(raw_utxos.into_values());
+                    analytics.total_supply_grains = summary.total_supply_grains;
+                    analytics.unique_funded_addresses = summary.unique_funded_addresses;
+                    analytics.single_coin_addresses = summary.single_coin_addresses;
+                    analytics.non_top5_solo_addresses = summary.non_top5_solo_addresses;
+                    analytics.non_top5_solo_grains = summary.non_top5_solo_grains;
+                    analytics.rich_list = summary.rich_list;
+                }
+                analytics.utxo_scan_deferred = in_ibd;
+                if !did_block_analytics && target_block_time_secs > 0 {
+                    analytics.current_implied_hashrate =
+                        target_expected_hashes(next_snap.target_bits)
+                            / (target_block_time_secs.max(1) as f64);
+                }
+                next_snap.analytics = Arc::new(analytics);
+            }
+
             if !updated_chain && !has_wallet {
                 next_snap.wallet_path = None;
                 next_snap.wallet_balance = None;
@@ -914,7 +1280,10 @@ pub fn spawn_snapshot_worker(
                 thread::sleep(Duration::from_millis(5));
             } else {
                 for _ in 0..5 {
-                    if stop.load(Ordering::Relaxed) || wallet_dirty.load(Ordering::Acquire) {
+                    if stop.load(Ordering::Relaxed)
+                        || wallet_dirty.load(Ordering::Acquire)
+                        || (!vis_open_start && visualizer_active.load(Ordering::Acquire))
+                    {
                         break;
                     }
                     thread::sleep(Duration::from_millis(100));
@@ -1186,5 +1555,148 @@ mod tests {
         assert_eq!(merged_sent.timestamp, 1_796_257_000);
         assert!(merged_sent.in_mempool);
         assert_eq!(merged_sent.net_amount, -((send_amount + fee) as i64));
+    }
+
+    #[test]
+    fn target_expected_hashes_matches_work_from_bits_and_rejects_invalid() {
+        for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
+            let params = NetworkParams::for_network(net);
+            for bits in [
+                params.initial_target_bits,
+                params.max_target_bits,
+                0x0101_0000,
+            ] {
+                let got = target_expected_hashes(bits);
+                let work = scruple::pow::work_from_bits(bits).unwrap();
+                let two64 = 2.0_f64.powi(64);
+                let expected = work
+                    .0
+                    .iter()
+                    .rev()
+                    .fold(0.0_f64, |acc, &limb| acc * two64 + (limb as f64));
+                assert_eq!(got, expected, "mismatch for bits 0x{bits:08x}");
+            }
+        }
+        assert_eq!(target_expected_hashes(0x1d80_ffff), 0.0);
+        assert_eq!(target_expected_hashes(0x1d00_0000), 0.0);
+        assert_eq!(target_expected_hashes(0x0001_0000), 0.0);
+        assert_eq!(target_expected_hashes(0x2101_0000), 0.0);
+    }
+
+    #[test]
+    fn utxo_analytics_top20_tie_breaking_and_coinbase_solo_bucket_are_exact() {
+        let mut forward = Vec::new();
+        // 5 equal-balance 1-XSL + fees coinbase solo miners (Top 5!)
+        for id in 1u8..=5 {
+            forward.push(Utxo {
+                txid: [id; 32],
+                output: Output::new_v1([id; 32], BLOCK_REWARD + 5_000),
+                is_coinbase: true,
+            });
+        }
+        // Address 0x10: non-coinbase 2-UTXO wallet summing to 1.0 XSL (not a solo miner)
+        forward.push(Utxo {
+            txid: [0x10; 32],
+            output: Output::new_v1([0x10; 32], BLOCK_REWARD / 2),
+            is_coinbase: false,
+        });
+        forward.push(Utxo {
+            txid: [0x11; 32],
+            output: Output::new_v1([0x10; 32], BLOCK_REWARD / 2),
+            is_coinbase: false,
+        });
+        // 25 more non-top5 solo coinbase miners at exact 1.0 XSL + 1_000 grains (total 31 addrs > 20)
+        for id in 0x20u8..0x39 {
+            forward.push(Utxo {
+                txid: [id; 32],
+                output: Output::new_v1([id; 32], BLOCK_REWARD + 1_000),
+                is_coinbase: true,
+            });
+        }
+
+        let summary_fwd = compute_utxo_analytics(forward.clone());
+        let mut reversed = forward;
+        reversed.reverse();
+        let summary_rev = compute_utxo_analytics(reversed);
+
+        assert_eq!(summary_fwd.rich_list.len(), RICH_LIST_LIMIT);
+        assert_eq!(summary_fwd.rich_list, summary_rev.rich_list);
+        assert_eq!(summary_fwd.unique_funded_addresses, 31);
+        assert_eq!(summary_fwd.single_coin_addresses, 30);
+        // Only the 25 non-top5 solo coinbase miners appear in non_top5_solo_*
+        assert_eq!(summary_fwd.non_top5_solo_addresses, 25);
+        assert_eq!(
+            summary_fwd.non_top5_solo_grains,
+            25 * (BLOCK_REWARD + 1_000)
+        );
+        // Deterministic address order on tied Top-5 balances: [1;32]..[5;32]
+        assert_eq!(
+            summary_fwd.rich_list[0].address,
+            format_address(1, &[1; 32])
+        );
+        assert_eq!(
+            summary_fwd.rich_list[4].address,
+            format_address(1, &[5; 32])
+        );
+        assert_eq!(summary_fwd.rich_list[0].coinbase_utxo_count, 1);
+    }
+
+    #[test]
+    fn block_analytics_preserves_all_60_intervals_when_61plus_blocks_available() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let mk_blocks = |count: u64| -> Vec<(u64, Block)> {
+            // newest -> oldest
+            (1..=count)
+                .rev()
+                .map(|h| {
+                    let cb = Transaction {
+                        coinbase_height: Some(h),
+                        inputs: Vec::new(),
+                        outputs: vec![Output::new_v1([h as u8; 32], BLOCK_REWARD)],
+                        auth: Vec::new(),
+                    };
+                    let b = Block {
+                        header: scruple::types::BlockHeader {
+                            version: 1,
+                            prev_hash: [0u8; 32],
+                            merkle_root: [0u8; 32],
+                            timestamp: 1_700_000_000 + h * 120,
+                            target_bits: params.initial_target_bits,
+                            nonce: h,
+                        },
+                        transactions: vec![cb],
+                    };
+                    (h, b)
+                })
+                .collect()
+        };
+
+        let raw_65 = mk_blocks(65);
+        let bytes_60: Vec<usize> = vec![200; 60];
+        let full = compute_block_analytics(
+            &raw_65,
+            &bytes_60,
+            params.target_block_time_secs,
+            params.initial_target_bits,
+        );
+        assert_eq!(full.block_series.len(), 60);
+        assert!(full
+            .block_series
+            .iter()
+            .all(|p| p.interval_secs == Some(120)));
+        assert_eq!(full.avg_block_interval_secs, 120.0);
+
+        let raw_10 = mk_blocks(10);
+        let short = compute_block_analytics(
+            &raw_10,
+            &bytes_60[..10],
+            params.target_block_time_secs,
+            params.initial_target_bits,
+        );
+        assert_eq!(short.block_series.len(), 10);
+        assert_eq!(short.block_series[0].interval_secs, None);
+        assert!(short.block_series[1..]
+            .iter()
+            .all(|p| p.interval_secs == Some(120)));
     }
 }
