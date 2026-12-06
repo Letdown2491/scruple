@@ -214,6 +214,19 @@ impl ScrupleApp {
                 {
                     self.tab = Tab::Multisig;
                 }
+                if nav_item(
+                    ui,
+                    p,
+                    self.tab == Tab::Visualizer,
+                    Icon::Cpu,
+                    "Visualizer",
+                    None,
+                    mining_dot,
+                )
+                .clicked()
+                {
+                    self.tab = Tab::Visualizer;
+                }
 
                 let peer_badge = snap.peer_infos.len().to_string();
                 if nav_item(
@@ -548,6 +561,10 @@ impl ScrupleApp {
             Tab::Multisig => (
                 "Multisig Vaults",
                 "Derive xsl2: M-of-N vaults and coordinate PartialTx cosigning",
+            ),
+            Tab::Visualizer => (
+                "Mining & Chain Visualizer",
+                "Live solo-miner odds radar, network hashrate, block cadence, and rich list",
             ),
             Tab::Node => (
                 "Node & Peers",
