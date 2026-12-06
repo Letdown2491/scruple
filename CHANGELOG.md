@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-06
+
+Backward-compatible P2P scaling, macOS desktop fixes, anti-inscription mempool policy, RandomX mining performance, and GUI UX/Visualizer release (no consensus changes).
+
+### Added
+- **Live Visualizer Tab (`scruple-gui`, #14):**
+  - Added a responsive **Visualizer** tab (`visualizer` / `charts` / `richlist`) with top KPI strip, live block pulse & coinbase maturity countdowns, solo-miner Poisson odds radar, 60-block implied network hashrate & block cadence charts, on-chain Top-20 rich list, supply concentration bar, and 100-block miner dominance breakdown.
+  - Gated heavy analytics outside `ctx.chain` locks with `Arc<ChainAnalytics>`, tab-activity gating, IBD deferral/throttling, `select_nth_unstable_by` Top-20 selection, and deterministic tie-breaking.
+- **GUI Backup Seed Flow, Explorer Links & Polish (`scruple-gui`, #12):**
+  - Added passphrase-gated **Backup Seed** flow backed by encrypted `ZeroizeOnDrop` mnemonic entropy storage (`Wallet::recovery_mnemonic()`).
+  - Added clickable `explorer.scruple.money` links (`/tx/`, `/address/`, `/block/`) across views and modals, refined `℈` currency symbol styling (`scruple_text_job`), and thousands-separator formatting for grain amounts.
+- **Bootstrap Seed Graduation, `--seed-mode` & New Mainnet Seed (`src/p2p.rs`, `src/params.rs`, #13):**
+  - Added `--seed-mode` for dedicated seed nodes (raises default `--max-inbound` to `256` and rotates/evicts idle served peers so newcomers are never locked out), automatic DNS-seed release once `>= 4` community peers are connected, and IPv6 bogon gossip filtering.
+  - Added donated mainnet seed `vm-2294.lnvps.cloud:18333` to `MAINNET_DNS_SEEDS`.
+- **Non-Consensus Anti-Inscription Mempool Policy (`src/crypto.rs`, `src/chain.rs`, `src/wallet.rs`, #18):**
+  - Added supersingular-curve & torsion-basis validation (`validate_public_key_curve`) for all `TxAuth::Multisig` cosigner public keys in `add_to_mempool` and `add_rbf_bump` (preventing arbitrary data stuffing in unused multisig pubkey slots) and capped standard mempool/RBF transactions and wallet builders at `MAX_STANDARD_TX_OUTPUTS = 64` outputs (`MAX_TX_IO = 1,024` unchanged for inputs).
+  - Non-standard rejections never penalize or ban un-upgraded P2P peers (`"non-standard tx:"` prefix excluded from `is_malicious_tx_error`), and block validation remains completely untouched.
+
+### Changed / Performance
+- **RandomX Large Pages Fallback & Stack Header Serialization (`src/pow.rs`, `src/types.rs`, #16):**
+  - Automatically attempts OS Large Pages (`FLAG_LARGE_PAGES`) for `RandomXCache` and `RandomXDataset` (safely keeping `RandomXVM::new` on standard flags on `randomx-rs 1.6.0`), drops prior epoch allocations up front on epoch rotation, and demotes cache to standard pages on tight `1,040..1,167`-page hosts so the 2 GiB dataset keeps hugepage priority.
+  - Switched `BlockHeader::to_bytes()` to zero-allocation stack serialization with in-place nonce updates via `BlockHeader::NONCE_OFFSET`.
+
+### Fixed
+- **P2P Sync Lag & Explorer Height Stalling Under Load (#13):**
+  - Fixed `PeerSession.best_height` tracking across `MSG_GET_HEADERS`, `MSG_HEADERS`, duplicate `MSG_BLOCK`, and buffered out-of-order blocks.
+  - Replaced per-header disk fsyncs and lock-held PoW with 3-phase lock-free PoW verification (`prepare_headers_batch` / `commit_headers_batch`) and single-transaction `put_headers_batch` commits, eliminated lagging-peer `global_inflight` stalls, reduced `INFLIGHT_BLOCK_TIMEOUT` to `15s`, and switched `pending_blocks` (`256` blocks / `64 MB` cap) to height-aware eviction.
+- **macOS App Bundle Launch, Signing & App Nap Throttling (#17):**
+  - Ad-hoc signed `Scruple.app` inside-out in the release workflow with `codesign --verify --deep --strict` and added Finder-like `--version` smoke testing and `xattr -cr` Gatekeeper instructions.
+  - Defaulted `scruple-gui --data-dir` to the platform OS data directory (`~/Library/Application Support/Scruple`, `$XDG_DATA_HOME/scruple`, `%APPDATA%\Scruple`), filtered macOS `-psn_*` args, and added a visible `eframe` **Startup Error** dialog when launched without a TTY.
+  - Added macOS `NSProcessInfo` `ActivityGuard` (`gui/src/power.rs`) to prevent App Nap & idle system sleep during mining and keep embedded node P2P sync responsive in the background.
+- **Wallet 64-Output RBF Safety & Bounded Multisig Curve Checks (#18):**
+  - Prevented RBF extra-input funding from burning funds when bumping a 64-output transaction with no change output, and bounded multisig cosigner curve verification to avoid pathological mempool DoS.
+
 ## [0.0.2] - 2026-12-04
 
 Backward-compatible P2P peer discovery, scalability, and backpressure bug-fix release (no consensus changes).
@@ -51,6 +85,7 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.2...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.3...HEAD
+[0.0.3]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/scruple-money/scruple/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/scruple-money/scruple/releases/tag/v0.0.1
