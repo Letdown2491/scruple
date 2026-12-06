@@ -629,6 +629,7 @@ pub struct BlockHeader {
 
 impl BlockHeader {
     pub const BYTE_LEN: usize = 1 + 32 + 32 + 8 + 4 + 8; // 85 bytes
+    pub const NONCE_OFFSET: usize = 1 + 32 + 32 + 8 + 4; // 77 bytes
 
     pub fn encode(&self, enc: &mut Encoder) {
         enc.write_u8(self.version);
@@ -640,9 +641,14 @@ impl BlockHeader {
     }
 
     pub fn to_bytes(&self) -> [u8; Self::BYTE_LEN] {
-        let mut enc = Encoder::with_capacity(Self::BYTE_LEN);
-        self.encode(&mut enc);
-        enc.into_bytes().try_into().expect("85-byte header")
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0] = self.version;
+        out[1..33].copy_from_slice(&self.prev_hash);
+        out[33..65].copy_from_slice(&self.merkle_root);
+        out[65..73].copy_from_slice(&self.timestamp.to_le_bytes());
+        out[73..77].copy_from_slice(&self.target_bits.to_le_bytes());
+        out[Self::NONCE_OFFSET..Self::BYTE_LEN].copy_from_slice(&self.nonce.to_le_bytes());
+        out
     }
 
     pub fn decode(dec: &mut Decoder<'_>) -> CodecResult<Self> {
@@ -859,6 +865,29 @@ mod tests {
                 TxAuth::decode(&mut Decoder::new(e.as_slice())),
                 Err(CodecError::OutOfBounds(_))
             ));
+        }
+    }
+
+    #[test]
+    fn block_header_stack_to_bytes_and_nonce_offset_match_encoder() {
+        let mut hdr = BlockHeader {
+            version: 1,
+            prev_hash: [0x11; 32],
+            merkle_root: [0x22; 32],
+            timestamp: 1_796_256_123,
+            target_bits: 0x1d24_367a,
+            nonce: 0,
+        };
+        let mut buf = hdr.to_bytes();
+        for nonce in [0u64, 1, (1u64 << 40) + 42, u64::MAX] {
+            hdr.nonce = nonce;
+            let mut enc = Encoder::with_capacity(BlockHeader::BYTE_LEN);
+            hdr.encode(&mut enc);
+            assert_eq!(hdr.to_bytes().as_slice(), enc.as_slice());
+
+            buf[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
+                .copy_from_slice(&nonce.to_le_bytes());
+            assert_eq!(buf, hdr.to_bytes());
         }
     }
 }
