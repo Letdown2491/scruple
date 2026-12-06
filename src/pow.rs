@@ -452,6 +452,142 @@ impl Default for RandomXEngine {
     }
 }
 
+trait RxAllocBackend {
+    type Cache: Clone;
+    type Dataset: Clone;
+
+    fn alloc_cache(&self, flags: RandomXFlag, seed: &Hash32) -> Result<Self::Cache, PowError>;
+    fn alloc_dataset(
+        &self,
+        flags: RandomXFlag,
+        cache: &Self::Cache,
+    ) -> Result<Self::Dataset, PowError>;
+}
+
+struct RealRxBackend;
+
+impl RxAllocBackend for RealRxBackend {
+    type Cache = SharedCache;
+    type Dataset = SharedDataset;
+
+    fn alloc_cache(&self, flags: RandomXFlag, seed: &Hash32) -> Result<Self::Cache, PowError> {
+        let cache = RandomXCache::new(flags, seed).map_err(|e| PowError::RandomX(e.to_string()))?;
+        Ok(SharedCache(cache))
+    }
+
+    fn alloc_dataset(
+        &self,
+        flags: RandomXFlag,
+        cache: &Self::Cache,
+    ) -> Result<Self::Dataset, PowError> {
+        let dataset = RandomXDataset::new(flags, cache.0.clone(), 0)
+            .map_err(|e| PowError::RandomX(e.to_string()))?;
+        Ok(SharedDataset(dataset))
+    }
+}
+
+struct MinerAllocState<B: RxAllocBackend> {
+    current_seed: Option<Hash32>,
+    cache: Option<B::Cache>,
+    dataset: Option<B::Dataset>,
+    cache_large_pages: bool,
+    dataset_large_pages: bool,
+}
+
+impl<B: RxAllocBackend> Default for MinerAllocState<B> {
+    fn default() -> Self {
+        Self {
+            current_seed: None,
+            cache: None,
+            dataset: None,
+            cache_large_pages: false,
+            dataset_large_pages: false,
+        }
+    }
+}
+
+impl<B: RxAllocBackend> MinerAllocState<B> {
+    fn using_large_pages(&self, mode: RandomXMode) -> bool {
+        match mode {
+            RandomXMode::Light => self.cache_large_pages,
+            RandomXMode::FullMemory => self.dataset_large_pages,
+        }
+    }
+
+    fn drop_dataset(&mut self) {
+        self.dataset = None;
+        self.dataset_large_pages = false;
+    }
+
+    fn clear(&mut self) {
+        // Drop dataset before cache because `RandomXDataset` holds a reference to `RandomXCache`.
+        self.dataset = None;
+        self.cache = None;
+        self.current_seed = None;
+        self.cache_large_pages = false;
+        self.dataset_large_pages = false;
+    }
+
+    fn ensure_seed(
+        &mut self,
+        mode: RandomXMode,
+        base_flags: RandomXFlag,
+        backend: &B,
+        seed: Hash32,
+    ) -> Result<(), PowError> {
+        let lp_flags = base_flags | RandomXFlag::FLAG_LARGE_PAGES;
+        let seed_changed = self.current_seed != Some(seed) || self.cache.is_none();
+        if seed_changed {
+            // Release old epoch's dataset + cache first so tight hugepage hosts aren't starved.
+            self.clear();
+            let (cache, got_lp) = match backend.alloc_cache(lp_flags, &seed) {
+                Ok(c) => (c, true),
+                Err(_) => (backend.alloc_cache(base_flags, &seed)?, false),
+            };
+            self.cache = Some(cache);
+            self.cache_large_pages = got_lp;
+            self.current_seed = Some(seed);
+        }
+
+        if mode == RandomXMode::FullMemory && self.dataset.is_none() {
+            let cache_ref = self.cache.clone().expect("cache initialized");
+            match backend.alloc_dataset(lp_flags, &cache_ref) {
+                Ok(dataset) => {
+                    self.dataset = Some(dataset);
+                    self.dataset_large_pages = true;
+                }
+                Err(_) => {
+                    // On tight hugepage budgets (e.g. 1,040..1,167 2 MiB pages), release the
+                    // cache's 128 hugepages and retry so the 2 GiB dataset takes priority.
+                    if self.cache_large_pages {
+                        drop(cache_ref);
+                        self.cache = None;
+                        self.cache_large_pages = false;
+                        let std_cache = backend.alloc_cache(base_flags, &seed)?;
+                        match backend.alloc_dataset(lp_flags, &std_cache) {
+                            Ok(dataset) => {
+                                self.cache = Some(std_cache);
+                                self.dataset = Some(dataset);
+                                self.dataset_large_pages = true;
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                self.cache = Some(std_cache);
+                            }
+                        }
+                    }
+                    let cur_cache = self.cache.as_ref().expect("cache initialized");
+                    let dataset = backend.alloc_dataset(base_flags, cur_cache)?;
+                    self.dataset = Some(dataset);
+                    self.dataset_large_pages = false;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Multi-threaded production RandomX miner supporting both Light (~256 MB) and Full-Memory (2 GB) modes.
 ///
 /// Caches the active epoch's `RandomXCache` (and `RandomXDataset` in `FullMemory` mode) so
@@ -460,9 +596,7 @@ impl Default for RandomXEngine {
 pub struct RandomXMiner {
     mode: RandomXMode,
     flags: RandomXFlag,
-    current_seed: Option<Hash32>,
-    cache: Option<SharedCache>,
-    dataset: Option<SharedDataset>,
+    alloc: MinerAllocState<RealRxBackend>,
 }
 
 impl RandomXMiner {
@@ -471,14 +605,18 @@ impl RandomXMiner {
         Self {
             mode,
             flags,
-            current_seed: None,
-            cache: None,
-            dataset: None,
+            alloc: MinerAllocState::default(),
         }
     }
 
     pub fn mode(&self) -> RandomXMode {
         self.mode
+    }
+
+    /// Returns `true` if the active primary RandomX backing structure (cache in `Light` mode,
+    /// 2 GB dataset in `FullMemory` mode) is allocated with OS Large Pages (2 MB TLB).
+    pub fn using_large_pages(&self) -> bool {
+        self.alloc.using_large_pages(self.mode)
     }
 
     /// Switch between Light and FullMemory mode.
@@ -489,35 +627,25 @@ impl RandomXMiner {
         }
         self.mode = mode;
         if mode == RandomXMode::Light {
-            self.dataset = None;
+            self.alloc.drop_dataset();
         }
     }
 
     /// Ensure the cache (and 2 GB dataset in `FullMemory` mode) is initialized for `seed`.
+    /// Attempts OS Large Pages automatically and falls back cleanly to standard pages if unavailable.
     pub fn ensure_seed(&mut self, seed: Hash32) -> Result<(), PowError> {
-        let seed_changed = self.current_seed != Some(seed) || self.cache.is_none();
-        if seed_changed {
-            let cache = RandomXCache::new(self.flags, &seed)
-                .map_err(|e| PowError::RandomX(e.to_string()))?;
-            self.cache = Some(SharedCache(cache));
-            self.dataset = None;
-            self.current_seed = Some(seed);
-        }
-
-        if self.mode == RandomXMode::FullMemory && self.dataset.is_none() {
-            let cache = self.cache.as_ref().expect("cache initialized").0.clone();
-            let dataset = RandomXDataset::new(self.flags, cache, 0)
-                .map_err(|e| PowError::RandomX(e.to_string()))?;
-            self.dataset = Some(SharedDataset(dataset));
-        }
-
-        Ok(())
+        self.alloc
+            .ensure_seed(self.mode, self.flags, &RealRxBackend, seed)
     }
 
     fn create_worker_vm(&self) -> Result<RandomXVM, PowError> {
+        // NOTE: Do NOT pass `FLAG_LARGE_PAGES` to `RandomXVM::new` on `randomx-rs 1.6.0`: unlike
+        // `RandomXCache::new` and `RandomXDataset::new`, `RandomXVM::new` does not check whether
+        // `randomx_create_vm` returned NULL if a thread's 2 MiB scratchpad hugepage alloc fails.
         match self.mode {
             RandomXMode::Light => {
                 let cache = self
+                    .alloc
                     .cache
                     .as_ref()
                     .ok_or_else(|| PowError::RandomX("cache not initialized".into()))?;
@@ -526,6 +654,7 @@ impl RandomXMiner {
             }
             RandomXMode::FullMemory => {
                 let dataset = self
+                    .alloc
                     .dataset
                     .as_ref()
                     .ok_or_else(|| PowError::RandomX("dataset not initialized".into()))?;
@@ -582,10 +711,12 @@ impl RandomXMiner {
         if worker_count == 1 {
             let vm = self.create_worker_vm()?;
             let mut hdr = template_header;
+            let mut hdr_bytes = hdr.to_bytes();
             while !cancel.load(Ordering::Acquire) {
-                let bytes = hdr.to_bytes();
+                hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
+                    .copy_from_slice(&hdr.nonce.to_le_bytes());
                 let out = vm
-                    .calculate_hash(&bytes)
+                    .calculate_hash(&hdr_bytes)
                     .map_err(|e| PowError::RandomX(e.to_string()))?;
                 let hash: Hash32 = out
                     .try_into()
@@ -604,9 +735,10 @@ impl RandomXMiner {
         let first_err: Arc<Mutex<Option<PowError>>> = Arc::new(Mutex::new(None));
 
         let mode = self.mode;
+        // Keep `self.flags` without `FLAG_LARGE_PAGES` for worker VMs (see `create_worker_vm`).
         let flags = self.flags;
-        let shared_cache = self.cache.clone();
-        let shared_dataset = self.dataset.clone();
+        let shared_cache = self.alloc.cache.clone();
+        let shared_dataset = self.alloc.dataset.clone();
 
         let mut handles = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
@@ -644,9 +776,11 @@ impl RandomXMiner {
                     }
                 };
 
+                let mut hdr_bytes = hdr.to_bytes();
                 while !cancel_w.load(Ordering::Acquire) && !found_w.load(Ordering::Acquire) {
-                    let bytes = hdr.to_bytes();
-                    let out = match vm.calculate_hash(&bytes) {
+                    hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
+                        .copy_from_slice(&hdr.nonce.to_le_bytes());
+                    let out = match vm.calculate_hash(&hdr_bytes) {
                         Ok(v) => v,
                         Err(e) => {
                             let mut slot = err_w.lock().unwrap();
@@ -991,5 +1125,162 @@ mod tests {
             final_target.saturating_mul_u64(2) >= initial_target,
             "target drifted more than 2x harder under timestamp alternation: final={final_bits:#010x}"
         );
+    }
+
+    #[test]
+    fn large_page_allocator_epoch_rotation_tight_budget_and_mode_transitions() {
+        struct BudgetTracker {
+            budget: usize,
+            in_use: usize,
+            peak: usize,
+        }
+        struct MockCache {
+            lp_pages: usize,
+            tracker: Arc<Mutex<BudgetTracker>>,
+        }
+        impl Drop for MockCache {
+            fn drop(&mut self) {
+                if self.lp_pages > 0 {
+                    let mut g = self.tracker.lock().unwrap();
+                    g.in_use = g.in_use.saturating_sub(self.lp_pages);
+                }
+            }
+        }
+        #[derive(Clone)]
+        struct MockDataset {
+            lp_pages: usize,
+            _linked_cache: Arc<MockCache>,
+            tracker: Arc<Mutex<BudgetTracker>>,
+        }
+        impl Drop for MockDataset {
+            fn drop(&mut self) {
+                if self.lp_pages > 0 {
+                    let mut g = self.tracker.lock().unwrap();
+                    g.in_use = g.in_use.saturating_sub(self.lp_pages);
+                }
+            }
+        }
+        struct MockBackend {
+            tracker: Arc<Mutex<BudgetTracker>>,
+        }
+        impl MockBackend {
+            fn new(budget: usize) -> Self {
+                Self {
+                    tracker: Arc::new(Mutex::new(BudgetTracker {
+                        budget,
+                        in_use: 0,
+                        peak: 0,
+                    })),
+                }
+            }
+            fn try_reserve(&self, pages: usize) -> Result<usize, PowError> {
+                let mut g = self.tracker.lock().unwrap();
+                if g.in_use + pages > g.budget {
+                    return Err(PowError::RandomX("hugepages exhausted".into()));
+                }
+                g.in_use += pages;
+                g.peak = g.peak.max(g.in_use);
+                Ok(pages)
+            }
+        }
+        impl RxAllocBackend for MockBackend {
+            type Cache = Arc<MockCache>;
+            type Dataset = Arc<MockDataset>;
+
+            fn alloc_cache(
+                &self,
+                flags: RandomXFlag,
+                _seed: &Hash32,
+            ) -> Result<Self::Cache, PowError> {
+                let lp = if flags.contains(RandomXFlag::FLAG_LARGE_PAGES) {
+                    self.try_reserve(128)?
+                } else {
+                    0
+                };
+                Ok(Arc::new(MockCache {
+                    lp_pages: lp,
+                    tracker: Arc::clone(&self.tracker),
+                }))
+            }
+
+            fn alloc_dataset(
+                &self,
+                flags: RandomXFlag,
+                cache: &Self::Cache,
+            ) -> Result<Self::Dataset, PowError> {
+                let lp = if flags.contains(RandomXFlag::FLAG_LARGE_PAGES) {
+                    self.try_reserve(1040)?
+                } else {
+                    0
+                };
+                Ok(Arc::new(MockDataset {
+                    lp_pages: lp,
+                    _linked_cache: Arc::clone(cache),
+                    tracker: Arc::clone(&self.tracker),
+                }))
+            }
+        }
+
+        let base = RandomXFlag::default();
+        let e0 = [0x01; 32];
+        let e1 = [0x02; 32];
+
+        // 1. 0 hugepages: full clean fallback.
+        let b0 = MockBackend::new(0);
+        let mut s0 = MinerAllocState::default();
+        s0.ensure_seed(RandomXMode::FullMemory, base, &b0, e0)
+            .unwrap();
+        assert!(!s0.cache_large_pages);
+        assert!(!s0.dataset_large_pages);
+        assert!(!s0.using_large_pages(RandomXMode::FullMemory));
+
+        // 2. 128 hugepages: Light mode rotates across epochs without losing hugepages.
+        let b128 = MockBackend::new(128);
+        let mut s128 = MinerAllocState::default();
+        s128.ensure_seed(RandomXMode::Light, base, &b128, e0)
+            .unwrap();
+        assert!(s128.using_large_pages(RandomXMode::Light));
+        s128.ensure_seed(RandomXMode::Light, base, &b128, e1)
+            .unwrap();
+        assert!(s128.using_large_pages(RandomXMode::Light));
+        assert_eq!(b128.tracker.lock().unwrap().peak, 128);
+
+        // 3. Tight 1,040-page host: demotes cache to standard pages so the 2 GB dataset gets hugepages.
+        let b1040 = MockBackend::new(1040);
+        let mut s1040 = MinerAllocState::default();
+        s1040
+            .ensure_seed(RandomXMode::FullMemory, base, &b1040, e0)
+            .unwrap();
+        assert!(!s1040.cache_large_pages);
+        assert!(s1040.dataset_large_pages);
+        assert!(s1040.using_large_pages(RandomXMode::FullMemory));
+        // Switching back to Light releases dataset hugepages and reports cache status honestly (`false`).
+        s1040.drop_dataset();
+        assert!(!s1040.using_large_pages(RandomXMode::Light));
+        assert_eq!(b1040.tracker.lock().unwrap().in_use, 0);
+
+        // 4. Exact 1,168-page host (typical Linux setup): epoch rotation frees old 1,168 before allocating new 1,168.
+        let b1168 = MockBackend::new(1168);
+        let mut s1168 = MinerAllocState::default();
+        s1168
+            .ensure_seed(RandomXMode::FullMemory, base, &b1168, e0)
+            .unwrap();
+        assert!(s1168.cache_large_pages && s1168.dataset_large_pages);
+        s1168
+            .ensure_seed(RandomXMode::FullMemory, base, &b1168, e1)
+            .unwrap();
+        assert!(s1168.cache_large_pages && s1168.dataset_large_pages);
+        assert!(s1168.using_large_pages(RandomXMode::FullMemory));
+        assert_eq!(b1168.tracker.lock().unwrap().peak, 1168);
+
+        // Mode toggle Light -> FullMemory restores dataset with large pages cleanly.
+        s1168.drop_dataset();
+        assert!(s1168.using_large_pages(RandomXMode::Light));
+        assert_eq!(b1168.tracker.lock().unwrap().in_use, 128);
+        s1168
+            .ensure_seed(RandomXMode::FullMemory, base, &b1168, e1)
+            .unwrap();
+        assert!(s1168.using_large_pages(RandomXMode::FullMemory));
+        assert_eq!(b1168.tracker.lock().unwrap().in_use, 1168);
     }
 }
