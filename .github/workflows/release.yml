@@ -281,7 +281,8 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "${APP}"
 
           # Smoke-test launching the bundled binary from `/` (Finder's working directory)
-          (cd / && "${PWD}/${APP}/Contents/MacOS/scruple-gui" --version)
+          GUI_BIN="${PWD}/${APP}/Contents/MacOS/scruple-gui"
+          (cd / && "${GUI_BIN}" --version)
 
           ln -s /Applications staging/dmg/Applications
           hdiutil create \

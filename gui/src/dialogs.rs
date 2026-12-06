@@ -887,10 +887,11 @@ impl ScrupleApp {
                                     self.refresh_wallet_list();
                                     self.tab = Tab::Overview;
                                     match scan_summary {
-                                        Ok(sum) => self.set_ok(format!(
-                                            "Recovered '{final_name}' ({} UTXOs, {}).",
-                                            sum.matched_utxos,
-                                            fmt_xsl_sym(sum.total_balance)
+                                        Ok(outcome) => self.set_ok(format!(
+                                            "Recovered '{final_name}' ({} UTXOs, {}){}.",
+                                            outcome.summary.matched_utxos,
+                                            fmt_xsl_sym(outcome.summary.total_balance),
+                                            outcome.sync_suffix()
                                         )),
                                         Err(_) => self.set_ok(format!(
                                             "Recovered wallet '{final_name}' (node busy validating; click Rescan in a moment)."

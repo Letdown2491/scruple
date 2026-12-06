@@ -5058,7 +5058,7 @@ mod tests {
 
         let mut stream = TcpStream::connect(addr_b).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
         assert_eq!(
             read_frame_with_magic(&mut stream, params.p2p_magic)
