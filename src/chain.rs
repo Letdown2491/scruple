@@ -9,12 +9,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
-use crate::crypto::{blake3_domain, verify_signature, Hash32};
+use crate::crypto::{blake3_domain, validate_public_key_curve, verify_signature, Hash32};
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION,
     CONSENSUS_MIN_OUTPUT, DEFAULT_MEMPOOL_TTL_SECS, DUST_FLOOR, LWMA_WINDOW, MAX_BLOCK_SIZE,
-    MAX_FUTURE_BLOCK_TIME, MAX_MEMPOOL_BYTES, MAX_MULTISIG_KEYS, MAX_TX_IO, MAX_TX_SIZE,
-    MIN_RELAY_FEE_PER_BYTE,
+    MAX_FUTURE_BLOCK_TIME, MAX_MEMPOOL_BYTES, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS,
+    MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::pow::{
     genesis_randomx_seed, next_target_bits, randomx_seed_height, work_from_bits, RandomXEngine,
@@ -2062,14 +2062,49 @@ impl ChainState {
         self.tx_inputs_match_recorded(&entry.tx.inputs, &entry.spent_utxos, spend_height)
     }
 
-    /// Non-consensus mempool/relay anti-dust policy check (`DUST_FLOOR` = 5,000 grains).
-    fn check_mempool_dust(tx: &Transaction) -> Result<(), ChainError> {
+    /// Cheap non-consensus mempool/relay standardness checks:
+    /// - Anti-dust floor (`DUST_FLOOR` = 5,000 grains per output).
+    /// - Anti-UTXO-bloat output cap (`MAX_STANDARD_TX_OUTPUTS` = 64 outputs per tx).
+    fn check_mempool_policy(tx: &Transaction) -> Result<(), ChainError> {
+        if tx.outputs.len() > MAX_STANDARD_TX_OUTPUTS {
+            return Err(ChainError::InvalidTx(format!(
+                "non-standard tx: output count {} exceeds standard limit {MAX_STANDARD_TX_OUTPUTS}",
+                tx.outputs.len()
+            )));
+        }
         for out in &tx.outputs {
             if out.amount < DUST_FLOOR {
                 return Err(ChainError::InvalidTx(format!(
                     "output amount {} below dust floor {DUST_FLOOR}",
                     out.amount
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-consensus mempool/relay anti-inscription check on `TxAuth::Multisig` entries:
+    /// verifies that every **non-signing** cosigner public key encodes a valid SQIsign Level 1
+    /// supersingular curve with canonical `hint_pk` and full `E[2^f]` torsion basis.
+    ///
+    /// Must run **after** `verify_tx_sigs` so forged-signature spam is rejected (and banned) first
+    /// and the `M` signing pubkeys (already verified by `verify_tx_sigs`) are not checked twice.
+    fn check_mempool_multisig_pubkeys(tx: &Transaction) -> Result<(), ChainError> {
+        for a in &tx.auth {
+            if let TxAuth::Multisig { pubkeys, sigs, .. } = a {
+                for (idx, pk) in pubkeys.iter().enumerate() {
+                    if sigs
+                        .iter()
+                        .any(|(signer_idx, _)| *signer_idx as usize == idx)
+                    {
+                        continue;
+                    }
+                    validate_public_key_curve(pk).map_err(|_| {
+                        ChainError::InvalidTx(format!(
+                            "non-standard tx: invalid SQIsign curve in cosigner pubkey #{idx}"
+                        ))
+                    })?;
+                }
             }
         }
         Ok(())
@@ -2273,7 +2308,7 @@ impl ChainState {
             Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })?;
-        Self::check_mempool_dust(&tx)?;
+        Self::check_mempool_policy(&tx)?;
 
         // Enforce minimum relay fee rate (anti-spam / mempool DoS protection).
         let min_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
@@ -2285,6 +2320,7 @@ impl ChainState {
         let to_evict = self.plan_mempool_evictions(size, fee, self.mempool_bytes, &empty_excl)?;
 
         Self::verify_tx_sigs(&tx, &spent_utxos)?;
+        Self::check_mempool_multisig_pubkeys(&tx)?;
 
         for vid in to_evict {
             if let Some(evicted) = self.mempool.remove(&vid) {
@@ -2381,7 +2417,7 @@ impl ChainState {
             Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })?;
-        Self::check_mempool_dust(&bump.tx)?;
+        Self::check_mempool_policy(&bump.tx)?;
 
         let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
         if fee < min_relay_fee {
@@ -2539,6 +2575,7 @@ impl ChainState {
             return Err(err);
         }
         Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
+        Self::check_mempool_multisig_pubkeys(&bump.tx)?;
 
         // 5. Atomically remove replaced conflicted entries and any capacity evictions, then insert `new_tx`.
         for old_id in &conflicted_ids {

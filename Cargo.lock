@@ -2451,6 +2451,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqisign-rs",
+ "sqisign-verify",
  "thiserror 2.0.21",
  "zeroize",
 ]

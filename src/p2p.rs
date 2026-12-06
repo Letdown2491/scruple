@@ -4550,6 +4550,9 @@ fn accept_block_and_drain(
 }
 
 fn is_malicious_tx_error(msg: &str) -> bool {
+    if msg.starts_with("non-standard tx:") {
+        return false;
+    }
     msg.contains("SQIsign verification failed")
         || msg.contains("SQIsign multisig verification failed")
         || msg.contains("multisig")
@@ -5952,6 +5955,8 @@ mod tests {
             "double-spend conflict in mempool",
             "immature coinbase UTXO at height 10 (spend height 15)",
             "output amount 10 below dust floor 5000",
+            "non-standard tx: output count 65 exceeds standard limit 64",
+            "non-standard tx: invalid SQIsign curve in cosigner pubkey #2",
         ] {
             assert!(
                 !is_malicious_tx_error(benign),

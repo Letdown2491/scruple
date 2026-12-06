@@ -26,7 +26,8 @@ use scruple::crypto::{
 };
 use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
-    BLOCK_REWARD, DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
+    BLOCK_REWARD, DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO, MAX_TX_SIZE,
+    MIN_RELAY_FEE_PER_BYTE,
 };
 use scruple::pow::RandomXEngine;
 use scruple::types::{OutPoint, Output, Transaction, TxAuth, Utxo};
@@ -468,15 +469,15 @@ fn coin_selection_fragmented_utxo_set_max_tx_io_and_batch_send_edges() {
 #[test]
 fn regression_multi_recipient_max_tx_io_refuses_large_change_burn_but_allows_exact_and_subdust() {
     // Regression for Bug 1a (`src/wallet.rs`, `build_and_sign_multi_recipient_tx`):
-    // When `recipients.len() == MAX_TX_IO` (1,024), adding a change output would exceed MAX_TX_IO,
-    // so the wallet must refuse to burn >= DUST_FLOOR remainder as excess fee, while STILL allowing
-    // exact-match / sub-dust (< DUST_FLOOR) remainders!
+    // When `recipients.len() == MAX_STANDARD_TX_OUTPUTS` (64), adding a change output would exceed
+    // `MAX_STANDARD_TX_OUTPUTS`, so the wallet must refuse to burn >= DUST_FLOOR remainder as excess
+    // fee, while STILL allowing exact-match / sub-dust (< DUST_FLOOR) remainders!
     let (mut w, _) = Wallet::create_new();
     let addr0 = w.keys[0].addr_hash().unwrap();
     let huge_utxo = make_utxo(addr0, 100 * BLOCK_REWARD, 1); // 100 XSL
     let op = make_op(1, 0, 0);
 
-    let recipients: Vec<(u8, Hash32, u64)> = (0..MAX_TX_IO)
+    let recipients: Vec<(u8, Hash32, u64)> = (0..MAX_STANDARD_TX_OUTPUTS)
         .map(|i| {
             let mut h = [0u8; 32];
             h[0..8].copy_from_slice(&(i as u64).to_le_bytes());
@@ -488,15 +489,22 @@ fn regression_multi_recipient_max_tx_io_refuses_large_change_burn_but_allows_exa
         .build_and_sign_multi_recipient_tx(&[(op, huge_utxo)], None, &recipients, 1, None, |_| {
             false
         })
-        .expect_err("must refuse to burn ~99.95 XSL as excess fee when MAX_TX_IO blocks change");
+        .expect_err(
+            "must refuse to burn ~99.99 XSL as excess fee when MAX_STANDARD_TX_OUTPUTS blocks change",
+        );
     assert!(
-        err.to_string().contains("MAX_TX_IO") && err.to_string().contains("refusing to burn"),
+        err.to_string().contains("MAX_STANDARD_TX_OUTPUTS")
+            && err.to_string().contains("refusing to burn"),
         "unexpected error: {err}"
     );
 
-    // Exact-match / sub-dust remainder (< DUST_FLOOR) with MAX_TX_IO recipients MUST still succeed!
-    // 1,024 outputs * 35 B + ~270 B overhead = ~36,110 B; total_send = 5,120,000 -> total_in = 5,120,000 + 36,110 + 2,000 (sub-dust).
-    let exact_plus_subdust = make_utxo(addr0, (MAX_TX_IO as u64) * DUST_FLOOR + 38_000, 2);
+    // Exact-match / sub-dust remainder (< DUST_FLOOR) with MAX_STANDARD_TX_OUTPUTS recipients MUST still succeed!
+    // 64 outputs * 35 B + ~270 B overhead = ~2,510 B; total_send = 320,000 -> total_in = 320,000 + 4,000 (sub-dust).
+    let exact_plus_subdust = make_utxo(
+        addr0,
+        (MAX_STANDARD_TX_OUTPUTS as u64) * DUST_FLOOR + 4_000,
+        2,
+    );
     let (_tx_ok, prev_ok) = w
         .build_and_sign_multi_recipient_tx(
             &[(op, exact_plus_subdust)],
@@ -506,8 +514,10 @@ fn regression_multi_recipient_max_tx_io_refuses_large_change_burn_but_allows_exa
             None,
             |_| false,
         )
-        .expect("MAX_TX_IO recipients with sub-dust remainder (< DUST_FLOOR) must still succeed");
-    assert_eq!(prev_ok.output_count, MAX_TX_IO);
+        .expect(
+            "MAX_STANDARD_TX_OUTPUTS recipients with sub-dust remainder (< DUST_FLOOR) must still succeed",
+        );
+    assert_eq!(prev_ok.output_count, MAX_STANDARD_TX_OUTPUTS);
     assert!(prev_ok.change_absorbed_as_fee < DUST_FLOOR);
 }
 

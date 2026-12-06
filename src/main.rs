@@ -236,7 +236,7 @@ enum Commands {
         /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Recipient address (`<addr>` with `--amount`/`--send-max`, OR repeatable `<addr>=<XSL>` for multi-recipient batch sends)
+        /// Recipient address (`<addr>` with `--amount`/`--send-max`, OR repeatable `<addr>=<XSL>` for multi-recipient batch sends, up to 64 standard outputs)
         #[arg(long = "to", required = true)]
         to: Vec<String>,
         /// Amount in Scruples (exact decimal XSL, up to 8 decimals, e.g. 0.5; omit when using --send-max or --to <addr>=<amount>)
@@ -2691,8 +2691,16 @@ fn run() -> Result<(), String> {
             } else {
                 "ownership-proven change shrink"
             };
+            let absorbed_note = if preview.change_absorbed_as_fee > 0 {
+                format!(
+                    ", includes {} grains sub-dust absorbed",
+                    preview.change_absorbed_as_fee
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "Broadcasted Ownership-Proven FSS-RBF fee bump ({strategy}, {} bytes, fee {SYMBOL}{} {TICKER} / {} grains, {:.2} gr/B):",
+                "Broadcasted Ownership-Proven FSS-RBF fee bump ({strategy}, {} bytes, fee {SYMBOL}{} {TICKER} / {} grains, {:.2} gr/B{absorbed_note}):",
                 bump.tx.to_bytes().len(),
                 format_scruples(preview.fee),
                 preview.fee,
