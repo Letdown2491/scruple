@@ -142,6 +142,24 @@ impl From<StoredHeaderEntry> for BlockIndexEntry {
     }
 }
 
+/// A header whose cheap context checks (version, parent, MTP-11, future timestamp, LWMA
+/// difficulty, and RandomX seed) have already succeeded and which is ready for lock-free
+/// RandomX PoW verification followed by atomic batch commit.
+#[derive(Debug, Clone)]
+pub struct PreparedHeader {
+    pub entry: StoredHeaderEntry,
+    pub seed: Hash32,
+}
+
+/// Output of [`ChainState::prepare_headers_batch`].
+#[derive(Debug)]
+pub struct PreparedHeaderBatch {
+    pub prepared: Vec<PreparedHeader>,
+    pub known_count: usize,
+    pub max_known: Option<(u64, Hash32)>,
+    pub error: Option<ChainError>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MempoolEntry {
     pub tx: Transaction,
@@ -506,6 +524,24 @@ impl ChainState {
 
     pub fn best_header_hash(&self) -> Hash32 {
         self.best_header_entry.hash
+    }
+
+    /// Look up the height of a known header (active, best-header, or side branch) by block hash.
+    pub fn header_height_of(&self, hash: &Hash32) -> Option<u64> {
+        self.store
+            .get_header_entry(hash)
+            .ok()
+            .flatten()
+            .map(|e| e.height)
+    }
+
+    /// Look up a known header and its height by block hash.
+    pub fn get_header_with_height(&self, hash: &Hash32) -> Option<(u64, BlockHeader)> {
+        self.store
+            .get_header_entry(hash)
+            .ok()
+            .flatten()
+            .map(|e| (e.height, e.header))
     }
 
     pub fn tip_entry(&self) -> &BlockIndexEntry {
@@ -1122,6 +1158,15 @@ impl ChainState {
     /// Return up to `limit` block hashes along the best validated header chain (in ascending height
     /// order) whose full block bodies have not yet been downloaded and validated.
     pub fn missing_blocks_on_best_header_chain(&self, limit: usize) -> Vec<Hash32> {
+        self.missing_blocks_with_heights(limit)
+            .into_iter()
+            .map(|(_, h)| h)
+            .collect()
+    }
+
+    /// Return up to `limit` `(height, hash)` pairs along the best validated header chain
+    /// (in ascending height order) whose full block bodies have not yet been downloaded and validated.
+    pub fn missing_blocks_with_heights(&self, limit: usize) -> Vec<(u64, Hash32)> {
         if limit == 0 || self.best_header_entry.hash == self.tip_entry.hash {
             return Vec::new();
         }
@@ -1158,7 +1203,7 @@ impl ChainState {
             if let Ok(Some(hash)) = self.store.get_best_header_hash_at(h) {
                 if let Ok(Some(entry)) = self.store.get_header_entry(&hash) {
                     if !entry.is_body_validated() {
-                        missing.push(hash);
+                        missing.push((h, hash));
                     }
                 }
             }
@@ -1218,6 +1263,234 @@ impl ChainState {
             self.best_header_body_validated = false;
         }
         Ok((height, became_best))
+    }
+
+    /// Phase 1 of batched headers-first validation: performs all cheap context checks (version,
+    /// parent linkage, invalid-ancestor, MTP-11, future timestamp, exact LWMA `target_bits`, and
+    /// RandomX seed lookup) under the `ChainState` lock WITHOUT running RandomX or writing to disk.
+    ///
+    /// Callers then verify RandomX PoW on `prepared` WITHOUT holding `ChainState`, and finally
+    /// commit the verified prefix in a single atomic `redb` write transaction via
+    /// [`Self::commit_headers_batch`].
+    pub fn prepare_headers_batch(&self, headers: &[BlockHeader]) -> PreparedHeaderBatch {
+        let now = now_unix_secs();
+        let mut staged: HashMap<Hash32, StoredHeaderEntry> = HashMap::new();
+        let mut prepared = Vec::new();
+        let mut known_count = 0usize;
+        let mut max_known: Option<(u64, Hash32)> = None;
+        let mut error: Option<ChainError> = None;
+
+        for header in headers {
+            let hash = header.block_hash();
+            if self.invalid_headers.contains(&hash) {
+                error = Some(ChainError::InvalidBlock(
+                    "header belongs to a previously invalidated block".into(),
+                ));
+                break;
+            }
+            if let Some(existing) = staged.get(&hash) {
+                known_count += 1;
+                if max_known
+                    .map(|(mh, _)| existing.height > mh)
+                    .unwrap_or(true)
+                {
+                    max_known = Some((existing.height, existing.hash));
+                }
+                continue;
+            }
+            match self.store.get_header_entry(&hash) {
+                Ok(Some(existing)) => {
+                    known_count += 1;
+                    if max_known
+                        .map(|(mh, _)| existing.height > mh)
+                        .unwrap_or(true)
+                    {
+                        max_known = Some((existing.height, existing.hash));
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    error = Some(e.into());
+                    break;
+                }
+            }
+
+            if header.version != BLOCK_VERSION {
+                error = Some(ChainError::BadVersion(header.version));
+                break;
+            }
+
+            let parent_in_staged = staged.get(&header.prev_hash).cloned();
+            let parent = match parent_in_staged {
+                Some(p) => p,
+                None => match self.store.get_header_entry(&header.prev_hash) {
+                    Ok(Some(p)) => match self.has_invalid_ancestor(p.hash) {
+                        Ok(true) => {
+                            error = Some(ChainError::InvalidBlock(
+                                "header builds on an invalidated ancestor".into(),
+                            ));
+                            break;
+                        }
+                        Ok(false) => p,
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
+                    },
+                    Ok(None) => {
+                        error = Some(ChainError::UnknownParent);
+                        break;
+                    }
+                    Err(e) => {
+                        error = Some(e.into());
+                        break;
+                    }
+                },
+            };
+
+            let height = parent.height + 1;
+            let mtp = self.median_time_past_with_staged(parent.hash, &staged);
+            if header.timestamp <= mtp {
+                error = Some(ChainError::BadTimestamp(format!(
+                    "timestamp {} <= median-time-past {mtp}",
+                    header.timestamp
+                )));
+                break;
+            }
+            if header.timestamp > now + MAX_FUTURE_BLOCK_TIME {
+                error = Some(ChainError::BadTimestamp(format!(
+                    "timestamp {} too far in future (now {now})",
+                    header.timestamp
+                )));
+                break;
+            }
+
+            let recent =
+                self.recent_headers_ending_at_with_staged(parent.hash, LWMA_WINDOW + 1, &staged);
+            let expected_bits = next_target_bits(&self.params, &recent);
+            if header.target_bits != expected_bits {
+                error = Some(ChainError::BadTargetBits {
+                    got: header.target_bits,
+                    expected: expected_bits,
+                });
+                break;
+            }
+
+            let block_work = match work_from_bits(header.target_bits) {
+                Ok(w) => w,
+                Err(e) => {
+                    error = Some(e.into());
+                    break;
+                }
+            };
+            let cum_work = parent.cum_work.saturating_add(block_work);
+            let seed = self.randomx_seed_for_with_staged(height, parent.hash, &staged);
+            let entry = StoredHeaderEntry {
+                height,
+                hash,
+                cum_work,
+                header: header.clone(),
+                flags: 0,
+            };
+            staged.insert(hash, entry.clone());
+            prepared.push(PreparedHeader { entry, seed });
+        }
+
+        PreparedHeaderBatch {
+            prepared,
+            known_count,
+            max_known,
+            error,
+        }
+    }
+
+    /// Phase 3 of batched headers-first validation: atomically persists a batch of PoW-verified
+    /// headers in ONE `redb` write transaction, re-checking against concurrent insertions or
+    /// invalidations. Returns `(newly_inserted_count, max_tip_height_and_hash)`.
+    pub fn commit_headers_batch(
+        &mut self,
+        verified: Vec<PreparedHeader>,
+    ) -> Result<(usize, Option<(u64, Hash32)>), ChainError> {
+        if verified.is_empty() {
+            return Ok((0, None));
+        }
+        let mut to_insert: Vec<StoredHeaderEntry> = Vec::with_capacity(verified.len());
+        let mut staged_map: HashMap<Hash32, StoredHeaderEntry> =
+            HashMap::with_capacity(verified.len());
+        let mut max_tip: Option<(u64, Hash32)> = None;
+        let mut best_candidate: Option<StoredHeaderEntry> = None;
+
+        for item in verified {
+            let entry = item.entry;
+            if self.invalid_headers.contains(&entry.hash) {
+                break;
+            }
+            if let Some(existing) = self.store.get_header_entry(&entry.hash)? {
+                if max_tip.map(|(mh, _)| existing.height > mh).unwrap_or(true) {
+                    max_tip = Some((existing.height, existing.hash));
+                }
+                continue;
+            }
+            let parent_ok = if staged_map.contains_key(&entry.header.prev_hash) {
+                true
+            } else if self
+                .store
+                .get_header_entry(&entry.header.prev_hash)?
+                .is_some()
+            {
+                !self.has_invalid_ancestor(entry.header.prev_hash)?
+            } else {
+                false
+            };
+            if !parent_ok {
+                break;
+            }
+            if max_tip.map(|(mh, _)| entry.height > mh).unwrap_or(true) {
+                max_tip = Some((entry.height, entry.hash));
+            }
+            if best_candidate
+                .as_ref()
+                .map(|b| entry.cum_work > b.cum_work)
+                .unwrap_or(true)
+            {
+                best_candidate = Some(entry.clone());
+            }
+            staged_map.insert(entry.hash, entry.clone());
+            to_insert.push(entry);
+        }
+
+        if to_insert.is_empty() {
+            return Ok((0, max_tip));
+        }
+
+        let (became_best, best_header_update, new_best_entry) = match best_candidate {
+            Some(ref cand) if cand.cum_work > self.best_header_entry.cum_work => {
+                let updates = self.compute_best_header_updates_with_staged(cand, &staged_map)?;
+                (
+                    true,
+                    Some((
+                        self.best_header_entry.height,
+                        updates,
+                        cand.hash,
+                        cand.height,
+                    )),
+                    Some(cand.clone()),
+                )
+            }
+            _ => (false, None, None),
+        };
+
+        let inserted = to_insert.len();
+        self.store
+            .put_headers_batch(&to_insert, best_header_update)?;
+        if became_best {
+            if let Some(best) = new_best_entry {
+                self.best_header_entry = best.into();
+                self.best_header_body_validated = false;
+            }
+        }
+        Ok((inserted, max_tip))
     }
 
     fn has_invalid_ancestor(&self, mut cursor: Hash32) -> Result<bool, ChainError> {
@@ -1339,6 +1612,31 @@ impl ChainState {
         None
     }
 
+    fn randomx_seed_for_with_staged(
+        &self,
+        height: u64,
+        parent_hash: Hash32,
+        staged: &HashMap<Hash32, StoredHeaderEntry>,
+    ) -> Hash32 {
+        match randomx_seed_height(height) {
+            None => genesis_randomx_seed(&self.params),
+            Some(seed_h) => {
+                let mut cursor = parent_hash;
+                while let Some(entry) = staged.get(&cursor) {
+                    if entry.height == seed_h {
+                        return entry.hash;
+                    }
+                    if entry.height < seed_h || entry.height == 0 {
+                        return genesis_randomx_seed(&self.params);
+                    }
+                    cursor = entry.header.prev_hash;
+                }
+                self.ancestor_hash(cursor, seed_h)
+                    .unwrap_or_else(|| genesis_randomx_seed(&self.params))
+            }
+        }
+    }
+
     fn recent_headers_ending_at(&self, mut cursor: Hash32, count: usize) -> Vec<BlockHeader> {
         let mut rev = Vec::with_capacity(count);
         while rev.len() < count {
@@ -1356,8 +1654,50 @@ impl ChainState {
         rev
     }
 
+    fn recent_headers_ending_at_with_staged(
+        &self,
+        mut cursor: Hash32,
+        count: usize,
+        staged: &HashMap<Hash32, StoredHeaderEntry>,
+    ) -> Vec<BlockHeader> {
+        let mut rev = Vec::with_capacity(count);
+        while rev.len() < count {
+            if let Some(entry) = staged.get(&cursor) {
+                let prev = entry.header.prev_hash;
+                rev.push(entry.header.clone());
+                if entry.height == 0 {
+                    break;
+                }
+                cursor = prev;
+                continue;
+            }
+            let Ok(Some(entry)) = self.store.get_header_entry(&cursor) else {
+                break;
+            };
+            let prev = entry.header.prev_hash;
+            rev.push(entry.header);
+            if entry.height == 0 {
+                break;
+            }
+            cursor = prev;
+        }
+        rev.reverse();
+        rev
+    }
+
     fn median_time_past(&self, parent_hash: Hash32) -> u64 {
         let headers = self.recent_headers_ending_at(parent_hash, 11);
+        let mut times: Vec<u64> = headers.iter().map(|h| h.timestamp).collect();
+        times.sort_unstable();
+        times[times.len() / 2]
+    }
+
+    fn median_time_past_with_staged(
+        &self,
+        parent_hash: Hash32,
+        staged: &HashMap<Hash32, StoredHeaderEntry>,
+    ) -> u64 {
+        let headers = self.recent_headers_ending_at_with_staged(parent_hash, 11, staged);
         let mut times: Vec<u64> = headers.iter().map(|h| h.timestamp).collect();
         times.sort_unstable();
         times[times.len() / 2]
@@ -1419,9 +1759,25 @@ impl ChainState {
         &self,
         new_tip: &StoredHeaderEntry,
     ) -> Result<Vec<(u64, Hash32)>, ChainError> {
+        let empty = HashMap::new();
+        self.compute_best_header_updates_with_staged(new_tip, &empty)
+    }
+
+    fn compute_best_header_updates_with_staged(
+        &self,
+        new_tip: &StoredHeaderEntry,
+        staged: &HashMap<Hash32, StoredHeaderEntry>,
+    ) -> Result<Vec<(u64, Hash32)>, ChainError> {
         let mut updates = vec![(new_tip.height, new_tip.hash)];
         let mut cursor = new_tip.header.prev_hash;
-        while let Some(entry) = self.store.get_header_entry(&cursor)? {
+        loop {
+            let entry = if let Some(e) = staged.get(&cursor) {
+                e.clone()
+            } else if let Some(e) = self.store.get_header_entry(&cursor)? {
+                e
+            } else {
+                break;
+            };
             if self.store.get_best_header_hash_at(entry.height)? == Some(entry.hash) {
                 break;
             }

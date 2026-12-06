@@ -1554,6 +1554,7 @@ fn run_gui() -> Result<(), String> {
                 args.max_inbound
             },
             no_announce: args.no_listen,
+            seed_mode: false,
         },
     );
     if let Err(e) = start_p2p(ctx.clone()) {
@@ -1770,6 +1771,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         let tmp_dir =
@@ -1857,6 +1859,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         let tmp_dir =

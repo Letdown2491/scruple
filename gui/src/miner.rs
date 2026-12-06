@@ -496,6 +496,7 @@ mod tests {
                 peers_file: None,
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         let miner_ctrl = Arc::new(MinerControl::new());

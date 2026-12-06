@@ -129,9 +129,12 @@ enum Commands {
         /// Disable built-in network DNS seed resolution (useful for isolated LAN or offline clusters)
         #[arg(long, default_value_t = false)]
         no_dns_seeds: bool,
-        /// Maximum concurrent inbound P2P peer connections (default 128, max 1024; useful for public seed nodes)
+        /// Maximum concurrent inbound P2P peer connections (default 128, or 256 with --seed-mode; max 1024)
         #[arg(long)]
         max_inbound: Option<usize>,
+        /// Operate as a scalable bootstrap seed node (raises default --max-inbound to 256, evicts idle inbound peers when full so newcomers are never locked out, and rotates served idle peers once community peers exist)
+        #[arg(long, default_value_t = false)]
+        seed_mode: bool,
         /// Optional block pruning: keep only the most recent N (>= 288) full blocks (retains all headers & UTXOs)
         #[arg(long)]
         prune: Option<u64>,
@@ -1866,6 +1869,7 @@ fn run() -> Result<(), String> {
             seeds,
             no_dns_seeds,
             max_inbound,
+            seed_mode,
             prune,
             txindex,
             rpc_cookie,
@@ -1924,6 +1928,7 @@ fn run() -> Result<(), String> {
                     peers_file: Some(data_dir.join(PEERS_FILENAME)),
                     max_inbound: if no_listen { Some(0) } else { max_inbound },
                     no_announce: no_listen,
+                    seed_mode: !no_listen && seed_mode,
                 },
             );
             start_p2p(ctx.clone()).map_err(|e| e.to_string())?;
@@ -2779,6 +2784,7 @@ mod tests {
             "seed1.testnet.scruple.money:28333",
             "--max-inbound",
             "256",
+            "--seed-mode",
             "--no-dns-seeds",
         ])
         .unwrap();
@@ -2790,6 +2796,7 @@ mod tests {
                 external_addr,
                 no_listen,
                 max_inbound,
+                seed_mode,
                 no_dns_seeds,
                 seeds,
                 ..
@@ -2797,6 +2804,7 @@ mod tests {
                 assert_eq!(network, Network::Testnet);
                 let params = NetworkParams::for_network(network);
                 assert!(!no_listen);
+                assert!(seed_mode);
                 assert_eq!(resolve_p2p_addr(p2p, &params, no_listen), "0.0.0.0:28333");
                 assert_eq!(resolve_rpc_addr(rpc, &params), "127.0.0.1:28332");
                 assert_eq!(

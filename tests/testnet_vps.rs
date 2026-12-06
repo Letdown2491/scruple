@@ -248,6 +248,7 @@ fn external_addr_hello_advertisement_and_self_dial_rejection() {
             peers_file: None,
             max_inbound: None,
             no_announce: false,
+            seed_mode: false,
         },
     );
     let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
@@ -345,6 +346,7 @@ fn external_addr_hello_advertisement_and_self_dial_rejection() {
             peers_file: None,
             max_inbound: None,
             no_announce: false,
+            seed_mode: false,
         },
     );
     let _ = ctx_host.resolve_and_enqueue_dns_seeds();
@@ -391,6 +393,7 @@ fn peers_json_persistence_and_automatic_reconnect_without_peer_flag() {
                 peers_file: Some(peers_path.clone()),
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         addr_a1_str = start_p2p_with_addr(Arc::clone(&ctx_a1))
@@ -449,6 +452,7 @@ fn peers_json_persistence_and_automatic_reconnect_without_peer_flag() {
             peers_file: Some(peers_path.clone()),
             max_inbound: None,
             no_announce: false,
+            seed_mode: false,
         },
     );
     assert!(
@@ -574,6 +578,7 @@ fn explicit_lan_peer_slash16_bypass_vs_untrusted_gossip_enforcement() {
                 peers_file: Some(peers_path.clone()),
                 max_inbound: None,
                 no_announce: false,
+                seed_mode: false,
             },
         );
         let _addr_a = start_p2p_with_addr(Arc::clone(&ctx_a)).unwrap();
