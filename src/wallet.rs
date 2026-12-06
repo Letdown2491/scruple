@@ -22,7 +22,7 @@ use crate::crypto::{
 };
 use crate::params::{
     is_supported_addr_version, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
-    DUST_FLOOR, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
+    DUST_FLOOR, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::types::{
     rbf_shrink_sighash, OutPoint, Output, RbfShrinkProof, Transaction, TxAuth, TxBump, Utxo,
@@ -2947,9 +2947,9 @@ impl Wallet {
         ))
     }
 
-    /// Build and sign a canonically sorted multi-recipient batch transaction (1..=`MAX_TX_IO`
-    /// outputs) in a single transaction, eliminating 5-minute single-UTXO lockouts when paying
-    /// multiple recipients.
+    /// Build and sign a canonically sorted multi-recipient batch transaction
+    /// (1..=`MAX_STANDARD_TX_OUTPUTS` outputs) in a single transaction, eliminating 5-minute
+    /// single-UTXO lockouts when paying multiple recipients.
     ///
     /// When `explicit_coins` is `Some`, spends ONLY those UTXOs; when `None`, automatically
     /// selects economical non-pending, non-frozen UTXOs from `spendable`.
@@ -2965,9 +2965,9 @@ impl Wallet {
     where
         F: FnMut(&Hash32) -> bool,
     {
-        if recipients.is_empty() || recipients.len() > MAX_TX_IO {
+        if recipients.is_empty() || recipients.len() > MAX_STANDARD_TX_OUTPUTS {
             return Err(WalletError::Msg(format!(
-                "recipient count {} out of range 1..={MAX_TX_IO}",
+                "recipient count {} out of range 1..={MAX_STANDARD_TX_OUTPUTS}",
                 recipients.len()
             )));
         }
@@ -3029,8 +3029,8 @@ impl Wallet {
             let mut best_with_change: Option<(usize, u64, u64)> = None;
             let mut change_blocked_by_limit: Option<&'static str> = None;
             if total_in > total_send {
-                if base_outputs.len() >= MAX_TX_IO {
-                    change_blocked_by_limit = Some("MAX_TX_IO");
+                if base_outputs.len() >= MAX_STANDARD_TX_OUTPUTS {
+                    change_blocked_by_limit = Some("MAX_STANDARD_TX_OUTPUTS");
                 } else {
                     let mut change_est = total_in - total_send;
                     for _ in 0..4 {
@@ -3571,7 +3571,7 @@ impl Wallet {
             let signer_count = combined_signers.len();
 
             // First try with a fresh change output for the extra input's remainder.
-            if old_tx.outputs.len() < MAX_TX_IO {
+            if old_tx.outputs.len() < MAX_STANDARD_TX_OUTPUTS {
                 let mut outs_with_chg = old_tx.outputs.clone();
                 outs_with_chg.push(Output::new_v1([0u8; 32], combined_in - old_out_sum));
                 let b2 = exact_v1_tx_bytes_with_outputs(&inputs, &outs_with_chg, signer_count);
@@ -3863,9 +3863,9 @@ impl PartialTx {
                 self.spent_inputs.len()
             )));
         }
-        if self.outputs.is_empty() || self.outputs.len() > MAX_TX_IO {
+        if self.outputs.is_empty() || self.outputs.len() > MAX_STANDARD_TX_OUTPUTS {
             return Err(WalletError::Msg(format!(
-                "output count {} out of range 1..={MAX_TX_IO}",
+                "output count {} out of range 1..={MAX_STANDARD_TX_OUTPUTS}",
                 self.outputs.len()
             )));
         }

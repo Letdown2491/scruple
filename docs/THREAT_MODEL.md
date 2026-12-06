@@ -56,7 +56,7 @@ For exact consensus constants and wire encodings, see [`SPEC.md`](../SPEC.md). T
 ### 3.3 Mempool & Zero-Confirmation Transactions (`src/chain.rs`)
 - **Threat:** Mempool flooding, dust spam, RBF pinning, unconfirmed double-spend fraud.
 - **Mitigations:**
-  - Non-consensus mempool dust policy (`DUST_FLOOR = 5,000 grains`) and bounded mempool size/fee-rate eviction.
+  - Non-consensus mempool dust policy (`DUST_FLOOR = 5,000 grains`), anti-inscription standardness policy (`MAX_STANDARD_TX_OUTPUTS = 64` outputs per standard tx and supersingular-curve/torsion validation on all `TxAuth::Multisig` cosigner public keys), and bounded mempool size/fee-rate eviction.
   - Explicit Replace-by-Fee (RBF) validation and 0-conf Double-Spend Proofs (DSProofs) for rapid double-spend detection.
   - **Note:** Zero-confirmation transactions are never final; recipients should wait for sufficient block confirmations proportional to transaction value.
 

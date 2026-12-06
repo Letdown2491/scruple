@@ -26,6 +26,11 @@ pub const CONSENSUS_MIN_OUTPUT: u64 = 1;
 /// output (~14x the ~341-grain minimum spend fee at `MIN_RELAY_FEE_PER_BYTE = 1`) to prevent UTXO bloat.
 pub const DUST_FLOOR: u64 = 5_000;
 
+/// Non-consensus mempool/relay & wallet standardness cap on outputs per transaction.
+/// Caps fake-`addr_hash` UTXO-bloat spam while keeping `MAX_TX_IO` (1,024) for inputs so
+/// wallet UTXO consolidation remains unrestricted (zero consensus change).
+pub const MAX_STANDARD_TX_OUTPUTS: usize = 64;
+
 /// Maximum inputs/outputs per transaction (keeps validation bounded).
 pub const MAX_TX_IO: usize = 1_024;
 

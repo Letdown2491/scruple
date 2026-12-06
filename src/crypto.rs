@@ -2,6 +2,11 @@ use rand::rngs::OsRng;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use sqisign_rs::{CompressedSignature, Level1, PublicKey, SigningKey};
+use sqisign_verify::ec::basis::ec_curve_to_basis_2f_to_hint;
+use sqisign_verify::ec::point::ec_dbl_iter;
+use sqisign_verify::ec::EcCurve;
+use sqisign_verify::precomp::EXTRA_TORSION;
+use sqisign_verify::sqisign::{level1 as sqisign_level1_params, public_key_from_bytes};
 use thiserror::Error;
 use zeroize::Zeroize;
 
@@ -408,6 +413,38 @@ pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> Result<[u8; SIG_LEN], Crypto
     Ok(arr)
 }
 
+/// Verify that an 83-byte SQIsign Level 1 public key encodes a genuine supersingular elliptic curve
+/// with a canonical `hint_pk` and full independent `E[2^(CHALLENGE_BITS + 2)]` torsion basis.
+///
+/// Unlike `PublicKey::from_bytes` (which only checks that the two `Fp` coordinates are `< p`),
+/// this rejects arbitrary / non-curve byte payloads stuffed into unused `TxAuth::Multisig` key
+/// slots with overwhelming probability (`~1 - 2^-259`) while accepting every genuine SQIsign key.
+pub fn validate_public_key_curve(pk_bytes: &[u8; PK_LEN]) -> Result<(), CryptoError> {
+    let params = sqisign_level1_params();
+    let pk =
+        public_key_from_bytes::<Level1>(&params, pk_bytes).ok_or(CryptoError::InvalidPublicKey)?;
+    if !EcCurve::<Level1>::verify_a(&pk.curve.a) {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let f_chall = params.challenge_bits + EXTRA_TORSION;
+    let mut curve = pk.curve.clone();
+    let (basis, expected_hint) = ec_curve_to_basis_2f_to_hint(&mut curve, f_chall, 0)
+        .ok_or(CryptoError::InvalidPublicKey)?;
+    if pk.hint_pk != expected_hint {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    let steps = (f_chall - 1) as usize;
+    let p_half = ec_dbl_iter(&basis.p, steps, &mut curve);
+    let q_half = ec_dbl_iter(&basis.q, steps, &mut curve);
+    if !bool::from(p_half.is_two_torsion(&curve))
+        || !bool::from(q_half.is_two_torsion(&curve))
+        || bool::from(p_half.ct_equal(&q_half))
+    {
+        return Err(CryptoError::InvalidPublicKey);
+    }
+    Ok(())
+}
+
 /// Verify a 176-byte compressed SQIsign Level 1 signature against an 83-byte public key.
 pub fn verify_signature(
     pk_bytes: &[u8; PK_LEN],
@@ -615,5 +652,55 @@ mod tests {
         let mut tampered_sig = sig;
         tampered_sig[SIG_LEN - 4] ^= 0x01;
         assert!(verify_signature(&pk, msg, &tampered_sig).is_err());
+    }
+
+    #[test]
+    fn validate_public_key_curve_accepts_genuine_and_rejects_arbitrary_data() {
+        // 1. Genuine deterministic and random SQIsign Level 1 pubkeys MUST pass.
+        for seed_byte in 1u8..=8 {
+            let (pk, _sk) = generate_keypair_from_seed([seed_byte; 32]);
+            validate_public_key_curve(&pk).expect("genuine SQIsign pubkey must validate");
+        }
+        let (rand_pk, _rand_sk) = generate_keypair();
+        validate_public_key_curve(&rand_pk).expect("random SQIsign pubkey must validate");
+
+        // 2. Tampering even the 1-byte hint_pk on a genuine key must fail.
+        let mut bad_hint = rand_pk;
+        bad_hint[PK_LEN - 1] ^= 0x01;
+        assert!(matches!(
+            validate_public_key_curve(&bad_hint),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+
+        // 3. Arbitrary JPEG / ASCII data with canonical (< p) Fp halves passes `PublicKey::from_bytes`
+        //    but MUST be rejected by `validate_public_key_curve`.
+        let mut jpeg_chunk = [0u8; PK_LEN];
+        jpeg_chunk[..20].copy_from_slice(
+            b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00",
+        );
+        jpeg_chunk[41..65].copy_from_slice(b"arbitrary-inscription-ok");
+        // Zero out the top byte of each 41-byte Fp coordinate so it is strictly < p.
+        jpeg_chunk[40] = 0x00;
+        jpeg_chunk[81] = 0x00;
+        assert!(
+            PublicKey::<Level1>::from_bytes(&jpeg_chunk).is_ok(),
+            "sanity: raw JPEG chunk with small MSBs passes PublicKey::from_bytes"
+        );
+        assert!(matches!(
+            validate_public_key_curve(&jpeg_chunk),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+
+        // 4. Out-of-range Fp bytes and singular curves (A = ±2) must fail.
+        assert!(matches!(
+            validate_public_key_curve(&[0xffu8; PK_LEN]),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+        let mut singular_two = [0u8; PK_LEN];
+        singular_two[0] = 2;
+        assert!(matches!(
+            validate_public_key_curve(&singular_two),
+            Err(CryptoError::InvalidPublicKey)
+        ));
     }
 }
