@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.0.3] - 2026-12-06
+## [0.0.4] - 2026-12-06
+
+Includes everything from unpublished `0.0.3` plus critical GUI rescan, upgrade data-dir compatibility, and cross-platform release CI fixes (no consensus changes).
+
+### Fixed
+- **GUI HD Rescan Missing Coins Past Spent-Address Gaps (`gui/src/wallet_store.rs`, `gui/src/miner.rs`, `gui/src/main.rs`, `gui/src/snapshot.rs`, `gui/src/dialogs.rs`, #20):**
+  - Switched `rescan_wallet_local` from `Wallet::rescan_with_query` (live UTXOs only) to `Wallet::rescan_with_seen_query` backed by `chain.seen_addresses` (`SEEN_ADDRS_TABLE`), ensuring fresh seed imports and rescans never stop prematurely after 20+ consecutive spent addresses.
+  - Wired `chain.seen_addresses` into `is_addr_used_on_node`, `derive_next_receive`, change-address selection, and `UiSnapshot::used_addr_hashes`, and added a sync warning toast when rescanning before Initial Block Download completes.
+- **Backward-Compatible Legacy `./data` Upgrade Fallback (`gui/src/main.rs`, #20):**
+  - Automatically retains existing `./data` wallets/chain when upgrading from `v0.0.1`/`v0.0.2` if the new OS application data directory has no `wallets/` yet (while fresh installs and macOS Finder launches with `cwd = /` continue using the platform OS app data directory).
+  - Fixed Windows cross-OS `XDG_DATA_HOME` path resolution/test and macOS/Intel CI release packaging checks.
+
+## [0.0.3] - 2026-12-06 (unpublished — superseded by 0.0.4)
 
 Backward-compatible P2P scaling, macOS desktop fixes, anti-inscription mempool policy, RandomX mining performance, and GUI UX/Visualizer release (no consensus changes).
 
@@ -85,7 +97,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.3...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.4...HEAD
+[0.0.4]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.4
 [0.0.3]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/scruple-money/scruple/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/scruple-money/scruple/releases/tag/v0.0.1
