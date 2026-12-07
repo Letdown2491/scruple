@@ -20,9 +20,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::codec::{CodecError, Decoder, Encoder};
 use crate::crypto::{
-    blake3_domain, derive_child_seed, derive_multisig_pubkey_pool_with_progress,
-    format_address_bech32m, generate_keypair_from_seed, multisig_address_hash, sign_message,
-    validate_public_key_curve, verify_signature, Hash32, PK_LEN, SIG_LEN,
+    blake3_domain, derive_child_seed, derive_multisig_pubkey_pool_cancellable,
+    derive_multisig_pubkey_pool_with_progress, format_address_bech32m, generate_keypair_from_seed,
+    multisig_address_hash, sign_message, validate_public_key_curve, verify_signature, Hash32,
+    PK_LEN, SIG_LEN,
 };
 use crate::params::{
     Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS,
@@ -388,7 +389,9 @@ pub fn response_pop_digest(
 }
 
 /// Compute the 32-byte Proof-of-Possession digest signed by a cosigner in keypool Response (`r`) v2,
-/// cryptographically binding both the index-0 cosigner key and every pre-derived key in `extra_pubkeys`.
+/// cryptographically binding network, session, initiator key, index-0 cosigner key, and every
+/// pre-derived key in `extra_pubkeys`. Cosmetic display metadata (`cosigner_role` / `cosigner_label`)
+/// is intentionally outside the PoP digest so wire format stays compact and cross-platform.
 pub fn response_pop_digest_v2(
     network: Network,
     session_id: &[u8; 8],
@@ -1089,6 +1092,21 @@ impl FinalVaultPayload {
                     "vault cosigners must be strictly sorted ascending by pubkey without duplicates"
                         .into(),
                 ));
+            }
+        }
+        // Also enforce per-index pubkey uniqueness across all cosigners for every rotated index
+        // (`1..pool_size`) so no duplicate key in a pool can break rotated descriptor derivation.
+        for extra_idx in 0..expected_extra {
+            for i in 0..self.cosigners.len() {
+                let pk_i = self.cosigners[i].extra_pubkeys[extra_idx];
+                for j in (i + 1)..self.cosigners.len() {
+                    if pk_i == self.cosigners[j].extra_pubkeys[extra_idx] {
+                        return Err(MultisigQrError::InvalidParams(format!(
+                            "duplicate cosigner public key at rotated pool index {}",
+                            extra_idx + 1
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -1841,9 +1859,12 @@ impl ChunkedQrAssembler {
     }
 
     /// Returns `true` if `raw` begins with the case-insensitive chunked QR prefix `xslms1:c:`.
+    /// Uses byte-slice indexing so arbitrary untrusted non-ASCII UTF-8 input can never panic.
     pub fn is_chunk_frame(raw: &str) -> bool {
-        let trimmed = raw.trim();
-        trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("xslms1:c:")
+        raw.trim()
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"xslms1:c:"))
     }
 
     /// Ingest one scanned `xslms1:c:` frame, returning progress and `completed = Some(payload)`
@@ -1951,9 +1972,13 @@ pub struct LanHandoffPointer {
 }
 
 impl LanHandoffPointer {
+    /// Returns `true` if `raw` begins with the case-insensitive LAN handoff prefix `xslms1:l:`.
+    /// Uses byte-slice indexing so arbitrary untrusted non-ASCII UTF-8 input can never panic.
     pub fn is_handoff_qr(raw: &str) -> bool {
-        let t = raw.trim();
-        t.len() >= 9 && t[..9].eq_ignore_ascii_case("xslms1:l:")
+        raw.trim()
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"xslms1:l:"))
     }
 
     pub fn encode(&self) -> Result<String, MultisigQrError> {
@@ -2145,6 +2170,48 @@ impl EphemeralBackupKey {
 
 /// Derive a contiguous range of `count` multisig HD public keys from a BIP-39 mnemonic strictly
 /// in volatile RAM, immediately zeroizing the normalized phrase, seed, and every secret key.
+/// Cancellable variant of [`derive_pubkey_pool_from_ephemeral_mnemonic_with_progress`].
+/// Returns `Ok(None)` promptly if `cancel` is set, still zeroizing the phrase and seed on drop.
+pub fn derive_pubkey_pool_from_ephemeral_mnemonic_cancellable<F>(
+    phrase: &str,
+    account: u32,
+    start_index: u32,
+    count: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+) -> Result<Option<Vec<[u8; PK_LEN]>>, WalletError>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let normalized = Zeroizing::new(
+        phrase
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase(),
+    );
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, normalized.as_str())
+        .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+    let seed = Zeroizing::new(mnemonic.to_seed(""));
+    let Some(pool) = derive_multisig_pubkey_pool_cancellable(
+        &seed,
+        account,
+        start_index,
+        count,
+        cancel,
+        on_progress,
+    ) else {
+        return Ok(None);
+    };
+    for pk in &pool {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        validate_public_key_curve(pk)?;
+    }
+    Ok(Some(pool))
+}
+
 pub fn derive_pubkey_pool_from_ephemeral_mnemonic_with_progress<F>(
     phrase: &str,
     account: u32,
@@ -2816,5 +2883,48 @@ mod tests {
         assert!(LanHandoffPointer::decode("xslms1:l:0123456789abcdef@127.0.0.1:45821").is_err());
         assert!(LanHandoffPointer::decode("xslms1:l:0123456789abcdef@192.168.0.176:80").is_err());
         assert!(LanHandoffPointer::decode("xslms1:l:0000000000000000@192.168.0.176:45821").is_err());
+    }
+
+    #[test]
+    fn non_ascii_prefix_sniffing_never_panics_and_rotated_pool_duplicates_rejected() {
+        // Byte index 9 falls inside multi-byte UTF-8 characters (`é` / emoji) — MUST NOT panic!
+        for sample in ["https://é.com", "01234567éabc", "🚀🎉🔥✨", "xslms1:é", ""] {
+            assert!(!ChunkedQrAssembler::is_chunk_frame(sample));
+            assert!(!LanHandoffPointer::is_handoff_qr(sample));
+        }
+
+        // Duplicate key across cosigners at rotated index 1 must be rejected by FinalVaultPayload::validate
+        let (pk_a0, _) = generate_keypair_from_seed([0x11; 32]);
+        let (pk_b0, _) = generate_keypair_from_seed([0x22; 32]);
+        let (pk_dup1, _) = generate_keypair_from_seed([0x33; 32]);
+        let mut entries = vec![
+            VaultCosignerEntry {
+                role: CosignerRole::Desktop,
+                label: "PC".into(),
+                pubkey: pk_a0,
+                extra_pubkeys: vec![pk_dup1],
+                backup_reserve: Vec::new(),
+            },
+            VaultCosignerEntry {
+                role: CosignerRole::Phone,
+                label: "Phone".into(),
+                pubkey: pk_b0,
+                extra_pubkeys: vec![pk_dup1],
+                backup_reserve: Vec::new(),
+            },
+        ];
+        entries.sort_by_key(|e| e.pubkey);
+        let bad_payload = FinalVaultPayload {
+            network: Network::Mainnet,
+            session_id: [1u8; 8],
+            threshold: 2,
+            vault_name: "Dup Test".into(),
+            account: 0,
+            cosigners: entries,
+        };
+        assert!(
+            bad_payload.validate().is_err(),
+            "duplicate key at rotated index 1 must fail validation"
+        );
     }
 }

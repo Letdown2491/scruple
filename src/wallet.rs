@@ -4230,6 +4230,7 @@ impl MultisigVault {
             )));
         }
         let mut pubkeys = Vec::with_capacity(self.cosigners.len());
+        let mut pools: Vec<Vec<[u8; PK_LEN]>> = Vec::with_capacity(self.cosigners.len());
         let mut expected_pool_len: Option<usize> = None;
         for c in &self.cosigners {
             let pool = c.decode_pubkey_pool()?;
@@ -4250,6 +4251,7 @@ impl MultisigVault {
                 expected_pool_len = Some(pool.len());
             }
             pubkeys.push(pool[0]);
+            pools.push(pool);
         }
         let hash = multisig_address_hash(self.threshold, &pubkeys)?;
         let expected_id = hex::encode(hash);
@@ -4258,6 +4260,20 @@ impl MultisigVault {
                 "multisig vault id {:?} does not match derived hash {:?}",
                 self.id, expected_id
             )));
+        }
+        // Enforce per-index pubkey distinctness across all cosigners for every rotated index so
+        // no malformed pool can break rotated address derivation.
+        let pool_len = expected_pool_len.unwrap_or(1);
+        for idx in 1..pool_len {
+            for i in 0..pools.len() {
+                for j in (i + 1)..pools.len() {
+                    if pools[i][idx] == pools[j][idx] {
+                        return Err(WalletError::Msg(format!(
+                            "duplicate cosigner public key at rotated pool index {idx}"
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -4562,6 +4578,10 @@ impl MultisigVault {
 
 /// Compute the deterministic BLAKE3 checksum for a [`VaultBackupConfig`] (`.scruple-vault.json`),
 /// independent of JSON field ordering or whitespace so Rust and Android verify identically.
+///
+/// Intentionally commits to all cryptographic vault parameters (network, threshold, account,
+/// cosigner count, active pool, and backup reserve pubkeys) while omitting cosmetic display names
+/// and labels so users may rename a vault without invalidating its cryptographic backup checksum.
 pub fn compute_vault_backup_checksum(
     network: Network,
     vault: &MultisigVault,

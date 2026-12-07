@@ -2959,17 +2959,23 @@ impl ScrupleApp {
             self.tab = Tab::Send;
         }
         if let Some(v) = sync_vault {
+            // Use the compact payload (omitting the 2,000-key Paper Backup reserve) so rotating
+            // vault QR sync stays clean and animates via chunked QR frames when > 2,953 chars.
             match v
-                .to_final_vault_payload(self.network, [0u8; 8])
+                .to_final_vault_payload_opts(self.network, [0u8; 8], false)
                 .and_then(|p| p.encode())
             {
                 Ok(payload) => {
                     let sec = v.security_code(self.network).ok();
                     self.dialog = Some(Dialog::MultisigSyncQr {
                         title: format!("Sync '{}'", v.name),
-                        subtitle:
+                        subtitle: if v.is_rotating() {
+                            "On Scruple Android, tap 'Pair New Vault' to scan this animated QR, or paste Copy Code / Backup Config (.json) and verify the 8-digit Security Code."
+                                .into()
+                        } else {
                             "On Scruple Android, tap 'Pair New Vault' and verify the 8-digit Security Code matches."
-                                .into(),
+                                .into()
+                        },
                         payload,
                         security_code: sec,
                     });
@@ -3211,7 +3217,10 @@ impl ScrupleApp {
                             .map(|(_, _, _, pk)| pk.trim().to_ascii_lowercase())
                             .collect();
 
-                        // Identify vault descriptor hashes so change outputs can be clearly labeled.
+                        // Identify vault descriptor hashes from spent inputs AND match against any
+                        // saved vault's full rotating address pool (not just index-0 `v.id`) so
+                        // rotated change outputs, cosigner labels, and local sign status stay
+                        // accurate even when spending from index `#k > 0`.
                         let desc_hashes: Vec<Hash32> = self
                             .multisig
                             .partial_tx
@@ -3224,11 +3233,42 @@ impl ScrupleApp {
                             })
                             .unwrap_or_default();
 
-                        // Match against saved vault for friendly cosigner names & local sign status.
-                        let matched_vault: Option<&MultisigVault> = desc_hashes
-                            .first()
-                            .map(hex::encode)
-                            .and_then(|id| saved_vaults.iter().find(|v| v.id == id));
+                        let mut matched_vault: Option<&MultisigVault> = None;
+                        let mut vault_all_hashes: std::collections::HashSet<Hash32> =
+                            desc_hashes.iter().copied().collect();
+                        for v in saved_vaults {
+                            if let Ok(descs) = v.all_descriptors_up_to(v.pool_size()) {
+                                let hits = desc_hashes
+                                    .iter()
+                                    .any(|dh| descs.iter().any(|(_, h, _)| h == dh));
+                                if hits {
+                                    matched_vault = Some(v);
+                                    for (_, h, _) in descs {
+                                        vault_all_hashes.insert(h);
+                                    }
+                                    break;
+                                }
+                            } else if desc_hashes.iter().any(|dh| hex::encode(dh) == v.id) {
+                                matched_vault = Some(v);
+                                break;
+                            }
+                        }
+
+                        // Expand local pubkey set with this PC's rotated pool keys from `matched_vault`
+                        // so `local_already_signed` accurately recognizes rotated `#k > 0` signatures.
+                        let mut expanded_local_pks = local_pk_set.clone();
+                        if let Some(vault) = matched_vault {
+                            for c in &vault.cosigners {
+                                let pk0_lc = c.pubkey_hex.trim().to_ascii_lowercase();
+                                if local_pk_set.contains(&pk0_lc) {
+                                    if let Ok(pool) = c.decode_pubkey_pool() {
+                                        for pk in pool {
+                                            expanded_local_pks.insert(hex::encode(pk));
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         let local_already_signed = self
                             .multisig
@@ -3238,7 +3278,7 @@ impl ScrupleApp {
                                 ptx.multisig_descriptors.iter().any(|d| {
                                     d.pubkeys.iter().any(|pk| {
                                         let h = hex::encode(pk);
-                                        local_pk_set.contains(&h)
+                                        expanded_local_pks.contains(&h)
                                             && sum.valid_signer_pubkeys.contains(&h)
                                     })
                                 })
@@ -3256,7 +3296,7 @@ impl ScrupleApp {
                             for o in &ptx.outputs {
                                 let is_vault_change = o.addr_version
                                     == ADDR_VERSION_MULTISIG_SQISIGN_L1
-                                    && desc_hashes.contains(&o.addr_hash);
+                                    && vault_all_hashes.contains(&o.addr_hash);
                                 if is_vault_change {
                                     change_sum = change_sum.saturating_add(o.amount);
                                     continue;
@@ -3336,8 +3376,18 @@ impl ScrupleApp {
                                 );
                                 if let Some(vault) = matched_vault {
                                     for c in &vault.cosigners {
-                                        let pk_lc = c.pubkey_hex.trim().to_ascii_lowercase();
-                                        let signed = sum.valid_signer_pubkeys.contains(&pk_lc);
+                                        let signed = c
+                                            .decode_pubkey_pool()
+                                            .map(|pool| {
+                                                pool.iter().any(|pk| {
+                                                    sum.valid_signer_pubkeys
+                                                        .contains(&hex::encode(pk))
+                                                })
+                                            })
+                                            .unwrap_or_else(|_| {
+                                                let pk_lc = c.pubkey_hex.trim().to_ascii_lowercase();
+                                                sum.valid_signer_pubkeys.contains(&pk_lc)
+                                            });
                                         let txt = if signed {
                                             format!("✓ {}", c.label)
                                         } else {
@@ -4698,6 +4748,41 @@ impl ScrupleApp {
                         if let Some(v) = active_vault {
                             self.multisig
                                 .refresh_active_receive_address(v, self.network);
+                            // Persist auto-advanced receive/change indices when on-chain activity
+                            // reveals higher used indices so reopening doesn't flash an old address.
+                            let next_recv = self.multisig.active_receive_index;
+                            let next_chg = v
+                                .next_unused_change_index(&self.multisig.active_used_hashes)
+                                .unwrap_or(v.next_change_index);
+                            if v.is_rotating()
+                                && (next_recv > v.next_receive_index
+                                    || next_chg > v.next_change_index)
+                            {
+                                let vid = v.id.clone();
+                                let mut changed = false;
+                                if let Ok(mut guard) = self.active_wallet.lock() {
+                                    if let Some(aw) = guard.as_mut() {
+                                        if let Some(mv) = aw
+                                            .wallet
+                                            .multisig_vaults
+                                            .iter_mut()
+                                            .find(|mv| mv.id == vid)
+                                        {
+                                            if next_recv > mv.next_receive_index {
+                                                mv.next_receive_index = next_recv;
+                                                changed = true;
+                                            }
+                                            if next_chg > mv.next_change_index {
+                                                mv.next_change_index = next_chg;
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    let _ = self.save_active_wallet();
+                                }
+                            }
                         }
                     }
                 }

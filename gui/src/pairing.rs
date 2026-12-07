@@ -82,8 +82,8 @@ impl LanPairingServer {
         let Some(lan_ip) = discover_private_lan_ipv4() else {
             return Ok(None);
         };
-        let listener = TcpListener::bind(("0.0.0.0", DEFAULT_LAN_PAIR_PORT))
-            .or_else(|_| TcpListener::bind("0.0.0.0:0"))
+        let listener = TcpListener::bind((lan_ip, DEFAULT_LAN_PAIR_PORT))
+            .or_else(|_| TcpListener::bind((lan_ip, 0)))
             .map_err(|e| format!("failed to bind LAN pairing listener: {e}"))?;
         let port = listener
             .local_addr()
@@ -448,8 +448,8 @@ impl LanVaultSyncServer {
         let Some(lan_ip) = discover_private_lan_ipv4() else {
             return Ok(None);
         };
-        let listener = TcpListener::bind(("0.0.0.0", DEFAULT_LAN_PAIR_PORT))
-            .or_else(|_| TcpListener::bind("0.0.0.0:0"))
+        let listener = TcpListener::bind((lan_ip, DEFAULT_LAN_PAIR_PORT))
+            .or_else(|_| TcpListener::bind((lan_ip, 0)))
             .map_err(|e| format!("failed to bind LAN vault sync listener: {e}"))?;
         let port = listener
             .local_addr()
@@ -473,20 +473,24 @@ impl LanVaultSyncServer {
         let handle = thread::Builder::new()
             .name("scruple-lan-vault-sync".into())
             .spawn(move || {
-                let mut requests = 0usize;
+                let mut bad_requests = 0usize;
+                let mut window_start = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
+                    if window_start.elapsed() >= Duration::from_secs(10) {
+                        bad_requests = 0;
+                        window_start = Instant::now();
+                    }
                     match listener.accept() {
                         Ok((mut stream, _peer)) => {
-                            requests += 1;
-                            if requests > 64 {
+                            if bad_requests >= 32 {
                                 let _ = write_http_response(
                                     stream,
                                     429,
                                     "Too Many Requests",
-                                    "rate limit exceeded",
+                                    "rate limit exceeded, retry shortly",
                                 );
-                                stop_bg.store(true, Ordering::Relaxed);
-                                break;
+                                thread::sleep(Duration::from_millis(100));
+                                continue;
                             }
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -494,6 +498,7 @@ impl LanVaultSyncServer {
                             let mut buf = [0u8; 1024];
                             let n = stream.read(&mut buf).unwrap_or(0);
                             if n == 0 {
+                                bad_requests += 1;
                                 continue;
                             }
                             let head = String::from_utf8_lossy(&buf[..n]);
@@ -511,6 +516,7 @@ impl LanVaultSyncServer {
                                     }
                                 }
                             } else {
+                                bad_requests += 1;
                                 let _ = write_http_response(stream, 404, "Not Found", "not found");
                             }
                         }

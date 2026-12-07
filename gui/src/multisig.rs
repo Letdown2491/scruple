@@ -11,11 +11,11 @@ use scruple::p2p::NodeContext;
 #[cfg(test)]
 use scruple::crypto::format_address;
 use scruple::crypto::{
-    derive_multisig_pubkey_pool_with_progress, format_address_bech32m, parse_address,
+    derive_multisig_pubkey_pool_cancellable, format_address_bech32m, parse_address,
     validate_public_key_curve, Hash32, PK_LEN,
 };
 use scruple::multisig_qr::{
-    derive_pubkey_from_ephemeral_mnemonic, derive_pubkey_pool_from_ephemeral_mnemonic_with_progress,
+    derive_pubkey_from_ephemeral_mnemonic, derive_pubkey_pool_from_ephemeral_mnemonic_cancellable,
     encode_chunked_qr, generate_session_id, sanitize_label, verify_ephemeral_backup_phrase,
     ChunkedQrAssembler, CosignRequestPayload, CosignerRole, EphemeralBackupKey, FinalVaultPayload,
     KeySharePayload, LanHandoffPointer, MultisigQrMessage, PairingInvite, PairingResponse,
@@ -111,7 +111,14 @@ pub struct PoolDeriveJob {
     pub label: String,
     pub done: Arc<AtomicUsize>,
     pub total: usize,
+    pub cancel: Arc<AtomicBool>,
     pub rx: mpsc::Receiver<Result<PoolDeriveOutcome, String>>,
+}
+
+impl Drop for PoolDeriveJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 pub enum PoolDeriveOutcome {
@@ -482,15 +489,18 @@ impl SetupWizardState {
         let account = self.account;
         let done = Arc::new(AtomicUsize::new(0));
         let done_bg = Arc::clone(&done);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("scruple-pc-keypool".into())
             .spawn(move || {
-                let pool = derive_multisig_pubkey_pool_with_progress(
+                let maybe_pool = derive_multisig_pubkey_pool_cancellable(
                     &master_seed,
                     account,
                     0,
                     count,
+                    &cancel_bg,
                     |c, _| {
                         done_bg.store(c, Ordering::Relaxed);
                         if let Some(ctx) = &repaint_ctx {
@@ -499,9 +509,11 @@ impl SetupWizardState {
                     },
                 );
                 drop(master_seed);
-                let _ = tx.send(Ok(PoolDeriveOutcome::PcPool { network, pool }));
-                if let Some(ctx) = &repaint_ctx {
-                    ctx.request_repaint();
+                if let Some(pool) = maybe_pool {
+                    let _ = tx.send(Ok(PoolDeriveOutcome::PcPool { network, pool }));
+                    if let Some(ctx) = &repaint_ctx {
+                        ctx.request_repaint();
+                    }
                 }
             })
             .expect("spawn PC keypool thread");
@@ -509,6 +521,7 @@ impl SetupWizardState {
             label: format!("Preparing {count} private vault addresses for this PC…"),
             done,
             total: count,
+            cancel,
             rx,
         });
     }
@@ -1073,6 +1086,18 @@ impl SetupWizardState {
                 "That device key is already part of this vault — pair a different device.".into(),
             );
         }
+        // Reject cross-cosigner key collisions at any rotated pool index (`1..pool_size`).
+        for (extra_idx, pk) in extra_pubkeys.iter().enumerate() {
+            for existing in &self.slots {
+                if existing.extra_pubkeys.get(extra_idx) == Some(pk) {
+                    return Err(format!(
+                        "Device keypool collides with '{}' at rotated address index {}.",
+                        existing.label,
+                        extra_idx + 1
+                    ));
+                }
+            }
+        }
         let target_idx = if self
             .slots
             .get(self.active_device_slot)
@@ -1238,35 +1263,45 @@ impl SetupWizardState {
             let account = self.account;
             let done = Arc::new(AtomicUsize::new(0));
             let done_bg = Arc::clone(&done);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
             let (tx, rx) = mpsc::channel();
             std::thread::Builder::new()
                 .name("scruple-paper-reserve".into())
                 .spawn(move || {
-                    let res = derive_pubkey_pool_from_ephemeral_mnemonic_with_progress(
+                    let res = derive_pubkey_pool_from_ephemeral_mnemonic_cancellable(
                         entered.as_str(),
                         account,
                         0,
                         total_derive,
+                        &cancel_bg,
                         |c, _| {
                             done_bg.store(c, Ordering::Relaxed);
                             if let Some(ctx) = &repaint_ctx {
                                 ctx.request_repaint();
                             }
                         },
-                    )
-                    .map_err(|e| e.to_string())
-                    .map(|mut all| {
-                        let reserve = all.split_off(pool_len);
-                        PoolDeriveOutcome::PaperBackupPool {
-                            slot_idx,
-                            pool: all,
-                            reserve,
-                        }
-                    });
+                    );
                     drop(entered);
-                    let _ = tx.send(res);
-                    if let Some(ctx) = &repaint_ctx {
-                        ctx.request_repaint();
+                    match res {
+                        Ok(Some(mut all)) => {
+                            let reserve = all.split_off(pool_len);
+                            let _ = tx.send(Ok(PoolDeriveOutcome::PaperBackupPool {
+                                slot_idx,
+                                pool: all,
+                                reserve,
+                            }));
+                            if let Some(ctx) = &repaint_ctx {
+                                ctx.request_repaint();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            if let Some(ctx) = &repaint_ctx {
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                 })
                 .expect("spawn paper backup pool thread");
@@ -1277,6 +1312,7 @@ impl SetupWizardState {
                 ),
                 done,
                 total: total_derive,
+                cancel,
                 rx,
             });
             return Ok(false);
@@ -1408,35 +1444,45 @@ impl SetupWizardState {
             let account = self.account;
             let done = Arc::new(AtomicUsize::new(0));
             let done_bg = Arc::clone(&done);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
             let (tx, rx) = mpsc::channel();
             std::thread::Builder::new()
                 .name("scruple-paper-import-pool".into())
                 .spawn(move || {
-                    let res = derive_pubkey_pool_from_ephemeral_mnemonic_with_progress(
+                    let res = derive_pubkey_pool_from_ephemeral_mnemonic_cancellable(
                         phrase.as_str(),
                         account,
                         0,
                         total_derive,
+                        &cancel_bg,
                         |c, _| {
                             done_bg.store(c, Ordering::Relaxed);
                             if let Some(ctx) = &repaint_ctx {
                                 ctx.request_repaint();
                             }
                         },
-                    )
-                    .map_err(|e| e.to_string())
-                    .map(|mut all| {
-                        let reserve = all.split_off(pool_len);
-                        PoolDeriveOutcome::PaperBackupPool {
-                            slot_idx,
-                            pool: all,
-                            reserve,
-                        }
-                    });
+                    );
                     drop(phrase);
-                    let _ = tx.send(res);
-                    if let Some(ctx) = &repaint_ctx {
-                        ctx.request_repaint();
+                    match res {
+                        Ok(Some(mut all)) => {
+                            let reserve = all.split_off(pool_len);
+                            let _ = tx.send(Ok(PoolDeriveOutcome::PaperBackupPool {
+                                slot_idx,
+                                pool: all,
+                                reserve,
+                            }));
+                            if let Some(ctx) = &repaint_ctx {
+                                ctx.request_repaint();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string()));
+                            if let Some(ctx) = &repaint_ctx {
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                 })
                 .expect("spawn paper backup import pool thread");
@@ -1444,6 +1490,7 @@ impl SetupWizardState {
                 label: format!("Deriving Paper Backup public keys ({pool_len} active + reserve)…"),
                 done,
                 total: total_derive,
+                cancel,
                 rx,
             });
             return Ok(false);
@@ -1870,9 +1917,15 @@ pub fn compute_vault_balances_multi(
                 }
             }
         } else {
-            addr_to_vault.insert(vault_root, vault_root);
-            if is_active {
-                active_vault_addr_set.insert(vault_root);
+            // Defense-in-depth: if a single rotated index in a malformed legacy file fails,
+            // derive valid indices individually instead of silently hiding all rotated funds.
+            for idx in 0..pool {
+                if let Ok(h) = vault.addr_hash_at(idx) {
+                    addr_to_vault.insert(h, vault_root);
+                    if is_active {
+                        active_vault_addr_set.insert(h);
+                    }
+                }
             }
         }
     }
@@ -2916,6 +2969,12 @@ impl MultisigState {
         let addr = desc.address().map_err(|e| e.to_string())?;
         self.derived_descriptor = Some(desc.clone());
         self.derived_address = Some(addr.clone());
+        self.active_receive_index = 0;
+        self.active_receive_address = None;
+        self.vault_utxos.clear();
+        self.active_used_hashes.clear();
+        self.active_activity.clear();
+        self.last_activity_key = None;
         self.derive_error = None;
         Ok((desc, addr))
     }
@@ -3914,6 +3973,26 @@ mod tests {
         assert_eq!(
             detect_partial_tx_broadcast(&chain, &desktop_ptx),
             Some(SpendBroadcastStatus::Confirmed { height: expected_h })
+        );
+    }
+
+    #[test]
+    fn manual_derive_vault_clears_stale_rotating_receive_address() {
+        let (pk1, _) = scruple::crypto::generate_keypair_from_seed([0x41; 32]);
+        let (pk2, _) = scruple::crypto::generate_keypair_from_seed([0x42; 32]);
+        let mut st = MultisigState::default();
+        // Simulate previously viewing a saved rotating vault
+        st.active_receive_index = 4;
+        st.active_receive_address = Some("xsl1stale_previous_vault_addr".into());
+        st.threshold = 2;
+        st.pubkeys_text = format!("{}\n{}", hex::encode(pk1), hex::encode(pk2));
+
+        let (_desc, manual_addr) = st.derive_vault().expect("derive manual vault");
+        assert_eq!(st.active_receive_index, 0);
+        assert_eq!(st.active_receive_address, None);
+        assert_eq!(
+            st.current_receive_address().as_deref(),
+            Some(manual_addr.as_str())
         );
     }
 }

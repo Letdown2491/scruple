@@ -423,8 +423,8 @@ pub fn derive_multisig_keypair(
     account: u32,
     index: u32,
 ) -> ([u8; PK_LEN], Vec<u8>) {
-    let child_seed = derive_multisig_child_seed(master_seed, account, index);
-    generate_keypair_from_seed(child_seed)
+    let child_seed = zeroize::Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
+    generate_keypair_from_seed(*child_seed)
 }
 
 /// Deterministically derive ONLY the 83-byte SQIsign Level 1 public key for multisig HD
@@ -433,6 +433,75 @@ pub fn derive_multisig_pubkey(master_seed: &[u8; 64], account: u32, index: u32) 
     let (pk, mut sk) = derive_multisig_keypair(master_seed, account, index);
     sk.zeroize();
     pk
+}
+
+/// Derive a contiguous range of `count` multisig HD public keys starting at `start_index`,
+/// parallelized across available CPU cores, immediately zeroizing every temporary secret key.
+///
+/// Checks `cancel` between key derivations and returns `None` promptly if cancelled.
+pub fn derive_multisig_pubkey_pool_cancellable<F>(
+    master_seed: &[u8; 64],
+    account: u32,
+    start_index: u32,
+    count: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+) -> Option<Vec<[u8; PK_LEN]>>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(count)
+        .max(1);
+    if threads == 1 || count < 4 {
+        let mut out = Vec::with_capacity(count);
+        for offset in 0..count {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let idx = start_index.saturating_add(offset as u32);
+            out.push(derive_multisig_pubkey(master_seed, account, idx));
+            on_progress(offset + 1, count);
+        }
+        return Some(out);
+    }
+
+    let mut out = vec![[0u8; PK_LEN]; count];
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let chunk_size = count.div_ceil(threads);
+    let on_progress_ref = &on_progress;
+    let done_ref = &done;
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, slice) in out.chunks_mut(chunk_size).enumerate() {
+            let base = start_index.saturating_add((chunk_idx * chunk_size) as u32);
+            scope.spawn(move || {
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = base.saturating_add(i as u32);
+                    *slot = derive_multisig_pubkey(master_seed, account, idx);
+                    let completed =
+                        done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    on_progress_ref(completed, count);
+                }
+            });
+        }
+    });
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Derive a contiguous range of `count` multisig HD public keys starting at `start_index`,
@@ -449,45 +518,16 @@ pub fn derive_multisig_pubkey_pool_with_progress<F>(
 where
     F: Fn(usize, usize) + Sync,
 {
-    if count == 0 {
-        return Vec::new();
-    }
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(count)
-        .max(1);
-    if threads == 1 || count < 4 {
-        let mut out = Vec::with_capacity(count);
-        for offset in 0..count {
-            let idx = start_index.saturating_add(offset as u32);
-            out.push(derive_multisig_pubkey(master_seed, account, idx));
-            on_progress(offset + 1, count);
-        }
-        return out;
-    }
-
-    let mut out = vec![[0u8; PK_LEN]; count];
-    let done = std::sync::atomic::AtomicUsize::new(0);
-    let chunk_size = count.div_ceil(threads);
-    let on_progress_ref = &on_progress;
-    let done_ref = &done;
-
-    std::thread::scope(|scope| {
-        for (chunk_idx, slice) in out.chunks_mut(chunk_size).enumerate() {
-            let base = start_index.saturating_add((chunk_idx * chunk_size) as u32);
-            scope.spawn(move || {
-                for (i, slot) in slice.iter_mut().enumerate() {
-                    let idx = base.saturating_add(i as u32);
-                    *slot = derive_multisig_pubkey(master_seed, account, idx);
-                    let completed =
-                        done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    on_progress_ref(completed, count);
-                }
-            });
-        }
-    });
-    out
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    derive_multisig_pubkey_pool_cancellable(
+        master_seed,
+        account,
+        start_index,
+        count,
+        &never_cancel,
+        on_progress,
+    )
+    .unwrap_or_default()
 }
 
 /// Derive a contiguous range of `count` multisig HD public keys starting at `start_index` in

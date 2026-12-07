@@ -1428,8 +1428,37 @@ impl ScrupleApp {
                             .color(p.text_secondary),
                     );
                     ui.add_space(12.0);
-                    let qr_px = if payload.len() > 500 { 340.0 } else { 250.0 };
-                    qr_card(ui, p, payload, qr_px);
+                    if payload.len() <= scruple::multisig_qr::MAX_SINGLE_QR_CHARS {
+                        let qr_px = if payload.len() > 500 { 340.0 } else { 250.0 };
+                        qr_card(ui, p, payload, qr_px);
+                    } else if let Ok(frames) = scruple::multisig_qr::encode_chunked_qr(
+                        payload,
+                        scruple::multisig_qr::DEFAULT_QR_CHUNK_CHARS,
+                    ) {
+                        let t = ui.input(|i| i.time);
+                        let frame_idx = ((t / 0.36) as usize) % frames.len().max(1);
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(360));
+                        qr_card(ui, p, &frames[frame_idx], 280.0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Animated QR · Frame {} / {} — for fastest sync, Copy Code below or use Backup Vault Config (.json)",
+                                frame_idx + 1,
+                                frames.len()
+                            ))
+                            .font(FontId::new(11.0, FontFamily::Proportional))
+                            .color(p.text_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Payload too large for QR — use Copy Code below or export .scruple-vault.json from Vault Details.",
+                            )
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.warning),
+                        );
+                    }
                     if let Some(code) = security_code {
                         ui.add_space(12.0);
                         inset_well(ui, p, |ui| {
