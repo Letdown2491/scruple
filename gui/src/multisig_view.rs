@@ -527,25 +527,28 @@ impl ScrupleApp {
                 inset_well(ui, p, |ui| {
                     card_eyebrow(ui, p, "Configure Keys 3, 4 & 5");
                     ui.add_space(6.0);
-                    for idx in 0..3 {
+                    for (idx, slot_kind) in self
+                        .multisig
+                        .wizard
+                        .three_of_five_kinds
+                        .iter_mut()
+                        .enumerate()
+                    {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!("Key {}:", idx + 3))
                                     .font(FontId::new(12.5, font_semibold()))
                                     .color(p.text_primary),
                             );
-                            let mut k = self.multisig.wizard.three_of_five_kinds[idx];
-                            if segmented_control(
+                            segmented_control(
                                 ui,
                                 p,
-                                &mut k,
+                                slot_kind,
                                 &[
                                     (ExtraSlotKind::Device, "Pair Device (Phone / PC)"),
                                     (ExtraSlotKind::PaperBackup, "Paper Backup (Offline)"),
                                 ],
-                            ) {
-                                self.multisig.wizard.three_of_five_kinds[idx] = k;
-                            }
+                            );
                         });
                         ui.add_space(4.0);
                     }
@@ -604,24 +607,27 @@ impl ScrupleApp {
                     if self.multisig.wizard.preset == VaultPreset::Custom {
                         self.multisig.wizard.sync_custom_slots();
                         ui.add_space(6.0);
-                        for idx in 0..self.multisig.wizard.custom_extra_kinds.len() {
+                        for (idx, slot_kind) in self
+                            .multisig
+                            .wizard
+                            .custom_extra_kinds
+                            .iter_mut()
+                            .enumerate()
+                        {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("Key {}:", idx + 2))
                                         .color(p.text_secondary),
                                 );
-                                let mut k = self.multisig.wizard.custom_extra_kinds[idx];
-                                if segmented_control(
+                                segmented_control(
                                     ui,
                                     p,
-                                    &mut k,
+                                    slot_kind,
                                     &[
                                         (ExtraSlotKind::Device, "Pair / Paste Key"),
                                         (ExtraSlotKind::PaperBackup, "Paper Backup"),
                                     ],
-                                ) {
-                                    self.multisig.wizard.custom_extra_kinds[idx] = k;
-                                }
+                                );
                             });
                         }
                     }
