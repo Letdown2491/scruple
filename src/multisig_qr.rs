@@ -1097,10 +1097,10 @@ impl FinalVaultPayload {
         // Also enforce per-index pubkey uniqueness across all cosigners for every rotated index
         // (`1..pool_size`) so no duplicate key in a pool can break rotated descriptor derivation.
         for extra_idx in 0..expected_extra {
-            for i in 0..self.cosigners.len() {
-                let pk_i = self.cosigners[i].extra_pubkeys[extra_idx];
-                for j in (i + 1)..self.cosigners.len() {
-                    if pk_i == self.cosigners[j].extra_pubkeys[extra_idx] {
+            for (i, c_i) in self.cosigners.iter().enumerate() {
+                let pk_i = c_i.extra_pubkeys[extra_idx];
+                for c_j in &self.cosigners[(i + 1)..] {
+                    if pk_i == c_j.extra_pubkeys[extra_idx] {
                         return Err(MultisigQrError::InvalidParams(format!(
                             "duplicate cosigner public key at rotated pool index {}",
                             extra_idx + 1

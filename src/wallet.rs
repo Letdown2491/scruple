@@ -4264,9 +4264,10 @@ impl MultisigVault {
         // no malformed pool can break rotated address derivation.
         let pool_len = expected_pool_len.unwrap_or(1);
         for idx in 1..pool_len {
-            for i in 0..pools.len() {
-                for j in (i + 1)..pools.len() {
-                    if pools[i][idx] == pools[j][idx] {
+            for (i, pool_i) in pools.iter().enumerate() {
+                let pk_i = pool_i[idx];
+                for pool_j in &pools[(i + 1)..] {
+                    if pk_i == pool_j[idx] {
                         return Err(WalletError::Msg(format!(
                             "duplicate cosigner public key at rotated pool index {idx}"
                         )));
