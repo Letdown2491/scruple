@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.5] - 2026-12-07
+
+Major Shared Vault (M-of-N SQIsign multisig) release featuring privacy-first rotating HD vault addresses, vault activity history, disaster-resilient dual recovery, zero-firewall Wi-Fi pairing with Scruple Android, and built-in webcam QR scanning (no consensus changes).
+
+### Added
+- **Privacy-First Rotating HD Multisig Vaults (`src/crypto.rs`, `src/wallet.rs`, #25):**
+  - Pre-derived 500-address deterministic HD SQIsign keypool (`250` even receive + `250` odd change addresses) using `BLAKE3("scruple-ms-hd-v1" || master_seed || account || index)` while remaining 100% backwards-compatible with existing single-address vaults at `(0, 0)`.
+  - Pre-derives a 2,500-key Paper Backup public reserve strictly in volatile RAM before zeroizing the 24 words so future pool extensions only need PC + Phone.
+  - Auto-rotates receive addresses to the lowest unused even index, routes spend change to the lowest unused odd index, supports multi-address `PartialTx::propose_multi_with_fee_rate`, and derives signing keys `sk_k` on-the-fly from the HD master seed (never persisting 500 secret keys to disk).
+- **Guided Multisig Pairing (`xslms1:`), Zero-Firewall Wi-Fi Handoff & Webcam QR Scanner (`src/multisig_qr.rs`, `gui/src/pairing.rs`, `gui/src/webcam_qr.rs`, #25):**
+  - Binary BLAKE3-authenticated `xslms1:` wire protocol (`i`, `r`, `v`, `k`, `p`) with SQIsign v1/v2 Proof-of-Possession, 8-digit Security Codes, and chunked animated QR framing (`xslms1:c:`) for air-gapped fallback.
+  - Reverse-LAN instant Wi-Fi handoff (`xslms1:l:`) allowing Desktop to make outbound LAN TCP connections to Scruple Android (transferring Step-2 keypools and pushing Step-4 Final Vaults automatically in ~25ms with zero desktop firewall configuration).
+  - Pure-Rust Linux V4L2 MMAP webcam QR scanner (`rqrr` + `image`) with multi-pass adaptive binarization, unsharp deblurring, sticky winning-pass lock, and live animated QR frame progress.
+- **Disaster-Resilient Dual Vault Recovery & Streamlined Vault UI (`gui/src/multisig.rs`, `gui/src/multisig_view.rs`, `gui/src/dialogs.rs`, #25):**
+  - Exportable zero-secret `.scruple-vault.json` public vault config backup (`VaultBackupConfig`, BLAKE3 checksum) surviving loss of a device and its seed phrase, plus pure all-`N` seed phrase recovery (`recover_vault_from_mnemonics`) with gap-limit scanning and volatile-RAM emergency Paper Backup cosigning.
+  - Simplified balance-first Hero Vault Card with confirmed + pending mempool balance accounting, live phone-broadcast spend detection with celebratory feedback, and full **Vault Activity** history opening `Dialog::TxDetail`.
+
+### Security
+- Updated `serde_json` to `1.0.157` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`).
+- Enforced per-index rotated pubkey distinctness across cosigners, byte-safe UTF-8 prefix checks, cancellable keypool derivation, child-seed zeroization, and private-LAN IPv4 binding on ephemeral pairing listeners.
+
 ## [0.0.4] - 2026-12-06
 
 Includes everything from unpublished `0.0.3` plus critical GUI rescan, upgrade data-dir compatibility, and cross-platform release CI fixes (no consensus changes).
@@ -97,7 +118,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.4...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.5...HEAD
+[0.0.5]: https://github.com/scruple-money/scruple/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.4
 [0.0.3]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/scruple-money/scruple/compare/v0.0.1...v0.0.2
