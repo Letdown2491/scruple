@@ -1373,8 +1373,18 @@ fn rotating_vault_multi_address_spend_backup_and_dual_recovery() {
         2,
         0,
         vec![
-            ("Desktop PC".into(), CosignerRole::Desktop, pc_pool.clone(), None),
-            ("Phone".into(), CosignerRole::Phone, phone_pool.clone(), None),
+            (
+                "Desktop PC".into(),
+                CosignerRole::Desktop,
+                pc_pool.clone(),
+                None,
+            ),
+            (
+                "Phone".into(),
+                CosignerRole::Phone,
+                phone_pool.clone(),
+                None,
+            ),
             (
                 "Paper Backup".into(),
                 CosignerRole::OfflineBackup,
@@ -1447,8 +1457,12 @@ fn rotating_vault_multi_address_spend_backup_and_dual_recovery() {
     // Phone signs both #0 AND #2 on-the-fly from HD master seed (2 signatures added!)
     assert_eq!(ptx.sign_with_wallet(&phone).unwrap(), 2);
 
-    let tx = ptx.finalize().expect("finalize multi-address rotating vault spend");
-    let (txid, _) = chain.add_to_mempool(tx).expect("mempool accept multi-address spend");
+    let tx = ptx
+        .finalize()
+        .expect("finalize multi-address rotating vault spend");
+    let (txid, _) = chain
+        .add_to_mempool(tx)
+        .expect("mempool accept multi-address spend");
     let (blk, _, _) = chain
         .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
         .unwrap();
@@ -1475,8 +1489,9 @@ fn rotating_vault_multi_address_spend_backup_and_dual_recovery() {
     assert!(bad_cfg.into_validated_vault(Network::Devnet).is_err());
 
     // Spend the change UTXO sitting on odd address #1 using PC + Paper Backup (volatile RAM)!
-    let change_desc_map: BTreeMap<_, _> =
-        [(change1, restored_a.descriptor_at(1).unwrap())].into_iter().collect();
+    let change_desc_map: BTreeMap<_, _> = [(change1, restored_a.descriptor_at(1).unwrap())]
+        .into_iter()
+        .collect();
     let (mut emergency_ptx, _) = PartialTx::propose_multi_with_fee_rate(
         &change_desc_map,
         restored_a.addr_hash_at(3).unwrap(),
@@ -1531,13 +1546,19 @@ fn rotating_vault_multi_address_spend_backup_and_dual_recovery() {
     )
     .unwrap();
     assert_eq!(restored_b.id, vault.id);
-    assert_eq!(restored_b.security_code(Network::Devnet).unwrap(), vault.security_code(Network::Devnet).unwrap());
+    assert_eq!(
+        restored_b.security_code(Network::Devnet).unwrap(),
+        vault.security_code(Network::Devnet).unwrap()
+    );
     assert_eq!(highest_used, Some(2));
     assert_eq!(used_count, 3);
     assert_eq!(restored_b.next_receive_index, 4);
     assert_eq!(restored_b.next_change_index, 3);
     for idx in 0..6 {
-        assert_eq!(restored_b.addr_hash_at(idx).unwrap(), vault.addr_hash_at(idx).unwrap());
+        assert_eq!(
+            restored_b.addr_hash_at(idx).unwrap(),
+            vault.addr_hash_at(idx).unwrap()
+        );
     }
 
     // Finally test Pool Extension (+4 keys) using Paper Backup's pre-derived reserve (no paper phrase needed!)

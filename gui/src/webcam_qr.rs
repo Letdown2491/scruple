@@ -346,8 +346,8 @@ fn otsu_threshold_above(src: &[u8], min_luma: u8) -> Option<u8> {
     let mut sum_b = 0u64;
     let mut best_var = 0.0f64;
     let mut best_t = min_luma;
-    for t in (min_luma as usize)..255 {
-        w_b += hist[t];
+    for (t, &cnt) in hist.iter().enumerate().take(255).skip(min_luma as usize) {
+        w_b += cnt;
         if w_b == 0 {
             continue;
         }
@@ -355,7 +355,7 @@ fn otsu_threshold_above(src: &[u8], min_luma: u8) -> Option<u8> {
         if w_f == 0 {
             break;
         }
-        sum_b += (t as u64) * hist[t];
+        sum_b += (t as u64) * cnt;
         let m_b = (sum_b as f64) / (w_b as f64);
         let m_f = ((sum_all - sum_b) as f64) / (w_f as f64);
         let diff = m_b - m_f;
@@ -404,9 +404,9 @@ fn run_decode_pass(pass: usize, width: usize, height: usize, luma: &[u8]) -> Opt
             let (ox, oy, cw, ch) = center_crop_bounds(width, height);
             let crop = crop_luma(width, height, luma, ox, oy, cw, ch);
             if let Some(t) = otsu_threshold_above(&crop, 85) {
-                if let Some(s) = try_rqrr_decode(cw, ch, |x, y| {
-                    if crop[y * cw + x] <= t { 0 } else { 255 }
-                }) {
+                if let Some(s) =
+                    try_rqrr_decode(cw, ch, |x, y| if crop[y * cw + x] <= t { 0 } else { 255 })
+                {
                     return Some(s);
                 }
             }
@@ -629,6 +629,7 @@ pub fn grey_to_luma_and_mirrored_preview(
 struct SharedScannerState {
     latest_preview: Option<(u64, ColorImage)>,
     detected_qrs: VecDeque<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     last_emitted_qr: Option<String>,
     decoded_count: u64,
     last_error: Option<String>,
@@ -1237,13 +1238,9 @@ mod linux_v4l2 {
                         if let Some(ctx) = &repaint_ctx {
                             ctx.request_repaint();
                         }
-                        if let Some(code) = decode_qr_for_live_frame_sticky(
-                            fw,
-                            fh,
-                            &luma,
-                            seq,
-                            &mut sticky_pass,
-                        ) {
+                        if let Some(code) =
+                            decode_qr_for_live_frame_sticky(fw, fh, &luma, seq, &mut sticky_pass)
+                        {
                             if let Ok(mut g) = shared_bg.lock() {
                                 let is_dup = g.last_emitted_qr.as_deref() == Some(code.as_str());
                                 if !is_dup {
@@ -1418,7 +1415,8 @@ mod tests {
                         for dx in 0..scale {
                             let px = ox + (mx + quiet) * scale + dx;
                             let py = oy + (my + quiet) * scale + dy;
-                            let grad = 115u8.saturating_add((((mx * scale) * 28) / phone_size) as u8);
+                            let grad =
+                                115u8.saturating_add((((mx * scale) * 28) / phone_size) as u8);
                             frame[py * frame_w + px] = grad;
                         }
                     }
@@ -1451,7 +1449,9 @@ mod tests {
         let mut sticky = None;
         let mut locked = None;
         for seq in 0..8 {
-            if let Some(s) = decode_qr_for_live_frame_sticky(frame_w, frame_h, &blurred, seq, &mut sticky) {
+            if let Some(s) =
+                decode_qr_for_live_frame_sticky(frame_w, frame_h, &blurred, seq, &mut sticky)
+            {
                 locked = Some(s);
                 break;
             }

@@ -3946,8 +3946,7 @@ pub fn unpack_pubkey_pool_b64(b64: &str) -> Result<Vec<[u8; PK_LEN]>, WalletErro
         )));
     }
     let mut out = Vec::with_capacity(count);
-    for chunk in raw.chunks_exact(PK_LEN) {
-        let pk: [u8; PK_LEN] = chunk.try_into().expect("83-byte chunk");
+    for &pk in raw.as_chunks::<PK_LEN>().0 {
         out.push(pk);
     }
     Ok(out)
@@ -4400,7 +4399,10 @@ impl MultisigVault {
 
     /// Find the lowest unused even receive index (`>= self.next_receive_index & !1`) not present
     /// in `used_hashes`. For legacy single-address vaults (`pool_size == 1`), always returns `0`.
-    pub fn next_unused_receive_index(&self, used_hashes: &HashSet<Hash32>) -> Result<u32, WalletError> {
+    pub fn next_unused_receive_index(
+        &self,
+        used_hashes: &HashSet<Hash32>,
+    ) -> Result<u32, WalletError> {
         let pool = self.pool_size();
         if pool <= 1 {
             return Ok(0);
@@ -4426,7 +4428,10 @@ impl MultisigVault {
 
     /// Find the lowest unused odd change index (`>= odd(self.next_change_index)`) not present in
     /// `used_hashes`. For legacy single-address vaults (`pool_size == 1`), returns `0`.
-    pub fn next_unused_change_index(&self, used_hashes: &HashSet<Hash32>) -> Result<u32, WalletError> {
+    pub fn next_unused_change_index(
+        &self,
+        used_hashes: &HashSet<Hash32>,
+    ) -> Result<u32, WalletError> {
         let pool = self.pool_size();
         if pool <= 1 {
             return Ok(0);
@@ -4457,7 +4462,10 @@ impl MultisigVault {
     /// Return the address index matching `addr_hash` within `0..pool_size`, if any.
     pub fn find_address_index(&self, addr_hash: &Hash32) -> Result<Option<u32>, WalletError> {
         let all = self.all_descriptors_up_to(self.pool_size())?;
-        Ok(all.into_iter().find(|(_, h, _)| h == addr_hash).map(|(i, _, _)| i))
+        Ok(all
+            .into_iter()
+            .find(|(_, h, _)| h == addr_hash)
+            .map(|(i, _, _)| i))
     }
 
     /// Extend this vault's active address pool by `extra_count` keys (`old_pool..old_pool+extra_count`).

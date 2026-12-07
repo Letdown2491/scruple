@@ -664,8 +664,9 @@ impl ScrupleApp {
         });
 
         if start_step2 {
+            type PcInitInfo = ([u8; 83], Option<zeroize::Zeroizing<[u8; 64]>>);
             let want_rotating = self.multisig.wizard.enable_rotating_addresses;
-            let pc_info_res: Result<([u8; 83], Option<zeroize::Zeroizing<[u8; 64]>>), String> = {
+            let pc_info_res: Result<PcInitInfo, String> = {
                 let mut guard = self.active_wallet.lock().unwrap();
                 match guard.as_mut() {
                     Some(aw) => {
@@ -1914,11 +1915,7 @@ impl ScrupleApp {
                         }
                         ui.ctx().request_repaint_after(Duration::from_millis(360));
                     }
-                    let frame_idx = self
-                        .multisig
-                        .wizard
-                        .final_qr_frame_idx
-                        .min(frame_count - 1);
+                    let frame_idx = self.multisig.wizard.final_qr_frame_idx.min(frame_count - 1);
                     let cur_qr = self.multisig.wizard.final_qr_frames[frame_idx].clone();
                     let full_qr = self
                         .multisig
@@ -2707,8 +2704,14 @@ impl ScrupleApp {
                         card_eyebrow(ui, p, &addr_title);
                         if is_rotating {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_pill_button(ui, p, "New Address", Some(Icon::Refresh), None)
-                                    .clicked()
+                                if small_pill_button(
+                                    ui,
+                                    p,
+                                    "New Address",
+                                    Some(Icon::Refresh),
+                                    None,
+                                )
+                                .clicked()
                                 {
                                     rotate_receive_addr = true;
                                 }
@@ -2748,7 +2751,9 @@ impl ScrupleApp {
                             let pool_n = meta.pool_size();
                             let res_n = meta.backup_reserve_size();
                             let pool_info = if res_n > 0 {
-                                format!("{used_n} / {pool_n} addresses used · +{res_n} backup reserve")
+                                format!(
+                                    "{used_n} / {pool_n} addresses used · +{res_n} backup reserve"
+                                )
                             } else {
                                 format!("{used_n} / {pool_n} addresses used")
                             };
@@ -2808,32 +2813,19 @@ impl ScrupleApp {
                             open_url = Some(vault_url);
                         }
                         if let Some(meta) = &active_meta {
-                            let confirm_del =
-                                self.multisig.pending_delete_vault_id.as_deref()
-                                    == Some(meta.id.as_str());
+                            let confirm_del = self.multisig.pending_delete_vault_id.as_deref()
+                                == Some(meta.id.as_str());
                             if confirm_del {
-                                if small_pill_button(
-                                    ui,
-                                    p,
-                                    "Confirm Remove",
-                                    None,
-                                    Some(p.danger),
-                                )
-                                .clicked()
+                                if small_pill_button(ui, p, "Confirm Remove", None, Some(p.danger))
+                                    .clicked()
                                 {
                                     delete_vault_id = Some(meta.id.clone());
                                 }
                                 if small_pill_button(ui, p, "Keep", None, None).clicked() {
                                     self.multisig.pending_delete_vault_id = None;
                                 }
-                            } else if small_pill_button(
-                                ui,
-                                p,
-                                "Remove Vault",
-                                None,
-                                Some(p.danger),
-                            )
-                            .clicked()
+                            } else if small_pill_button(ui, p, "Remove Vault", None, Some(p.danger))
+                                .clicked()
                             {
                                 self.multisig.pending_delete_vault_id = Some(meta.id.clone());
                             }
@@ -3270,11 +3262,8 @@ impl ScrupleApp {
                             }
                         }
 
-                        let local_already_signed = self
-                            .multisig
-                            .partial_tx
-                            .as_ref()
-                            .is_some_and(|ptx| {
+                        let local_already_signed =
+                            self.multisig.partial_tx.as_ref().is_some_and(|ptx| {
                                 ptx.multisig_descriptors.iter().any(|d| {
                                     d.pubkeys.iter().any(|pk| {
                                         let h = hex::encode(pk);
@@ -3385,7 +3374,8 @@ impl ScrupleApp {
                                                 })
                                             })
                                             .unwrap_or_else(|_| {
-                                                let pk_lc = c.pubkey_hex.trim().to_ascii_lowercase();
+                                                let pk_lc =
+                                                    c.pubkey_hex.trim().to_ascii_lowercase();
                                                 sum.valid_signer_pubkeys.contains(&pk_lc)
                                             });
                                         let txt = if signed {
@@ -3406,13 +3396,7 @@ impl ScrupleApp {
                                 }
                             });
                             ui.add_space(4.0);
-                            progress_bar(
-                                ui,
-                                p,
-                                frac,
-                                if ok { p.success } else { p.accent },
-                                5.0,
-                            );
+                            progress_bar(ui, p, frac, if ok { p.success } else { p.accent }, 5.0);
                         }
 
                         ui.add_space(12.0);
@@ -3439,8 +3423,9 @@ impl ScrupleApp {
                                 }
                             }
 
-                            if !sum.ready_to_finalize && !self.multisig.show_cosign_qr {
-                                if action_button(
+                            if !sum.ready_to_finalize
+                                && !self.multisig.show_cosign_qr
+                                && action_button(
                                     ui,
                                     p,
                                     "Show Phone QR",
@@ -3454,9 +3439,8 @@ impl ScrupleApp {
                                     false,
                                 )
                                 .clicked()
-                                {
-                                    self.multisig.show_cosign_qr = true;
-                                }
+                            {
+                                self.multisig.show_cosign_qr = true;
                             }
 
                             if sum.ready_to_finalize
@@ -3645,11 +3629,7 @@ impl ScrupleApp {
                                             "Sign in RAM & Erase Phrase",
                                             Some(Icon::Check),
                                             ButtonTone::Primary,
-                                            !self
-                                                .multisig
-                                                .emergency_phrase_input
-                                                .trim()
-                                                .is_empty(),
+                                            !self.multisig.emergency_phrase_input.trim().is_empty(),
                                             false,
                                         )
                                         .clicked()
@@ -3936,8 +3916,7 @@ impl ScrupleApp {
 
                     ui.add_space(10.0);
                     let tx_url = explorer::tx_url(&cel.txid_hex);
-                    let tx_tip =
-                        explorer::explorer_tooltip("transaction", &tx_url, self.network);
+                    let tx_tip = explorer::explorer_tooltip("transaction", &tx_url, self.network);
                     ui.horizontal(|ui| {
                         let row_w = 240.0_f32.min(ui.available_width());
                         let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
@@ -4035,10 +4014,8 @@ impl ScrupleApp {
                             let raw = self.multisig.partial_json_input.clone();
                             match self.multisig.load_partial_input(&raw, Some(self.network)) {
                                 Ok(()) => {
-                                    status_update = Some((
-                                        false,
-                                        "Loaded & validated cosign request.".into(),
-                                    ));
+                                    status_update =
+                                        Some((false, "Loaded & validated cosign request.".into()));
                                 }
                                 Err(e) => {
                                     self.multisig.partial_error = Some(e.clone());
@@ -4129,7 +4106,10 @@ impl ScrupleApp {
                                 Ok(n) => {
                                     status_update = Some((
                                         false,
-                                        format!("Merged {n} new signature(s) from {}", path.display()),
+                                        format!(
+                                            "Merged {n} new signature(s) from {}",
+                                            path.display()
+                                        ),
                                     ));
                                 }
                                 Err(e) => {
@@ -4780,7 +4760,7 @@ impl ScrupleApp {
                                     }
                                 }
                                 if changed {
-                                    let _ = self.save_active_wallet();
+                                    self.save_active_wallet();
                                 }
                             }
                         }
@@ -4803,7 +4783,12 @@ impl ScrupleApp {
         let Some(vid) = vault_id else {
             return;
         };
-        let key = (vid.clone(), snap.height, snap.tip_hash.clone(), snap.mempool_len);
+        let key = (
+            vid.clone(),
+            snap.height,
+            snap.tip_hash.clone(),
+            snap.mempool_len,
+        );
         if self.multisig.last_activity_key.as_ref() != Some(&key) && !self.multisig.activity_loading
         {
             let hashes: HashSet<Hash32> = if let Some(v) = active_vault {

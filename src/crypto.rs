@@ -423,7 +423,8 @@ pub fn derive_multisig_keypair(
     account: u32,
     index: u32,
 ) -> ([u8; PK_LEN], Vec<u8>) {
-    let child_seed = zeroize::Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
+    let child_seed =
+        zeroize::Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
     generate_keypair_from_seed(*child_seed)
 }
 
@@ -490,8 +491,7 @@ where
                     }
                     let idx = base.saturating_add(i as u32);
                     *slot = derive_multisig_pubkey(master_seed, account, idx);
-                    let completed =
-                        done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let completed = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     on_progress_ref(completed, count);
                 }
             });

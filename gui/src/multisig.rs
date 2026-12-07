@@ -7,7 +7,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
 use scruple::chain::ChainState;
-use scruple::p2p::NodeContext;
 #[cfg(test)]
 use scruple::crypto::format_address;
 use scruple::crypto::{
@@ -21,6 +20,7 @@ use scruple::multisig_qr::{
     KeySharePayload, LanHandoffPointer, MultisigQrMessage, PairingInvite, PairingResponse,
     VaultCosignerEntry, DEFAULT_QR_CHUNK_CHARS, MAX_SINGLE_QR_CHARS,
 };
+use scruple::p2p::NodeContext;
 use scruple::params::{
     Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, MAX_MULTISIG_KEYS, MIN_RELAY_FEE_PER_BYTE,
 };
@@ -1587,11 +1587,9 @@ impl SetupWizardState {
         let code = payload.security_code().map_err(|e| e.to_string())?;
 
         if self.enable_lan_fast_pair {
-            if let Ok(Some(srv)) = LanVaultSyncServer::start_lan(
-                self.session_id,
-                qr_full.clone(),
-                repaint_ctx.clone(),
-            ) {
+            if let Ok(Some(srv)) =
+                LanVaultSyncServer::start_lan(self.session_id, qr_full.clone(), repaint_ctx.clone())
+            {
                 self.lan_vault_server = Some(srv);
             }
         }
@@ -2105,16 +2103,17 @@ pub fn spawn_vault_activity_scan(
                         for h in (cur_low..=cur_high).rev() {
                             if let Some(block) = c.get_block_by_height(h) {
                                 let has_vault_activity_hint = block.transactions.iter().any(|t| {
-                                    t.outputs.iter().any(|o| vault_hashes.contains(&o.addr_hash))
+                                    t.outputs
+                                        .iter()
+                                        .any(|o| vault_hashes.contains(&o.addr_hash))
                                         || !t.is_coinbase()
                                 });
-                                let prevouts = if has_vault_activity_hint
-                                    && block.transactions.len() > 1
-                                {
-                                    c.resolve_block_prevouts(&block)
-                                } else {
-                                    HashMap::new()
-                                };
+                                let prevouts =
+                                    if has_vault_activity_hint && block.transactions.len() > 1 {
+                                        c.resolve_block_prevouts(&block)
+                                    } else {
+                                        HashMap::new()
+                                    };
                                 v.push((h, block, prevouts));
                             }
                         }
@@ -2226,11 +2225,7 @@ impl Default for VaultRecoveryState {
             seed_account: 0,
             include_local_wallet_seed: true,
             seed_phrases: vec![String::new(); 3],
-            seed_labels: vec![
-                "Desktop PC".into(),
-                "Phone".into(),
-                "Paper Backup".into(),
-            ],
+            seed_labels: vec!["Desktop PC".into(), "Phone".into(), "Paper Backup".into()],
             seed_job_rx: None,
             error: None,
         }
@@ -2908,7 +2903,13 @@ impl MultisigState {
         let slug: String = vault
             .name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
             .collect();
         let slug = slug.trim_matches('-');
         let fname = if slug.is_empty() { "vault" } else { slug };
@@ -3809,7 +3810,10 @@ mod tests {
         assert_eq!(vb2.pending_incoming, 0);
         assert_eq!(vb2.pending_outgoing, 420_000);
         assert_eq!(vb2.effective_balance(), 580_000);
-        assert!(active2.is_empty(), "mempool-spent vault UTXO must not remain spendable");
+        assert!(
+            active2.is_empty(),
+            "mempool-spent vault UTXO must not remain spendable"
+        );
     }
 
     #[test]
@@ -3865,8 +3869,12 @@ mod tests {
 
         // Wrong network rejected; Mainnet accepted on phone.
         let mut phone = MultisigState::default();
-        assert!(phone.load_partial_input(&qr, Some(Network::Testnet)).is_err());
-        phone.load_partial_input(&qr, Some(Network::Mainnet)).unwrap();
+        assert!(phone
+            .load_partial_input(&qr, Some(Network::Testnet))
+            .is_err());
+        phone
+            .load_partial_input(&qr, Some(Network::Mainnet))
+            .unwrap();
         assert_eq!(phone.sign_loaded(&w_phone).unwrap(), 1);
         // Phone now has 2/2 -> ready_to_finalize and show_cosign_qr stays false.
         let sum2 = phone.summary().unwrap().unwrap();
@@ -3980,12 +3988,14 @@ mod tests {
     fn manual_derive_vault_clears_stale_rotating_receive_address() {
         let (pk1, _) = scruple::crypto::generate_keypair_from_seed([0x41; 32]);
         let (pk2, _) = scruple::crypto::generate_keypair_from_seed([0x42; 32]);
-        let mut st = MultisigState::default();
         // Simulate previously viewing a saved rotating vault
-        st.active_receive_index = 4;
-        st.active_receive_address = Some("xsl1stale_previous_vault_addr".into());
-        st.threshold = 2;
-        st.pubkeys_text = format!("{}\n{}", hex::encode(pk1), hex::encode(pk2));
+        let mut st = MultisigState {
+            active_receive_index: 4,
+            active_receive_address: Some("xsl1stale_previous_vault_addr".into()),
+            threshold: 2,
+            pubkeys_text: format!("{}\n{}", hex::encode(pk1), hex::encode(pk2)),
+            ..Default::default()
+        };
 
         let (_desc, manual_addr) = st.derive_vault().expect("derive manual vault");
         assert_eq!(st.active_receive_index, 0);

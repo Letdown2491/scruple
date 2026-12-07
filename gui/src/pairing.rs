@@ -346,12 +346,8 @@ fn handle_pair_connection(
         }
         Some(len) if len <= MAX_BODY_BYTES => len,
         Some(_) => {
-            let _ = write_http_response(
-                stream,
-                413,
-                "Payload Too Large",
-                "body exceeds size limit",
-            );
+            let _ =
+                write_http_response(stream, 413, "Payload Too Large", "body exceeds size limit");
             return Err("pairing payload too large".into());
         }
         None => {
@@ -692,7 +688,9 @@ fn read_http_response(stream: &mut TcpStream, max_body: usize) -> Result<(u16, S
     }
     if let Some(cl) = content_length {
         if cl > max_body {
-            return Err(format!("Phone response body {cl} bytes exceeds max {max_body}"));
+            return Err(format!(
+                "Phone response body {cl} bytes exceeds max {max_body}"
+            ));
         }
     }
 
@@ -868,7 +866,9 @@ mod tests {
                             .lines()
                             .find_map(|l| {
                                 let (k, v) = l.split_once(':')?;
-                                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
                             })
                             .unwrap_or(0);
                         if raw.len() >= pos + 4 + cl {

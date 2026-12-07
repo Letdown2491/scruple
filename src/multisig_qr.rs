@@ -1940,10 +1940,8 @@ impl ChunkedQrAssembler {
         }
 
         let mut assembled = String::new();
-        for ch in &self.chunks {
-            if let Some(s) = ch {
-                assembled.push_str(s);
-            }
+        for s in self.chunks.iter().flatten() {
+            assembled.push_str(s);
         }
         let expected_id = chunked_qr_transfer_id(&assembled);
         self.reset();
@@ -2697,7 +2695,10 @@ mod tests {
             other => panic!("expected CosignRequest, got {other:?}"),
         };
         assert_eq!(decoded, payload);
-        assert_eq!(decoded.partial_tx.sighash().unwrap(), ptx.sighash().unwrap());
+        assert_eq!(
+            decoded.partial_tx.sighash().unwrap(),
+            ptx.sighash().unwrap()
+        );
 
         let mut phone_ptx = decoded.partial_tx;
         assert_eq!(phone_ptx.sign_with_wallet(&phone_wallet).unwrap(), 1);
@@ -2853,9 +2854,18 @@ mod tests {
         }
         assert_eq!(completed.as_deref(), Some(final_str.as_str()));
 
-        println!("GOLDEN_MS_HD_SEED_0_0={}", hex::encode(derive_multisig_child_seed(&pc_seed, 0, 0)));
-        println!("GOLDEN_MS_HD_SEED_0_1={}", hex::encode(derive_multisig_child_seed(&pc_seed, 0, 1)));
-        println!("GOLDEN_MS_HD_SEED_0_2={}", hex::encode(derive_multisig_child_seed(&pc_seed, 0, 2)));
+        println!(
+            "GOLDEN_MS_HD_SEED_0_0={}",
+            hex::encode(derive_multisig_child_seed(&pc_seed, 0, 0))
+        );
+        println!(
+            "GOLDEN_MS_HD_SEED_0_1={}",
+            hex::encode(derive_multisig_child_seed(&pc_seed, 0, 1))
+        );
+        println!(
+            "GOLDEN_MS_HD_SEED_0_2={}",
+            hex::encode(derive_multisig_child_seed(&pc_seed, 0, 2))
+        );
         println!("GOLDEN_MS_HD_PK_0_1={}", hex::encode(pc_pool[1]));
         println!("GOLDEN_INVITE_V2={inv_str}");
         println!("GOLDEN_RESPONSE_V2={resp_str}");
@@ -2882,7 +2892,9 @@ mod tests {
         assert!(LanHandoffPointer::decode("xslms1:l:0123456789abcdef@8.8.8.8:45821").is_err());
         assert!(LanHandoffPointer::decode("xslms1:l:0123456789abcdef@127.0.0.1:45821").is_err());
         assert!(LanHandoffPointer::decode("xslms1:l:0123456789abcdef@192.168.0.176:80").is_err());
-        assert!(LanHandoffPointer::decode("xslms1:l:0000000000000000@192.168.0.176:45821").is_err());
+        assert!(
+            LanHandoffPointer::decode("xslms1:l:0000000000000000@192.168.0.176:45821").is_err()
+        );
     }
 
     #[test]
