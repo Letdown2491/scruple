@@ -28,7 +28,10 @@ randomx-rs = "1.6"
 redb = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqisign-rs = "0.6"
-sqisign-verify = "0.6"
+# Pinned to exact patch versions: deterministic HD wallet derivation (`scruple-hd-v1` /
+# `scruple-ms-hd-v1`) feeds `ChaCha20Rng` into `sqisign_rs::generate`, so any upstream
+# keygen tweak would silently alter derived addresses for existing 24-word BIP-39 seeds.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
 thiserror = "2.0"
 zeroize = { version = "1", features = ["derive"] }

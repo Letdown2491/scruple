@@ -27,7 +27,10 @@ For exact consensus constants and wire encodings, see [`SPEC.md`](../SPEC.md). T
 | HD Key Derivation | **BIP-39 + `scruple-hd-v1` + `ChaCha20Rng`** | Deterministic derivation of even receive (`0, 2, ...`) and odd change (`1, 3, ...`) SQIsign keys from a single 24-word mnemonic. |
 
 ### Known Cryptographic Risks
-- **Post-quantum maturity:** SQIsign is a NIST Round-3 additional signature candidate. While it offers exceptional compactness, isogeny-based cryptography has undergone fewer decades of cryptanalysis than hash-based signatures. Protocol versioning (`BLOCK_VERSION`, address version bytes) allows future cryptographic agility if ever required.
+- **Post-quantum maturity:** SQIsign is a NIST Round-3 additional signature candidate (not yet standardized). While it offers exceptional compactness, isogeny-based cryptography has undergone fewer decades of cryptanalysis than hash-based signatures (e.g., Wesolowski's 2026 $p^{1/3+o(1)}$ supersingular isogeny analysis motivated the enlarged Round-3 primes). Protocol versioning (`BLOCK_VERSION`, address version bytes) allows future cryptographic agility via a scheduled upgrade if ever required.
+- **Variable-time signing & anti-key-reuse:** In `sqisign-rs`, verification is designed to be constant-time while signing is variable-time by design (with published SPA/fault attacks against Cornacchia's algorithm and quaternion signing loops). Avoid heavily reusing a single signing key on shared, multi-tenant, or untrusted hosts; use Scruple's HD address rotation (new receive/change address per transaction and per mined block) and air-gapped `xsl2:` multisig for high-value custody.
+- **Non-SUF-CMA signatures:** SQIsign is inherently not strongly unforgeable (ePrint 2026/1305). Scruple isolates consensus `txid` from signature bytes, bounds per-`txid` alternate-witness rechecks in the mempool, and performs P2P SQIsign verification off the global `ChainState` lock.
+- **HD derivation crate pinning:** Deterministic HD wallet derivation (`scruple-hd-v1` / `scruple-ms-hd-v1`) feeds `ChaCha20Rng` into `sqisign_rs::generate`. `Cargo.toml` pins exact `sqisign-rs` / `sqisign-verify` patch versions and enforces hardcoded golden public-key vectors so 24-word BIP-39 recovery phrases cannot silently drift across dependency upgrades.
 
 ---
 
@@ -56,7 +59,7 @@ For exact consensus constants and wire encodings, see [`SPEC.md`](../SPEC.md). T
 ### 3.3 Mempool & Zero-Confirmation Transactions (`src/chain.rs`)
 - **Threat:** Mempool flooding, dust spam, RBF pinning, unconfirmed double-spend fraud.
 - **Mitigations:**
-  - Non-consensus mempool dust policy (`DUST_FLOOR = 5,000 grains`), anti-inscription standardness policy (`MAX_STANDARD_TX_OUTPUTS = 64` outputs per standard tx and supersingular-curve/torsion validation on all `TxAuth::Multisig` cosigner public keys), and bounded mempool size/fee-rate eviction.
+  - Non-consensus mempool dust policy (`DUST_FLOOR = 5,000 grains`), anti-inscription standardness policy (`MAX_STANDARD_TX_OUTPUTS = 64` outputs per standard tx and supersingular-curve/torsion validation on all `TxAuth::Multisig` cosigner public keys), O(1) `hint_p == 0` basis-search pre-checks, bounded per-`txid` alternate-`wtxid` caching/capping, off-lock P2P SQIsign verification, and bounded mempool size/fee-rate eviction.
   - Explicit Replace-by-Fee (RBF) validation and 0-conf Double-Spend Proofs (DSProofs) for rapid double-spend detection.
   - **Note:** Zero-confirmation transactions are never final; recipients should wait for sufficient block confirmations proportional to transaction value.
 

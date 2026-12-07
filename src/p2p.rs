@@ -14,7 +14,7 @@ use rand::seq::SliceRandom;
 use rand::{Rng, RngCore};
 use serde::{Deserialize, Serialize};
 
-use crate::chain::{ChainError, ChainState};
+use crate::chain::{ChainError, ChainState, MempoolTxPreflight, RbfBumpPreflight};
 use crate::codec::Decoder;
 use crate::crypto::Hash32;
 use crate::params::{MAX_BLOCK_SIZE, MAX_TX_SIZE, P2P_MAGIC};
@@ -4263,12 +4263,32 @@ fn handle_frame(
             let txid = tx.txid();
             let is_fluff = kind == MSG_TX_FLUFF;
 
-            let (already_in_mempool, res, dsproofs) = {
-                let mut chain = ctx.chain.lock().unwrap();
-                let existed = chain.mempool_contains(&txid);
-                let res = chain.add_to_mempool(tx.clone());
-                let dsproofs = chain.take_pending_dsproofs();
-                (existed, res, dsproofs)
+            // Phase 1 (brief lock): cheap structural/UTXO/policy/hint preflight.
+            let preflight = ctx.chain.lock().unwrap().preflight_mempool_tx(&tx);
+            let (already_in_mempool, res, dsproofs) = match preflight {
+                Ok(MempoolTxPreflight::AlreadyKnown { txid: id, fee }) => {
+                    (true, Ok((id, fee)), Vec::new())
+                }
+                Err(e) => (false, Err(e), Vec::new()),
+                Ok(MempoolTxPreflight::NeedsVerify {
+                    spent_utxos,
+                    check_multisig_curves,
+                }) => {
+                    // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
+                    match ChainState::verify_preverified_tx(&tx, spent_utxos, check_multisig_curves)
+                    {
+                        Err(e) => (false, Err(e), Vec::new()),
+                        Ok(preverified) => {
+                            // Phase 3 (brief lock): commit preverified tx (or record DSProof).
+                            let mut chain = ctx.chain.lock().unwrap();
+                            let existed = chain.mempool_contains(&txid);
+                            let res =
+                                chain.add_to_mempool_preverified(tx.clone(), Some(preverified));
+                            let dsproofs = chain.take_pending_dsproofs();
+                            (existed, res, dsproofs)
+                        }
+                    }
+                }
             };
             for proof in dsproofs {
                 eprintln!(
@@ -4358,12 +4378,37 @@ fn handle_frame(
                 return;
             }
             let new_txid = bump.tx.txid();
-            let (already_in_mempool, res, dsproofs) = {
-                let mut chain = ctx.chain.lock().unwrap();
-                let existed = chain.mempool_contains(&new_txid);
-                let res = chain.add_rbf_bump(bump.clone());
-                let dsproofs = chain.take_pending_dsproofs();
-                (existed, res, dsproofs)
+            // Phase 1 (brief lock): cheap structural/fee/output/hint preflight.
+            let preflight = ctx.chain.lock().unwrap().preflight_rbf_bump(&bump);
+            let (already_in_mempool, res, dsproofs) = match preflight {
+                Ok(RbfBumpPreflight::AlreadyKnown { txid: id, fee }) => {
+                    (true, Ok((id, fee, Vec::new())), Vec::new())
+                }
+                Err(e) => (false, Err(e), Vec::new()),
+                Ok(RbfBumpPreflight::NeedsVerify {
+                    spent_utxos,
+                    check_multisig_curves,
+                    shrink_checks,
+                }) => {
+                    // Phase 2 (NO lock): run expensive SQIsign verification off the chain mutex.
+                    match ChainState::verify_preverified_rbf_bump(
+                        &bump,
+                        spent_utxos,
+                        check_multisig_curves,
+                        shrink_checks,
+                    ) {
+                        Err(e) => (false, Err(e), Vec::new()),
+                        Ok(preverified) => {
+                            // Phase 3 (brief lock): commit preverified bump (or record DSProof).
+                            let mut chain = ctx.chain.lock().unwrap();
+                            let existed = chain.mempool_contains(&new_txid);
+                            let res =
+                                chain.add_rbf_bump_preverified(bump.clone(), Some(preverified));
+                            let dsproofs = chain.take_pending_dsproofs();
+                            (existed, res, dsproofs)
+                        }
+                    }
+                }
             };
             for proof in dsproofs {
                 eprintln!(
@@ -4426,7 +4471,27 @@ fn handle_frame(
             if !allowed {
                 return;
             }
-            let res = ctx.chain.lock().unwrap().add_dsproof(proof.clone());
+            // Phase 1 (brief lock): cheap structural/mempool/hint preflight.
+            let preflight = ctx.chain.lock().unwrap().preflight_dsproof(&proof);
+            let res = match preflight {
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+                Ok(Some(spent_utxos)) => {
+                    // Phase 2 (NO lock): verify conflicting tx SQIsign signatures off the mutex.
+                    match ChainState::verify_preverified_tx(
+                        &proof.conflicting_tx,
+                        spent_utxos,
+                        false,
+                    ) {
+                        Err(e) => Err(e),
+                        Ok(preverified) => ctx
+                            .chain
+                            .lock()
+                            .unwrap()
+                            .add_dsproof_preverified(proof.clone(), Some(preverified)),
+                    }
+                }
+            };
             match res {
                 Ok(true) => {
                     eprintln!(

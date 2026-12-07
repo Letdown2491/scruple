@@ -942,16 +942,15 @@ impl Wallet {
             .decode_master_seed()?
             .ok_or_else(|| WalletError::Msg("wallet has no HD master seed".into()))?;
         let child_seed = Zeroizing::new(derive_child_seed(&seed, index));
-        let (pk, mut sk) = generate_keypair_from_seed(*child_seed);
+        let (pk, sk) = generate_keypair_from_seed(*child_seed);
         let hash = address_hash_from_pubkey(&pk);
         let rec = KeyRecord {
             index: Some(index),
             address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
             addr_hash_hex: hex::encode(hash),
             pubkey_hex: hex::encode(pk),
-            secret_key_hex: hex::encode(&sk),
+            secret_key_hex: hex::encode(&*sk),
         };
-        sk.zeroize();
         Ok(rec)
     }
 
@@ -965,16 +964,15 @@ impl Wallet {
     }
 
     fn generate_legacy_random_key(&mut self) -> KeyRecord {
-        let (pk, mut sk) = generate_keypair();
+        let (pk, sk) = generate_keypair();
         let hash = address_hash_from_pubkey(&pk);
         let rec = KeyRecord {
             index: None,
             address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
             addr_hash_hex: hex::encode(hash),
             pubkey_hex: hex::encode(pk),
-            secret_key_hex: hex::encode(&sk),
+            secret_key_hex: hex::encode(&*sk),
         };
-        sk.zeroize();
         self.keys.push(rec.clone());
         rec
     }
@@ -1041,16 +1039,15 @@ impl Wallet {
     {
         if !self.is_hd() {
             for _ in 0..=MAX_UNUSED_SKIP {
-                let (pk, mut sk) = generate_keypair();
+                let (pk, sk) = generate_keypair();
                 let hash = address_hash_from_pubkey(&pk);
                 let rec = KeyRecord {
                     index: None,
                     address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
                     addr_hash_hex: hex::encode(hash),
                     pubkey_hex: hex::encode(pk),
-                    secret_key_hex: hex::encode(&sk),
+                    secret_key_hex: hex::encode(&*sk),
                 };
-                sk.zeroize();
                 if !is_used(&hash) {
                     self.keys.push(rec.clone());
                     return Ok(rec);
@@ -1113,16 +1110,15 @@ impl Wallet {
     {
         if !self.is_hd() {
             for _ in 0..=MAX_UNUSED_SKIP {
-                let (pk, mut sk) = generate_keypair();
+                let (pk, sk) = generate_keypair();
                 let hash = address_hash_from_pubkey(&pk);
                 let rec = KeyRecord {
                     index: None,
                     address: format_address(ADDR_VERSION_SQISIGN_L1, &hash),
                     addr_hash_hex: hex::encode(hash),
                     pubkey_hex: hex::encode(pk),
-                    secret_key_hex: hex::encode(&sk),
+                    secret_key_hex: hex::encode(&*sk),
                 };
-                sk.zeroize();
                 if !is_used(&hash) {
                     self.keys.push(rec.clone());
                     return Ok(rec);
@@ -5961,9 +5957,7 @@ impl PartialTx {
                             (master_seed.as_ref(), vault_hd_lookup.get(pk))
                         {
                             if !has_valid_partial_sig(&self.signatures, &addr_hash, pk, &sighash) {
-                                let (derived_pk, sk_raw) =
-                                    derive_multisig_keypair(seed, account, idx);
-                                let sk = Zeroizing::new(sk_raw);
+                                let (derived_pk, sk) = derive_multisig_keypair(seed, account, idx);
                                 if &derived_pk == pk {
                                     let pk_hex = hex::encode(pk);
                                     self.signatures.retain(|s| {
@@ -6050,9 +6044,7 @@ impl PartialTx {
             for pk in &desc.pubkeys {
                 if let Some(&idx) = pk_to_index.get(pk) {
                     if !has_valid_partial_sig(&self.signatures, &addr_hash, pk, &sighash) {
-                        let (derived_pk, sk_raw) =
-                            derive_multisig_keypair(&seed, vault.account, idx);
-                        let sk = Zeroizing::new(sk_raw);
+                        let (derived_pk, sk) = derive_multisig_keypair(&seed, vault.account, idx);
                         if &derived_pk != pk {
                             return Err(WalletError::Msg(format!(
                                 "derived key at index {idx} did not match vault pool pubkey"
