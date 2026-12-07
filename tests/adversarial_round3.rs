@@ -787,10 +787,14 @@ fn finding7_p2p_broadcast_respects_max_peer_queued_bytes_backpressure() {
 
     // Broadcast enough ~900 KB blocks (> 3.5x MAX_PEER_QUEUED_BYTES = 28+ MB) to exceed both the
     // loopback TCP socket buffer and MAX_PEER_QUEUED_BYTES (8 MB) on the stalled peer.
+    // Pace slightly (5 ms between 900 KB bursts = ~185 ms total) so a healthy reader on a loaded
+    // 2-vCPU CI runner isn't starved by an instantaneous 33 MB zero-yield burst, while the
+    // stalled peer (which reads nothing) still hits MAX_PEER_QUEUED_BYTES backpressure cleanly.
     let total_broadcasts = ((MAX_PEER_QUEUED_BYTES * 4) / block_len).max(32);
     let start = Instant::now();
     for _ in 0..total_broadcasts {
         ctx.broadcast_block(&big_block);
+        thread::sleep(Duration::from_millis(5));
     }
     let elapsed = start.elapsed();
     assert!(
