@@ -396,6 +396,151 @@ pub fn derive_child_seed(master_seed: &[u8; 64], index: u32) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Derive a 32-byte child keygen seed for a deterministic multisig HD keypool slot
+/// `(account, index)`.
+///
+/// - When `account == 0 && index == 0`, returns [`derive_child_seed(master_seed, 0)`] for 100%
+///   backwards compatibility with existing single-address vaults and `Wallet::keys[0]`.
+/// - For all other `(account, index)` pairs, computes domain-separated
+///   `BLAKE3("scruple-ms-hd-v1" || master_seed[64] || account_u32_le || index_u32_le)`.
+/// - By convention, even `index` (`0, 2, 4, ...`) is used for vault receiving addresses and odd
+///   `index` (`1, 3, 5, ...`) is used for internal vault change addresses.
+pub fn derive_multisig_child_seed(master_seed: &[u8; 64], account: u32, index: u32) -> [u8; 32] {
+    if account == 0 && index == 0 {
+        return derive_child_seed(master_seed, 0);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"scruple-ms-hd-v1");
+    hasher.update(master_seed);
+    hasher.update(&account.to_le_bytes());
+    hasher.update(&index.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Deterministically derive a SQIsign Round-3 Level 1 keypair for multisig HD `(account, index)`.
+pub fn derive_multisig_keypair(
+    master_seed: &[u8; 64],
+    account: u32,
+    index: u32,
+) -> ([u8; PK_LEN], Vec<u8>) {
+    let child_seed =
+        zeroize::Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
+    generate_keypair_from_seed(*child_seed)
+}
+
+/// Deterministically derive ONLY the 83-byte SQIsign Level 1 public key for multisig HD
+/// `(account, index)`, immediately zeroizing the temporary secret key.
+pub fn derive_multisig_pubkey(master_seed: &[u8; 64], account: u32, index: u32) -> [u8; PK_LEN] {
+    let (pk, mut sk) = derive_multisig_keypair(master_seed, account, index);
+    sk.zeroize();
+    pk
+}
+
+/// Derive a contiguous range of `count` multisig HD public keys starting at `start_index`,
+/// parallelized across available CPU cores, immediately zeroizing every temporary secret key.
+///
+/// Checks `cancel` between key derivations and returns `None` promptly if cancelled.
+pub fn derive_multisig_pubkey_pool_cancellable<F>(
+    master_seed: &[u8; 64],
+    account: u32,
+    start_index: u32,
+    count: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+) -> Option<Vec<[u8; PK_LEN]>>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(count)
+        .max(1);
+    if threads == 1 || count < 4 {
+        let mut out = Vec::with_capacity(count);
+        for offset in 0..count {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let idx = start_index.saturating_add(offset as u32);
+            out.push(derive_multisig_pubkey(master_seed, account, idx));
+            on_progress(offset + 1, count);
+        }
+        return Some(out);
+    }
+
+    let mut out = vec![[0u8; PK_LEN]; count];
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let chunk_size = count.div_ceil(threads);
+    let on_progress_ref = &on_progress;
+    let done_ref = &done;
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, slice) in out.chunks_mut(chunk_size).enumerate() {
+            let base = start_index.saturating_add((chunk_idx * chunk_size) as u32);
+            scope.spawn(move || {
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let idx = base.saturating_add(i as u32);
+                    *slot = derive_multisig_pubkey(master_seed, account, idx);
+                    let completed = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    on_progress_ref(completed, count);
+                }
+            });
+        }
+    });
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Derive a contiguous range of `count` multisig HD public keys starting at `start_index`,
+/// parallelized across available CPU cores, immediately zeroizing every temporary secret key.
+///
+/// Calls `on_progress(completed, total)` periodically as keys finish.
+pub fn derive_multisig_pubkey_pool_with_progress<F>(
+    master_seed: &[u8; 64],
+    account: u32,
+    start_index: u32,
+    count: usize,
+    on_progress: F,
+) -> Vec<[u8; PK_LEN]>
+where
+    F: Fn(usize, usize) + Sync,
+{
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    derive_multisig_pubkey_pool_cancellable(
+        master_seed,
+        account,
+        start_index,
+        count,
+        &never_cancel,
+        on_progress,
+    )
+    .unwrap_or_default()
+}
+
+/// Derive a contiguous range of `count` multisig HD public keys starting at `start_index` in
+/// parallel across available CPU cores, immediately zeroizing every temporary secret key.
+pub fn derive_multisig_pubkey_pool(
+    master_seed: &[u8; 64],
+    account: u32,
+    start_index: u32,
+    count: usize,
+) -> Vec<[u8; PK_LEN]> {
+    derive_multisig_pubkey_pool_with_progress(master_seed, account, start_index, count, |_, _| {})
+}
+
 /// Sign a message using a serialized SQIsign Level 1 secret key, returning a 176-byte compressed sig.
 pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> Result<[u8; SIG_LEN], CryptoError> {
     let sk =

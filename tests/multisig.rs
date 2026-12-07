@@ -1072,3 +1072,506 @@ fn multisig_cli_end_to_end_smoke_test() {
     ctx.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multisig_vault_persistence_encrypted_roundtrip_and_tamper_rejection() {
+    use scruple::multisig_qr::{CosignerRole, FinalVaultPayload};
+    use scruple::wallet::MultisigVault;
+
+    let dir = temp_dir("vault_persist");
+    let wallet_path = dir.join("vaults.json");
+    let pass = "correct-horse-battery-staple";
+
+    let (mut pc, _) = Wallet::create_new();
+    let (phone, _) = Wallet::create_new();
+    let (backup, _) = Wallet::create_new();
+
+    let pc_pk = pc
+        .ensure_primary_cosigner_key()
+        .unwrap()
+        .pubkey_bytes()
+        .unwrap();
+    let phone_pk = phone.keys[0].pubkey_bytes().unwrap();
+    let backup_pk = backup.keys[0].pubkey_bytes().unwrap();
+
+    // Unsorted input order MUST be canonicalized strictly ascending by pubkey bytes.
+    let vault = MultisigVault::new(
+        "Savings Vault".into(),
+        2,
+        vec![
+            (
+                "Paper Backup".into(),
+                CosignerRole::OfflineBackup,
+                backup_pk,
+            ),
+            ("Desktop PC".into(), CosignerRole::Desktop, pc_pk),
+            ("My Phone".into(), CosignerRole::Phone, phone_pk),
+        ],
+        1_733_530_000,
+    )
+    .expect("create canonical vault");
+    assert_eq!(vault.cosigners.len(), 3);
+    assert!(
+        vault.cosigners[0].pubkey_bytes().unwrap() < vault.cosigners[1].pubkey_bytes().unwrap()
+    );
+    assert!(
+        vault.cosigners[1].pubkey_bytes().unwrap() < vault.cosigners[2].pubkey_bytes().unwrap()
+    );
+
+    pc.upsert_multisig_vault(vault.clone()).unwrap();
+    pc.save_with_passphrase(&wallet_path, Some(pass)).unwrap();
+
+    // Reload encrypted wallet and verify exact vault metadata & standalone export QR parity.
+    let reloaded = Wallet::load(&wallet_path, Some(pass)).expect("reload encrypted wallet");
+    assert_eq!(reloaded.multisig_vaults, vec![vault.clone()]);
+    let export_qr = reloaded.multisig_vaults[0]
+        .to_final_vault_payload(Network::Mainnet, [0u8; 8])
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded = scruple::multisig_qr::MultisigQrMessage::decode(&export_qr).unwrap();
+    match decoded {
+        scruple::multisig_qr::MultisigQrMessage::FinalVault(FinalVaultPayload {
+            session_id,
+            threshold,
+            cosigners,
+            ..
+        }) => {
+            assert_eq!(session_id, [0u8; 8]);
+            assert_eq!(threshold, 2);
+            assert_eq!(cosigners.len(), 3);
+        }
+        other => panic!("expected FinalVault, got {other:?}"),
+    }
+
+    // Legacy plaintext wallet JSON lacking `multisig_vaults` still loads cleanly.
+    let legacy_path = dir.join("legacy.json");
+    let (legacy, _) = Wallet::create_new();
+    legacy.save_with_passphrase(&legacy_path, None).unwrap();
+    let raw_legacy = fs::read_to_string(&legacy_path).unwrap();
+    assert!(!raw_legacy.contains("multisig_vaults"));
+    let loaded_legacy = Wallet::load(&legacy_path, None).unwrap();
+    assert!(loaded_legacy.multisig_vaults.is_empty());
+
+    // Tampered vault id in plaintext wallet JSON MUST be rejected on Wallet::load.
+    let tamper_path = dir.join("tampered.json");
+    let mut bad = pc.clone();
+    bad.multisig_vaults[0].id = "00".repeat(32);
+    bad.save_with_passphrase(&tamper_path, None).unwrap();
+    assert!(Wallet::load(&tamper_path, None).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multisig_2of3_paper_backup_emergency_recovery_on_chain() {
+    use scruple::multisig_qr::{verify_ephemeral_backup_phrase, CosignerRole, EphemeralBackupKey};
+    use scruple::wallet::MultisigVault;
+
+    let params = NetworkParams::for_network(Network::Devnet);
+    let mut chain = ChainState::new_in_memory(params);
+    let mut pow = RandomXEngine::new();
+
+    let (mut pc, _) = Wallet::create_new();
+    let (phone, _) = Wallet::create_new();
+    let (dest, _) = Wallet::create_new();
+
+    let pc_pk = pc
+        .ensure_primary_cosigner_key()
+        .unwrap()
+        .pubkey_bytes()
+        .unwrap();
+    let phone_pk = phone.keys[0].pubkey_bytes().unwrap();
+
+    // Generate ephemeral offline paper backup key, verify phrase cryptographically, then drop!
+    let ephem = EphemeralBackupKey::generate_from_entropy_32([0x77u8; 32]).unwrap();
+    let paper_phrase = ephem.mnemonic_phrase().to_string();
+    let backup_pk = ephem.pubkey();
+    verify_ephemeral_backup_phrase(&backup_pk, &paper_phrase).unwrap();
+    drop(ephem);
+
+    let vault = MultisigVault::new(
+        "Emergency Test Vault".into(),
+        2,
+        vec![
+            ("Desktop PC".into(), CosignerRole::Desktop, pc_pk),
+            ("Phone".into(), CosignerRole::Phone, phone_pk),
+            (
+                "Paper Backup".into(),
+                CosignerRole::OfflineBackup,
+                backup_pk,
+            ),
+        ],
+        1_733_530_123,
+    )
+    .unwrap();
+    let desc = vault.descriptor().unwrap();
+    let vault_hash = vault.addr_hash().unwrap();
+
+    // Mine Block 1 directly to the 2-of-3 vault and mature it with 2 more blocks.
+    chain
+        .mine_one_block_to(ADDR_VERSION_MULTISIG_SQISIGN_L1, vault_hash, &mut pow)
+        .unwrap();
+    chain
+        .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
+        .unwrap();
+    chain
+        .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
+        .unwrap();
+
+    // Phone is "lost"! Recover Paper Backup via standard 24-word Wallet::from_mnemonic and cosign with PC!
+    let recovered_paper = Wallet::from_mnemonic(&paper_phrase, 1).unwrap();
+    assert_eq!(recovered_paper.keys[0].pubkey_bytes().unwrap(), backup_pk);
+
+    let utxos = chain.utxos_for_addresses(&[vault_hash]);
+    let mut partial = PartialTx::propose(
+        desc,
+        &utxos,
+        ADDR_VERSION_SQISIGN_L1,
+        dest.keys[0].addr_hash().unwrap(),
+        50_000_000,
+        200_000,
+    )
+    .unwrap();
+    assert_eq!(partial.sign_with_wallet(&pc).unwrap(), 1);
+    assert_eq!(partial.sign_with_wallet(&recovered_paper).unwrap(), 1);
+    let tx = partial
+        .finalize()
+        .expect("PC + Paper Backup satisfies 2-of-3");
+
+    let (txid, _) = chain
+        .add_to_mempool(tx)
+        .expect("mempool accept emergency recovery tx");
+    let (blk, _, _) = chain
+        .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
+        .unwrap();
+    assert!(blk.transactions.iter().any(|t| t.txid() == txid));
+}
+
+#[test]
+fn xslms1_golden_vectors_and_adversarial_rejections() {
+    use scruple::multisig_qr::{
+        CosignerRole, FinalVaultPayload, MultisigQrError, MultisigQrMessage, PairingInvite,
+        PairingResponse, VaultCosignerEntry,
+    };
+
+    // Exact cross-platform golden vectors shared with Android
+    let invite_no_cb = "xslms1:i:AQABI0VniavN7wIDDVNhdmluZ3MgVmF1bHQACkRlc2t0b3AgUEPTEMOjVaAtntd5cPl6YHzX0KeI28aR9TXSLdOJ8QF13lP0S2SMPemSJ9HJ0U-XXE0kojWHsutc-HjNVlMwiHcrvOCqKbjt69xLqtSVGDvQKkAtBQCMF1BFys7WmQ";
+    let invite_with_cb = "xslms1:i:AQABI0VniavN7wIDDVNhdmluZ3MgVmF1bHQACkRlc2t0b3AgUEPTEMOjVaAtntd5cPl6YHzX0KeI28aR9TXSLdOJ8QF13lP0S2SMPemSJ9HJ0U-XXE0kojWHsutc-HjNVlMwiHcrvOCqKbjt69xLqtSVGDvQKkAtBR5odHRwOi8vMTkyLjE2OC4xLjQyOjQ5MTUyL3BhaXIDOGqD8mnXoA";
+    let golden_vault = "xslms1:v:AQABI0VniavN7wIDDVNhdmluZ3MgVmF1bHQBCE15IFBob25lY9eHYO1UeYj2ZhEnCXPZkgsZlBo9HxtDgJX9X76GArgkbRZVojguUi0T53tgCNkfYMI5ig7tmQBlNSOuC8FC7HjQV99Nsc16F0IdH_wAZUbPJQICDFBhcGVyIEJhY2t1cLHglSJe0hXp95y4mQpCMtE_MWGrl2t4YO_JHxizUaGJBQfbFyfIcVAdu_bepqGY8UGFFL7_FAitB-NQVX3b_d_ILjcJ9ms4MNQ2_35ZuHWmDCgHAApEZXNrdG9wIFBD0xDDo1WgLZ7XeXD5emB819CniNvGkfU10i3TifEBdd5T9EtkjD3pkifRydFPl1xNJKI1h7LrXPh4zVZTMIh3K7zgqim47evcS6rUlRg70CpALQVxEbJG6XbmDQ";
+
+    let inv0 = match MultisigQrMessage::decode(invite_no_cb).unwrap() {
+        MultisigQrMessage::Invite(i) => i,
+        other => panic!("expected Invite, got {other:?}"),
+    };
+    assert_eq!(inv0.callback_url, None);
+    assert_eq!(inv0.encode().unwrap(), invite_no_cb);
+
+    let inv1 = match MultisigQrMessage::decode(invite_with_cb).unwrap() {
+        MultisigQrMessage::Invite(i) => i,
+        other => panic!("expected Invite, got {other:?}"),
+    };
+    assert_eq!(
+        inv1.callback_url.as_deref(),
+        Some("http://192.168.1.42:49152/pair")
+    );
+    assert_eq!(inv1.encode().unwrap(), invite_with_cb);
+
+    let v = match MultisigQrMessage::decode(golden_vault).unwrap() {
+        MultisigQrMessage::FinalVault(v) => v,
+        other => panic!("expected FinalVault, got {other:?}"),
+    };
+    v.validate_pubkeys().unwrap();
+    assert_eq!(
+        hex::encode(v.addr_hash().unwrap()),
+        "a0cdfb523fa65128be2be9c63bf4323bdd61c14181879c0769ac6fc8c523bec3"
+    );
+    assert_eq!(
+        v.bech32m_address().unwrap(),
+        "xsl1z5rxlk53l5egj303ta8rrhapj80wkrs2psxrecpmf43hu33frhmpsc63agn"
+    );
+    assert_eq!(v.security_code().unwrap(), "7719-9035");
+    assert_eq!(v.encode().unwrap(), golden_vault);
+
+    // Adversarial checks: zero session_id in Invite rejected
+    let bad_zero_sess = PairingInvite {
+        session_id: [0u8; 8],
+        ..inv0.clone()
+    };
+    assert!(bad_zero_sess.encode().is_err());
+
+    // Non-RFC1918 callback URL rejected
+    let bad_cb = PairingInvite {
+        callback_url: Some("http://1.2.3.4:8080/pair".into()),
+        ..inv0.clone()
+    };
+    assert!(matches!(
+        bad_cb.encode(),
+        Err(MultisigQrError::InvalidCallbackUrl(_))
+    ));
+
+    // Bogus non-curve pubkey stuffed into Response or FinalVault rejected by curve validation
+    let mut bogus_pk = [0u8; PK_LEN];
+    bogus_pk[0] = 2; // singular curve
+    let bogus_resp = PairingResponse {
+        network: Network::Mainnet,
+        session_id: inv0.session_id,
+        cosigner_role: CosignerRole::Phone,
+        cosigner_label: "Evil".into(),
+        cosigner_pubkey: bogus_pk,
+        pop_sig: [0u8; SIG_LEN],
+        extra_pubkeys: Vec::new(),
+    };
+    assert!(matches!(
+        bogus_resp.verify_for_session(Network::Mainnet, &inv0.session_id, &inv0.initiator_pubkey),
+        Err(MultisigQrError::InvalidPublicKeyCurve)
+    ));
+
+    let bogus_vault = FinalVaultPayload::new(
+        Network::Mainnet,
+        [0u8; 8],
+        1,
+        "Bad".into(),
+        vec![VaultCosignerEntry::single(
+            CosignerRole::Other,
+            "Evil".into(),
+            bogus_pk,
+        )],
+    )
+    .unwrap();
+    assert!(matches!(
+        bogus_vault.validate_pubkeys(),
+        Err(MultisigQrError::InvalidPublicKeyCurve)
+    ));
+}
+
+#[test]
+fn rotating_vault_multi_address_spend_backup_and_dual_recovery() {
+    use scruple::multisig_qr::{CosignerRole, EphemeralBackupKey};
+    use scruple::wallet::{recover_vault_from_mnemonics, MultisigVault, VaultBackupConfig};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let params = NetworkParams::for_network(Network::Devnet);
+    let mut chain = ChainState::new_in_memory(params);
+    let mut pow = RandomXEngine::new();
+
+    let (mut pc, pc_phrase) = Wallet::create_new();
+    let (mut phone, phone_phrase) = Wallet::create_new();
+    let (dest, _) = Wallet::create_new();
+    let ephem = EphemeralBackupKey::generate_from_entropy_32([0x99u8; 32]).unwrap();
+    let paper_phrase = ephem.mnemonic_phrase().to_string();
+
+    // Pre-derive small rotating pool (6 addresses: even 0,2,4 receive; odd 1,3,5 change)
+    // plus 4 extra Paper Backup reserve keys (indices 6..10).
+    let pc_pool = pc.derive_multisig_pubkey_pool(0, 0, 6).unwrap();
+    let phone_pool = phone.derive_multisig_pubkey_pool(0, 0, 6).unwrap();
+    let paper_all = ephem.derive_pubkey_pool(0, 0, 10).unwrap();
+    drop(ephem);
+
+    let vault = MultisigVault::new_with_pools(
+        "Rotating Vault".into(),
+        2,
+        0,
+        vec![
+            (
+                "Desktop PC".into(),
+                CosignerRole::Desktop,
+                pc_pool.clone(),
+                None,
+            ),
+            (
+                "Phone".into(),
+                CosignerRole::Phone,
+                phone_pool.clone(),
+                None,
+            ),
+            (
+                "Paper Backup".into(),
+                CosignerRole::OfflineBackup,
+                paper_all[..6].to_vec(),
+                Some(paper_all[6..].to_vec()),
+            ),
+        ],
+        1_733_540_000,
+    )
+    .unwrap();
+    assert_eq!(vault.pool_size(), 6);
+    assert_eq!(vault.backup_reserve_size(), 4);
+
+    // Save the rotating vault inside both PC and Phone wallets (zero extra secret keys stored!).
+    pc.upsert_multisig_vault(vault.clone()).unwrap();
+    phone.upsert_multisig_vault(vault.clone()).unwrap();
+
+    // Receive funds on two DIFFERENT even receive addresses: #0 and #2!
+    let addr0 = vault.addr_hash_at(0).unwrap();
+    let addr2 = vault.addr_hash_at(2).unwrap();
+    let change1 = vault.addr_hash_at(1).unwrap();
+    assert_ne!(addr0, addr2);
+    assert_ne!(addr0, change1);
+
+    chain
+        .mine_one_block_to(ADDR_VERSION_MULTISIG_SQISIGN_L1, addr0, &mut pow)
+        .unwrap();
+    chain
+        .mine_one_block_to(ADDR_VERSION_MULTISIG_SQISIGN_L1, addr2, &mut pow)
+        .unwrap();
+    // Mature both coinbases
+    for _ in 0..3 {
+        chain
+            .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
+            .unwrap();
+    }
+
+    // Verify next_unused_receive_index skips #0 and #2 -> picks #4!
+    let used: HashSet<_> = [addr0, addr2].into_iter().collect();
+    assert_eq!(vault.next_unused_receive_index(&used).unwrap(), 4);
+    assert_eq!(vault.next_unused_change_index(&used).unwrap(), 1);
+
+    // Propose a multi-address spend consuming BOTH addr0 AND addr2, routing change to odd #1!
+    let all_descs = vault.all_descriptors_up_to(vault.pool_size()).unwrap();
+    let desc_map: BTreeMap<_, _> = all_descs.iter().map(|(_, h, d)| (*h, d.clone())).collect();
+    let all_hashes: Vec<_> = all_descs.iter().map(|(_, h, _)| *h).collect();
+    let utxos = chain.utxos_for_addresses(&all_hashes);
+    assert_eq!(utxos.len(), 2);
+    let total_in: u64 = utxos.iter().map(|(_, u)| u.output.amount).sum();
+    let send_amt = total_in - 50_000_000;
+
+    let (mut ptx, preview) = PartialTx::propose_multi_with_fee_rate(
+        &desc_map,
+        change1,
+        &utxos,
+        ADDR_VERSION_SQISIGN_L1,
+        dest.keys[0].addr_hash().unwrap(),
+        Some(send_amt),
+        1,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(preview.input_count, 2);
+    assert_eq!(ptx.multisig_descriptors.len(), 2);
+    assert!(ptx.outputs.iter().any(|o| o.addr_hash == change1));
+
+    // PC signs both #0 AND #2 on-the-fly from HD master seed (2 signatures added!)
+    assert_eq!(ptx.sign_with_wallet(&pc).unwrap(), 2);
+    // Phone signs both #0 AND #2 on-the-fly from HD master seed (2 signatures added!)
+    assert_eq!(ptx.sign_with_wallet(&phone).unwrap(), 2);
+
+    let tx = ptx
+        .finalize()
+        .expect("finalize multi-address rotating vault spend");
+    let (txid, _) = chain
+        .add_to_mempool(tx)
+        .expect("mempool accept multi-address spend");
+    let (blk, _, _) = chain
+        .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
+        .unwrap();
+    assert!(blk.transactions.iter().any(|t| t.txid() == txid));
+    // Change landed on odd address #1!
+    let change_utxos = chain.utxos_for_addresses(&[change1]);
+    assert_eq!(change_utxos.len(), 1);
+
+    // Now test Disaster Recovery Method A: Phone AND its seed are LOST!
+    // Restore from zero-secret `.scruple-vault.json` + PC wallet + Paper Backup phrase in volatile RAM!
+    let backup_cfg = VaultBackupConfig::from_vault(Network::Devnet, &vault).unwrap();
+    let backup_json = backup_cfg.to_json_pretty().unwrap();
+    assert!(!backup_json.contains(&pc_phrase));
+    assert!(!backup_json.contains(&paper_phrase));
+    let restored_a = VaultBackupConfig::from_json(&backup_json)
+        .unwrap()
+        .into_validated_vault(Network::Devnet)
+        .unwrap();
+    assert_eq!(restored_a, vault);
+
+    // Tampered config MUST be rejected.
+    let mut bad_cfg = backup_cfg.clone();
+    bad_cfg.vault.account = 7;
+    assert!(bad_cfg.into_validated_vault(Network::Devnet).is_err());
+
+    // Spend the change UTXO sitting on odd address #1 using PC + Paper Backup (volatile RAM)!
+    let change_desc_map: BTreeMap<_, _> = [(change1, restored_a.descriptor_at(1).unwrap())]
+        .into_iter()
+        .collect();
+    let (mut emergency_ptx, _) = PartialTx::propose_multi_with_fee_rate(
+        &change_desc_map,
+        restored_a.addr_hash_at(3).unwrap(),
+        &change_utxos,
+        ADDR_VERSION_SQISIGN_L1,
+        dest.keys[0].addr_hash().unwrap(),
+        None, // send max
+        1,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(emergency_ptx.sign_with_wallet(&pc).unwrap(), 1);
+    assert_eq!(
+        emergency_ptx
+            .sign_with_ephemeral_mnemonic(&paper_phrase, &restored_a)
+            .unwrap(),
+        1
+    );
+    let emergency_tx = emergency_ptx
+        .finalize()
+        .expect("PC + volatile Paper Backup signs odd change index #1");
+    let (etxid, _) = chain
+        .add_to_mempool(emergency_tx)
+        .expect("mempool accept emergency recovery tx");
+    let (blk2, _, _) = chain
+        .mine_one_block(dest.keys[0].addr_hash().unwrap(), &mut pow)
+        .unwrap();
+    assert!(blk2.transactions.iter().any(|t| t.txid() == etxid));
+
+    // Now test Disaster Recovery Method B: NO `.scruple-vault.json` file at all — ONLY all 3 seed phrases!
+    let known_used: HashSet<_> = [addr0, addr2, change1].into_iter().collect();
+    let (restored_b, highest_used, used_count) = recover_vault_from_mnemonics(
+        "Recovered From Seeds".into(),
+        2,
+        0,
+        &[
+            ("Paper".into(), CosignerRole::OfflineBackup, paper_phrase),
+            ("Phone".into(), CosignerRole::Phone, phone_phrase),
+            ("PC".into(), CosignerRole::Desktop, pc_phrase),
+        ],
+        6,
+        2,
+        1_733_540_100,
+        |hashes| {
+            Ok(hashes
+                .iter()
+                .copied()
+                .filter(|h| known_used.contains(h))
+                .collect())
+        },
+    )
+    .unwrap();
+    assert_eq!(restored_b.id, vault.id);
+    assert_eq!(
+        restored_b.security_code(Network::Devnet).unwrap(),
+        vault.security_code(Network::Devnet).unwrap()
+    );
+    assert_eq!(highest_used, Some(2));
+    assert_eq!(used_count, 3);
+    assert_eq!(restored_b.next_receive_index, 4);
+    assert_eq!(restored_b.next_change_index, 3);
+    for idx in 0..6 {
+        assert_eq!(
+            restored_b.addr_hash_at(idx).unwrap(),
+            vault.addr_hash_at(idx).unwrap()
+        );
+    }
+
+    // Finally test Pool Extension (+4 keys) using Paper Backup's pre-derived reserve (no paper phrase needed!)
+    let mut extended = vault.clone();
+    let pc_extra = pc.derive_multisig_pubkey_pool(0, 6, 4).unwrap();
+    let phone_extra = phone.derive_multisig_pubkey_pool(0, 6, 4).unwrap();
+    let mut extras = HashMap::new();
+    extras.insert(pc_pool[0], pc_extra);
+    extras.insert(phone_pool[0], phone_extra);
+    let new_size = extended.extend_pool(&extras, 4).unwrap();
+    assert_eq!(new_size, 10);
+    assert_eq!(extended.pool_size(), 10);
+    assert_eq!(extended.backup_reserve_size(), 0);
+    // Index 9 matches the paper backup's 10th key!
+    assert!(extended.descriptor_at(9).is_ok());
+}

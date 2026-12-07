@@ -16,13 +16,19 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::Encoder;
 use crate::crypto::{
-    address_hash_from_pubkey, derive_child_seed, format_address, generate_keypair,
-    generate_keypair_from_seed, multisig_address_hash, sign_message, verify_signature, Hash32,
-    PK_LEN, SIG_LEN,
+    address_hash_from_pubkey, derive_child_seed, derive_multisig_keypair, derive_multisig_pubkey,
+    derive_multisig_pubkey_pool_with_progress, format_address, format_address_bech32m,
+    generate_keypair, generate_keypair_from_seed, multisig_address_hash, sign_message,
+    validate_public_key_curve, verify_signature, Hash32, PK_LEN, SIG_LEN,
+};
+use crate::multisig_qr::{
+    base64url_decode_strict, base64url_encode, network_to_wire, sanitize_label,
+    vault_security_code, CosignerRole, FinalVaultPayload, MultisigQrError, VaultCosignerEntry,
 };
 use crate::params::{
-    is_supported_addr_version, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
-    DUST_FLOOR, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO, MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE,
+    is_supported_addr_version, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
+    DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO, MAX_TX_SIZE,
+    MIN_RELAY_FEE_PER_BYTE,
 };
 use crate::types::{
     rbf_shrink_sighash, OutPoint, Output, RbfShrinkProof, Transaction, TxAuth, TxBump, Utxo,
@@ -44,6 +50,18 @@ type CoinControlPlan = (
 pub type MaxFittingCoinsResult = (Vec<(OutPoint, Utxo)>, TxBuildPreview, usize);
 /// Default BIP-44-style HD address gap limit for recovery & UTXO rescan.
 pub const DEFAULT_GAP_LIMIT: u32 = 20;
+/// Default pre-derived address pool size for rotating multisig vaults
+/// (250 receive addresses at even indices + 250 change addresses at odd indices).
+pub const DEFAULT_VAULT_POOL_SIZE: u32 = 500;
+/// Default total pre-derived public keys for an offline Paper Backup cosigner
+/// (`0..500` active + `500..2500` reserve so future `+500` extensions don't require the paper backup).
+pub const DEFAULT_BACKUP_RESERVE_TOTAL: u32 = 2_500;
+/// Maximum accepted address pool size for a single multisig vault (guards against OOM/DoS).
+pub const MAX_VAULT_POOL_SIZE: u32 = 20_000;
+/// Default gap limit (per receive/change chain) when scanning a multisig vault on-chain.
+pub const DEFAULT_VAULT_GAP_LIMIT: u32 = 20;
+/// Format identifier for exportable zero-secret `.scruple-vault.json` public vault backups.
+pub const VAULT_BACKUP_FORMAT_V1: &str = "scruple-vault-config-v1";
 /// Maximum number of already-used HD addresses skipped in a single `try_next_unused_*` call
 /// to prevent an adversarial or buggy predicate from looping unboundedly.
 pub const MAX_UNUSED_SKIP: u32 = 1000;
@@ -584,6 +602,10 @@ pub struct Wallet {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[zeroize(skip)]
     pub tx_statuses: HashMap<String, String>,
+    /// Persisted M-of-N multisig vault metadata (public keys, labels, roles — zero secrets).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[zeroize(skip)]
+    pub multisig_vaults: Vec<MultisigVault>,
 }
 
 impl Wallet {
@@ -626,6 +648,7 @@ impl Wallet {
             labels: HashMap::new(),
             pending_tx_raw: HashMap::new(),
             tx_statuses: HashMap::new(),
+            multisig_vaults: Vec::new(),
         };
         // Pre-derive index 0 so the first receive/mining address is ready immediately.
         wallet.try_next_receive_address()?;
@@ -656,6 +679,7 @@ impl Wallet {
             labels: HashMap::new(),
             pending_tx_raw: HashMap::new(),
             tx_statuses: HashMap::new(),
+            multisig_vaults: Vec::new(),
         };
         for _ in 0..gap_limit {
             wallet.try_next_receive_address()?;
@@ -701,6 +725,46 @@ impl Wallet {
 
     fn sync_next_index(&mut self) {
         self.next_index = self.next_receive_index.max(self.next_change_index);
+    }
+
+    /// Return the decoded 64-byte BIP-39 HD master seed (`None` for legacy non-HD wallets).
+    pub fn master_seed_bytes(&self) -> Result<Option<Zeroizing<[u8; 64]>>, WalletError> {
+        self.decode_master_seed()
+    }
+
+    /// Derive a contiguous range of `count` multisig HD public keys (`start_index..start_index+count`)
+    /// from this wallet's HD master seed in parallel, immediately zeroizing every secret key.
+    pub fn derive_multisig_pubkey_pool_with_progress<F>(
+        &self,
+        account: u32,
+        start_index: u32,
+        count: usize,
+        on_progress: F,
+    ) -> Result<Vec<[u8; PK_LEN]>, WalletError>
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        let seed = self.decode_master_seed()?.ok_or_else(|| {
+            WalletError::Msg("rotating multisig keypool requires an HD wallet".into())
+        })?;
+        Ok(derive_multisig_pubkey_pool_with_progress(
+            &seed,
+            account,
+            start_index,
+            count,
+            on_progress,
+        ))
+    }
+
+    /// Derive `count` multisig HD public keys (`start_index..start_index+count`) from this wallet's
+    /// HD master seed.
+    pub fn derive_multisig_pubkey_pool(
+        &self,
+        account: u32,
+        start_index: u32,
+        count: usize,
+    ) -> Result<Vec<[u8; PK_LEN]>, WalletError> {
+        self.derive_multisig_pubkey_pool_with_progress(account, start_index, count, |_, _| {})
     }
 
     fn decode_master_seed(&self) -> Result<Option<Zeroizing<[u8; 64]>>, WalletError> {
@@ -826,7 +890,50 @@ impl Wallet {
                 self.next_index = min_next;
             }
         }
+        for (i, vault) in self.multisig_vaults.iter().enumerate() {
+            vault
+                .validate()
+                .map_err(|e| WalletError::Msg(format!("corrupt multisig_vaults[{i}]: {e}")))?;
+        }
         Ok(())
+    }
+
+    /// Return (or derive if HD) the primary cosigner key used for multisig setup.
+    ///
+    /// For HD wallets this is always deterministic HD index `0`, so standard 24-word recovery
+    /// always restores the exact cosigner key. For legacy non-HD wallets, returns the first
+    /// existing key (or generates one if empty).
+    pub fn ensure_primary_cosigner_key(&mut self) -> Result<KeyRecord, WalletError> {
+        if self.is_hd() {
+            let rec = self.derive_or_get_hd_key(0)?;
+            if self.next_receive_index == 0 {
+                self.next_receive_index = 2;
+                self.sync_next_index();
+            }
+            Ok(rec)
+        } else if let Some(first) = self.keys.first() {
+            Ok(first.clone())
+        } else {
+            Ok(self.generate_legacy_random_key())
+        }
+    }
+
+    /// Insert or update a validated persisted multisig vault (keyed by canonical `id`).
+    pub fn upsert_multisig_vault(&mut self, vault: MultisigVault) -> Result<(), WalletError> {
+        vault.validate()?;
+        if let Some(existing) = self.multisig_vaults.iter_mut().find(|v| v.id == vault.id) {
+            *existing = vault;
+        } else {
+            self.multisig_vaults.push(vault);
+        }
+        Ok(())
+    }
+
+    /// Remove a persisted multisig vault by its 64-char hex `id`. Returns `true` if removed.
+    pub fn remove_multisig_vault(&mut self, id: &str) -> bool {
+        let before = self.multisig_vaults.len();
+        self.multisig_vaults.retain(|v| v.id != id);
+        self.multisig_vaults.len() != before
     }
 
     /// Deterministically derive the SQIsign keypair at HD `index` without mutating the wallet.
@@ -3809,6 +3916,964 @@ impl MultisigDescriptor {
     }
 }
 
+fn default_vault_change_index() -> u32 {
+    1
+}
+
+/// Pack a slice of 83-byte SQIsign public keys into unpadded RFC 4648 §5 base64url.
+pub fn pack_pubkey_pool_b64(pubkeys: &[[u8; PK_LEN]]) -> String {
+    let mut raw = Vec::with_capacity(pubkeys.len() * PK_LEN);
+    for pk in pubkeys {
+        raw.extend_from_slice(pk);
+    }
+    base64url_encode(&raw)
+}
+
+/// Unpack a base64url-encoded array of 83-byte SQIsign public keys.
+pub fn unpack_pubkey_pool_b64(b64: &str) -> Result<Vec<[u8; PK_LEN]>, WalletError> {
+    let raw = base64url_decode_strict(b64.trim())
+        .map_err(|e| WalletError::Msg(format!("invalid pubkey pool base64url: {e}")))?;
+    if !raw.len().is_multiple_of(PK_LEN) {
+        return Err(WalletError::Msg(format!(
+            "pubkey pool byte length {} is not a multiple of {PK_LEN}",
+            raw.len()
+        )));
+    }
+    let count = raw.len() / PK_LEN;
+    if count > MAX_VAULT_POOL_SIZE as usize {
+        return Err(WalletError::Msg(format!(
+            "pubkey pool count {count} exceeds max {MAX_VAULT_POOL_SIZE}"
+        )));
+    }
+    let mut out = Vec::with_capacity(count);
+    for &pk in raw.as_chunks::<PK_LEN>().0 {
+        out.push(pk);
+    }
+    Ok(out)
+}
+
+/// Persisted cosigner entry inside a saved [`MultisigVault`] (public metadata only; zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigCosigner {
+    pub label: String,
+    pub role: CosignerRole,
+    pub pubkey_hex: String,
+    /// Optional base64url-encoded packed `pool_size * 83` bytes of deterministic SQIsign public
+    /// keys (`0..pool_size`). Index `0` MUST equal `pubkey_hex`. `None` for legacy single-address
+    /// vaults (`pool_size == 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey_pool_b64: Option<String>,
+    /// Optional base64url-encoded packed extra public keys (`pool_size..total`), used for Offline
+    /// Paper Backup so future `+500` pool extensions only require PC + Phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_reserve_b64: Option<String>,
+}
+
+impl MultisigCosigner {
+    pub fn pubkey_bytes(&self) -> Result<[u8; PK_LEN], WalletError> {
+        let raw = hex::decode(self.pubkey_hex.trim())
+            .map_err(|e| WalletError::Msg(format!("invalid cosigner pubkey hex: {e}")))?;
+        raw.try_into().map_err(|v: Vec<u8>| {
+            WalletError::Msg(format!(
+                "cosigner pubkey must be {PK_LEN} bytes, got {} bytes",
+                v.len()
+            ))
+        })
+    }
+
+    /// Decode the active public keypool (`0..pool_size`). Legacy single-key cosigners return a
+    /// 1-element vector containing `[pubkey_bytes()]`.
+    pub fn decode_pubkey_pool(&self) -> Result<Vec<[u8; PK_LEN]>, WalletError> {
+        let pk0 = self.pubkey_bytes()?;
+        match &self.pubkey_pool_b64 {
+            None => Ok(vec![pk0]),
+            Some(b64) if b64.trim().is_empty() => Ok(vec![pk0]),
+            Some(b64) => {
+                let pool = unpack_pubkey_pool_b64(b64)?;
+                if pool.is_empty() {
+                    return Err(WalletError::Msg("cosigner pubkey_pool_b64 is empty".into()));
+                }
+                if pool[0] != pk0 {
+                    return Err(WalletError::Msg(
+                        "cosigner pubkey_pool_b64[0] does not match pubkey_hex".into(),
+                    ));
+                }
+                Ok(pool)
+            }
+        }
+    }
+
+    /// Decode any optional offline backup public reserve keys (`pool_size..total`).
+    pub fn decode_backup_reserve(&self) -> Result<Vec<[u8; PK_LEN]>, WalletError> {
+        match &self.backup_reserve_b64 {
+            None => Ok(Vec::new()),
+            Some(b64) if b64.trim().is_empty() => Ok(Vec::new()),
+            Some(b64) => unpack_pubkey_pool_b64(b64),
+        }
+    }
+
+    /// Number of active public keys in this cosigner's pool (`>= 1`).
+    pub fn pool_size(&self) -> u32 {
+        self.decode_pubkey_pool()
+            .map(|p| p.len() as u32)
+            .unwrap_or(1)
+    }
+
+    /// Number of extra pre-derived reserve keys stored for future pool extensions.
+    pub fn reserve_size(&self) -> u32 {
+        self.decode_backup_reserve()
+            .map(|r| r.len() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Return the 83-byte SQIsign public key at derivation `index`.
+    pub fn pubkey_at(&self, index: u32) -> Result<[u8; PK_LEN], WalletError> {
+        if index == 0 {
+            return self.pubkey_bytes();
+        }
+        let pool = self.decode_pubkey_pool()?;
+        pool.get(index as usize).copied().ok_or_else(|| {
+            WalletError::Msg(format!(
+                "cosigner {:?} keypool index {index} out of bounds (pool size {})",
+                self.label,
+                pool.len()
+            ))
+        })
+    }
+}
+
+/// Persisted M-of-N multisig vault stored inside `Wallet.multisig_vaults` (compatible with
+/// `scruple-android`'s `WalletData.multisig_vaults` schema).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultisigVault {
+    /// 64-char lowercase hex `scruple-addr-v2` commitment hash of index `0`.
+    pub id: String,
+    pub name: String,
+    pub threshold: u8,
+    /// Cosigners canonically sorted strictly ascending by raw 83-byte index-0 pubkey.
+    pub cosigners: Vec<MultisigCosigner>,
+    /// Unix timestamp (seconds) when this vault was saved.
+    pub created_at: u64,
+    /// Multisig HD account number (default `0`).
+    #[serde(default)]
+    pub account: u32,
+    /// Next suggested even receive index (`0, 2, 4, ...`).
+    #[serde(default)]
+    pub next_receive_index: u32,
+    /// Next suggested odd change index (`1, 3, 5, ...`).
+    #[serde(default = "default_vault_change_index")]
+    pub next_change_index: u32,
+}
+
+impl MultisigVault {
+    /// Construct and validate a canonical single-address `MultisigVault`, sorting cosigners
+    /// strictly ascending by raw 83-byte pubkey, validating every SQIsign public key curve,
+    /// and computing `id`.
+    pub fn new(
+        name: String,
+        threshold: u8,
+        cosigners: Vec<(String, CosignerRole, [u8; PK_LEN])>,
+        created_at: u64,
+    ) -> Result<Self, WalletError> {
+        let pooled = cosigners
+            .into_iter()
+            .map(|(label, role, pk)| (label, role, vec![pk], None))
+            .collect();
+        Self::new_with_pools(name, threshold, 0, pooled, created_at)
+    }
+
+    /// Construct and validate a canonical rotating-address `MultisigVault` from per-cosigner
+    /// public keypools (`0..pool_size`) and optional Paper Backup public reserves (`pool_size..`).
+    #[allow(clippy::type_complexity)]
+    pub fn new_with_pools(
+        name: String,
+        threshold: u8,
+        account: u32,
+        cosigners: Vec<(
+            String,
+            CosignerRole,
+            Vec<[u8; PK_LEN]>,
+            Option<Vec<[u8; PK_LEN]>>,
+        )>,
+        created_at: u64,
+    ) -> Result<Self, WalletError> {
+        if cosigners.is_empty() || cosigners.len() > MAX_MULTISIG_KEYS {
+            return Err(WalletError::Msg(format!(
+                "cosigner count {} out of range 1..={MAX_MULTISIG_KEYS}",
+                cosigners.len()
+            )));
+        }
+        let expected_pool_len = cosigners[0].2.len();
+        if expected_pool_len == 0 || expected_pool_len > MAX_VAULT_POOL_SIZE as usize {
+            return Err(WalletError::Msg(format!(
+                "vault pool size {expected_pool_len} out of range 1..={MAX_VAULT_POOL_SIZE}"
+            )));
+        }
+        for (_, _, pool, reserve) in &cosigners {
+            if pool.len() != expected_pool_len {
+                return Err(WalletError::Msg(format!(
+                    "mismatched cosigner pool lengths ({} vs {expected_pool_len})",
+                    pool.len()
+                )));
+            }
+            if let Some(res) = reserve {
+                if expected_pool_len + res.len() > MAX_VAULT_POOL_SIZE as usize {
+                    return Err(WalletError::Msg(
+                        "vault pool + backup reserve exceeds MAX_VAULT_POOL_SIZE".into(),
+                    ));
+                }
+            }
+        }
+        let mut entries = cosigners;
+        entries.sort_by_key(|(_, _, pool, _)| pool[0]);
+        let mut pubkeys_0 = Vec::with_capacity(entries.len());
+        let mut out_cosigners = Vec::with_capacity(entries.len());
+        for (label, role, pool, reserve) in entries {
+            validate_public_key_curve(&pool[0])?;
+            for pk in &pool[1..] {
+                validate_public_key_curve(pk)?;
+            }
+            if let Some(res) = &reserve {
+                for pk in res {
+                    validate_public_key_curve(pk)?;
+                }
+            }
+            pubkeys_0.push(pool[0]);
+            let clean_label = {
+                let s = sanitize_label(&label);
+                if s.is_empty() {
+                    role.display_name().to_string()
+                } else {
+                    s
+                }
+            };
+            let pubkey_pool_b64 = if pool.len() > 1 {
+                Some(pack_pubkey_pool_b64(&pool))
+            } else {
+                None
+            };
+            let backup_reserve_b64 = reserve.and_then(|res| {
+                if res.is_empty() {
+                    None
+                } else {
+                    Some(pack_pubkey_pool_b64(&res))
+                }
+            });
+            out_cosigners.push(MultisigCosigner {
+                label: clean_label,
+                role,
+                pubkey_hex: hex::encode(pool[0]),
+                pubkey_pool_b64,
+                backup_reserve_b64,
+            });
+        }
+        let addr_hash = multisig_address_hash(threshold, &pubkeys_0)?;
+        let clean_name = {
+            let s = sanitize_label(&name);
+            if s.is_empty() {
+                format!("{threshold}-of-{} Vault", out_cosigners.len())
+            } else {
+                s
+            }
+        };
+        let vault = Self {
+            id: hex::encode(addr_hash),
+            name: clean_name,
+            threshold,
+            cosigners: out_cosigners,
+            created_at,
+            account,
+            next_receive_index: 0,
+            next_change_index: 1,
+        };
+        vault.validate()?;
+        Ok(vault)
+    }
+
+    /// Construct a `MultisigVault` from a validated `FinalVaultPayload` (`xslms1:v:`, v1 or v2).
+    pub fn from_final_payload(
+        payload: &FinalVaultPayload,
+        created_at: u64,
+    ) -> Result<Self, WalletError> {
+        payload
+            .validate_pubkeys()
+            .map_err(|e| WalletError::Msg(e.to_string()))?;
+        let entries = payload
+            .cosigners
+            .iter()
+            .map(|c| {
+                let reserve = if c.backup_reserve.is_empty() {
+                    None
+                } else {
+                    Some(c.backup_reserve.clone())
+                };
+                (c.label.clone(), c.role, c.full_pool(), reserve)
+            })
+            .collect();
+        Self::new_with_pools(
+            payload.vault_name.clone(),
+            payload.threshold,
+            payload.account,
+            entries,
+            created_at,
+        )
+    }
+
+    /// Validate structural invariants, canonical pubkey sort order, pool consistency, and `id`
+    /// hash match.
+    pub fn validate(&self) -> Result<(), WalletError> {
+        if self.cosigners.is_empty() || self.cosigners.len() > MAX_MULTISIG_KEYS {
+            return Err(WalletError::Msg(format!(
+                "cosigner count {} out of range 1..={MAX_MULTISIG_KEYS}",
+                self.cosigners.len()
+            )));
+        }
+        let mut pubkeys = Vec::with_capacity(self.cosigners.len());
+        let mut pools: Vec<Vec<[u8; PK_LEN]>> = Vec::with_capacity(self.cosigners.len());
+        let mut expected_pool_len: Option<usize> = None;
+        for c in &self.cosigners {
+            let pool = c.decode_pubkey_pool()?;
+            let res = c.decode_backup_reserve()?;
+            if pool.len() + res.len() > MAX_VAULT_POOL_SIZE as usize {
+                return Err(WalletError::Msg(
+                    "cosigner pool + backup_reserve exceeds MAX_VAULT_POOL_SIZE".into(),
+                ));
+            }
+            if let Some(exp) = expected_pool_len {
+                if pool.len() != exp {
+                    return Err(WalletError::Msg(format!(
+                        "mismatched cosigner pool sizes ({} vs {exp})",
+                        pool.len()
+                    )));
+                }
+            } else {
+                expected_pool_len = Some(pool.len());
+            }
+            pubkeys.push(pool[0]);
+            pools.push(pool);
+        }
+        let hash = multisig_address_hash(self.threshold, &pubkeys)?;
+        let expected_id = hex::encode(hash);
+        if self.id != expected_id {
+            return Err(WalletError::Msg(format!(
+                "multisig vault id {:?} does not match derived hash {:?}",
+                self.id, expected_id
+            )));
+        }
+        // Enforce per-index pubkey distinctness across all cosigners for every rotated index so
+        // no malformed pool can break rotated address derivation.
+        let pool_len = expected_pool_len.unwrap_or(1);
+        for idx in 1..pool_len {
+            for (i, pool_i) in pools.iter().enumerate() {
+                let pk_i = pool_i[idx];
+                for pool_j in &pools[(i + 1)..] {
+                    if pk_i == pool_j[idx] {
+                        return Err(WalletError::Msg(format!(
+                            "duplicate cosigner public key at rotated pool index {idx}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of pre-derived addresses in this vault (`1` for legacy single-address vaults,
+    /// `500` by default for rotating vaults).
+    pub fn pool_size(&self) -> u32 {
+        self.cosigners.first().map(|c| c.pool_size()).unwrap_or(1)
+    }
+
+    /// Returns `true` if this vault supports rotating receive & change addresses (`pool_size > 1`).
+    pub fn is_rotating(&self) -> bool {
+        self.pool_size() > 1
+    }
+
+    /// Maximum backup reserve count across OfflineBackup cosigners (`0` if none stored).
+    pub fn backup_reserve_size(&self) -> u32 {
+        self.cosigners
+            .iter()
+            .filter(|c| c.role == CosignerRole::OfflineBackup)
+            .map(|c| c.reserve_size())
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Build the canonical `MultisigDescriptor` at index `0` (also the vault identity descriptor).
+    pub fn descriptor(&self) -> Result<MultisigDescriptor, WalletError> {
+        self.descriptor_at(0)
+    }
+
+    /// Build the canonical `MultisigDescriptor` at derivation `index` (`0..pool_size`).
+    ///
+    /// Public keys at `index` are sorted canonically inside `MultisigDescriptor::new`, so every
+    /// cosigner and every recovery derives the exact same `xsl2:` address.
+    pub fn descriptor_at(&self, index: u32) -> Result<MultisigDescriptor, WalletError> {
+        let mut pubkeys = Vec::with_capacity(self.cosigners.len());
+        for c in &self.cosigners {
+            pubkeys.push(c.pubkey_at(index)?);
+        }
+        MultisigDescriptor::new(self.threshold, pubkeys)
+    }
+
+    pub fn addr_hash(&self) -> Result<Hash32, WalletError> {
+        self.addr_hash_at(0)
+    }
+
+    pub fn addr_hash_at(&self, index: u32) -> Result<Hash32, WalletError> {
+        self.descriptor_at(index)?.addr_hash()
+    }
+
+    pub fn address_bech32m(&self, network: Network) -> Result<String, WalletError> {
+        self.address_bech32m_at(network, 0)
+    }
+
+    pub fn address_bech32m_at(&self, network: Network, index: u32) -> Result<String, WalletError> {
+        let hash = self.addr_hash_at(index)?;
+        Ok(format_address_bech32m(
+            network,
+            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+            &hash,
+        ))
+    }
+
+    pub fn address_legacy(&self) -> Result<String, WalletError> {
+        self.address_legacy_at(0)
+    }
+
+    pub fn address_legacy_at(&self, index: u32) -> Result<String, WalletError> {
+        let hash = self.addr_hash_at(index)?;
+        Ok(format_address(ADDR_VERSION_MULTISIG_SQISIGN_L1, &hash))
+    }
+
+    pub fn security_code(&self, network: Network) -> Result<String, WalletError> {
+        let hash = self.addr_hash()?;
+        Ok(vault_security_code(
+            network,
+            self.threshold,
+            self.cosigners.len() as u8,
+            &hash,
+        ))
+    }
+
+    /// Compute the upper exclusive index to scan on-chain given `highest_used_index` and
+    /// `gap_limit` (covering both even receive and odd change chains).
+    pub fn scan_window_end(&self, highest_used_index: Option<u32>, gap_limit: u32) -> u32 {
+        let pool = self.pool_size();
+        if pool <= 1 {
+            return 1;
+        }
+        let gap_span = gap_limit.saturating_mul(2).max(2);
+        let from_used = highest_used_index
+            .map(|h| h.saturating_add(1))
+            .unwrap_or(0)
+            .saturating_add(gap_span);
+        let from_next = self
+            .next_receive_index
+            .max(self.next_change_index)
+            .saturating_add(gap_span);
+        from_used.max(from_next).min(pool)
+    }
+
+    /// Derive `(index, addr_hash, MultisigDescriptor)` for every index in `0..limit.min(pool_size)`.
+    ///
+    /// Decodes each cosigner's base64url pool once for O(limit) performance.
+    pub fn all_descriptors_up_to(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<(u32, Hash32, MultisigDescriptor)>, WalletError> {
+        let pools: Vec<Vec<[u8; PK_LEN]>> = self
+            .cosigners
+            .iter()
+            .map(|c| c.decode_pubkey_pool())
+            .collect::<Result<_, _>>()?;
+        let cap = (limit as usize).min(pools.first().map(|p| p.len()).unwrap_or(0));
+        let mut out = Vec::with_capacity(cap);
+        for idx in 0..cap {
+            let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx]).collect();
+            let desc = MultisigDescriptor::new(self.threshold, pks)?;
+            let hash = desc.addr_hash()?;
+            out.push((idx as u32, hash, desc));
+        }
+        Ok(out)
+    }
+
+    /// Find the lowest unused even receive index (`>= self.next_receive_index & !1`) not present
+    /// in `used_hashes`. For legacy single-address vaults (`pool_size == 1`), always returns `0`.
+    pub fn next_unused_receive_index(
+        &self,
+        used_hashes: &HashSet<Hash32>,
+    ) -> Result<u32, WalletError> {
+        let pool = self.pool_size();
+        if pool <= 1 {
+            return Ok(0);
+        }
+        let pools: Vec<Vec<[u8; PK_LEN]>> = self
+            .cosigners
+            .iter()
+            .map(|c| c.decode_pubkey_pool())
+            .collect::<Result<_, _>>()?;
+        let start = (self.next_receive_index & !1).min(pool.saturating_sub(1) & !1);
+        let mut idx = start;
+        while idx < pool {
+            let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx as usize]).collect();
+            let hash = MultisigDescriptor::new(self.threshold, pks)?.addr_hash()?;
+            if !used_hashes.contains(&hash) {
+                return Ok(idx);
+            }
+            idx = idx.saturating_add(2);
+        }
+        // Pool exhausted — fall back to last even index.
+        Ok(pool.saturating_sub(1) & !1)
+    }
+
+    /// Find the lowest unused odd change index (`>= odd(self.next_change_index)`) not present in
+    /// `used_hashes`. For legacy single-address vaults (`pool_size == 1`), returns `0`.
+    pub fn next_unused_change_index(
+        &self,
+        used_hashes: &HashSet<Hash32>,
+    ) -> Result<u32, WalletError> {
+        let pool = self.pool_size();
+        if pool <= 1 {
+            return Ok(0);
+        }
+        let pools: Vec<Vec<[u8; PK_LEN]>> = self
+            .cosigners
+            .iter()
+            .map(|c| c.decode_pubkey_pool())
+            .collect::<Result<_, _>>()?;
+        let start = if self.next_change_index % 2 == 1 {
+            self.next_change_index
+        } else {
+            self.next_change_index.saturating_add(1)
+        };
+        let mut idx = start;
+        while idx < pool {
+            let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx as usize]).collect();
+            let hash = MultisigDescriptor::new(self.threshold, pks)?.addr_hash()?;
+            if !used_hashes.contains(&hash) {
+                return Ok(idx);
+            }
+            idx = idx.saturating_add(2);
+        }
+        // Pool exhausted — fall back to last odd index (or 0 if pool == 1).
+        Ok(if pool >= 2 { (pool - 1) | 1 } else { 0 }.min(pool - 1))
+    }
+
+    /// Return the address index matching `addr_hash` within `0..pool_size`, if any.
+    pub fn find_address_index(&self, addr_hash: &Hash32) -> Result<Option<u32>, WalletError> {
+        let all = self.all_descriptors_up_to(self.pool_size())?;
+        Ok(all
+            .into_iter()
+            .find(|(_, h, _)| h == addr_hash)
+            .map(|(i, _, _)| i))
+    }
+
+    /// Extend this vault's active address pool by `extra_count` keys (`old_pool..old_pool+extra_count`).
+    ///
+    /// Any cosigner that already has `>= extra_count` keys in its `backup_reserve_b64` (such as an
+    /// Offline Paper Backup created with a 2,500-key reserve) automatically draws from that reserve
+    /// without needing its mnemonic. All other cosigners must be supplied in
+    /// `extra_pools_by_index0_pk` keyed by their index-0 public key.
+    pub fn extend_pool(
+        &mut self,
+        extra_pools_by_index0_pk: &HashMap<[u8; PK_LEN], Vec<[u8; PK_LEN]>>,
+        extra_count: u32,
+    ) -> Result<u32, WalletError> {
+        if extra_count == 0 {
+            return Ok(self.pool_size());
+        }
+        let old_size = self.pool_size();
+        let new_size = old_size
+            .checked_add(extra_count)
+            .ok_or_else(|| WalletError::Msg("vault pool size overflow".into()))?;
+        if new_size > MAX_VAULT_POOL_SIZE {
+            return Err(WalletError::Msg(format!(
+                "extended pool size {new_size} exceeds max {MAX_VAULT_POOL_SIZE}"
+            )));
+        }
+        let extra_usize = extra_count as usize;
+        let mut updated_cosigners = self.cosigners.clone();
+        for c in &mut updated_cosigners {
+            let pk0 = c.pubkey_bytes()?;
+            let mut pool = c.decode_pubkey_pool()?;
+            let mut reserve = c.decode_backup_reserve()?;
+            let addition: Vec<[u8; PK_LEN]> = if let Some(provided) =
+                extra_pools_by_index0_pk.get(&pk0)
+            {
+                if provided.len() != extra_usize {
+                    return Err(WalletError::Msg(format!(
+                        "cosigner {:?} provided {} extension keys, expected {extra_usize}",
+                        c.label,
+                        provided.len()
+                    )));
+                }
+                for pk in provided {
+                    validate_public_key_curve(pk)?;
+                }
+                provided.clone()
+            } else if reserve.len() >= extra_usize {
+                let drawn: Vec<[u8; PK_LEN]> = reserve.drain(..extra_usize).collect();
+                c.backup_reserve_b64 = if reserve.is_empty() {
+                    None
+                } else {
+                    Some(pack_pubkey_pool_b64(&reserve))
+                };
+                drawn
+            } else {
+                return Err(WalletError::Msg(format!(
+                    "missing {extra_usize} extension public keys for cosigner {:?} (reserve has {})",
+                    c.label,
+                    reserve.len()
+                )));
+            };
+            pool.extend_from_slice(&addition);
+            c.pubkey_pool_b64 = Some(pack_pubkey_pool_b64(&pool));
+        }
+        let mut candidate = self.clone();
+        candidate.cosigners = updated_cosigners;
+        candidate.validate()?;
+        *self = candidate;
+        Ok(new_size)
+    }
+
+    /// Build a `FinalVaultPayload` (`xslms1:v:`) for pairing sync or standalone re-export
+    /// (`session_id = [0; 8]`), including the full active pool and any backup reserve.
+    pub fn to_final_vault_payload(
+        &self,
+        network: Network,
+        session_id: [u8; 8],
+    ) -> Result<FinalVaultPayload, MultisigQrError> {
+        self.to_final_vault_payload_opts(network, session_id, true)
+    }
+
+    /// Build a `FinalVaultPayload` (`xslms1:v:`) with control over whether optional Paper Backup
+    /// reserve keys are included (omitting reserve keeps animated QR transfers ~2x smaller).
+    pub fn to_final_vault_payload_opts(
+        &self,
+        network: Network,
+        session_id: [u8; 8],
+        include_backup_reserve: bool,
+    ) -> Result<FinalVaultPayload, MultisigQrError> {
+        let mut entries = Vec::with_capacity(self.cosigners.len());
+        for c in &self.cosigners {
+            let pool = c
+                .decode_pubkey_pool()
+                .map_err(|e| MultisigQrError::InvalidParams(e.to_string()))?;
+            let reserve = if include_backup_reserve {
+                c.decode_backup_reserve()
+                    .map_err(|e| MultisigQrError::InvalidParams(e.to_string()))?
+            } else {
+                Vec::new()
+            };
+            entries.push(VaultCosignerEntry {
+                role: c.role,
+                label: sanitize_label(&c.label),
+                pubkey: pool[0],
+                extra_pubkeys: pool[1..].to_vec(),
+                backup_reserve: reserve,
+            });
+        }
+        FinalVaultPayload::new_with_account(
+            network,
+            session_id,
+            self.threshold,
+            sanitize_label(&self.name),
+            self.account,
+            entries,
+        )
+    }
+}
+
+/// Compute the deterministic BLAKE3 checksum for a [`VaultBackupConfig`] (`.scruple-vault.json`),
+/// independent of JSON field ordering or whitespace so Rust and Android verify identically.
+///
+/// Intentionally commits to all cryptographic vault parameters (network, threshold, account,
+/// cosigner count, active pool, and backup reserve pubkeys) while omitting cosmetic display names
+/// and labels so users may rename a vault without invalidating its cryptographic backup checksum.
+pub fn compute_vault_backup_checksum(
+    network: Network,
+    vault: &MultisigVault,
+) -> Result<String, WalletError> {
+    vault.validate()?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"scruple-vault-backup-v1");
+    h.update(&[network_to_wire(network)]);
+    h.update(&vault.threshold.to_le_bytes());
+    h.update(&vault.account.to_le_bytes());
+    h.update(&(vault.cosigners.len() as u32).to_le_bytes());
+    h.update(&vault.pool_size().to_le_bytes());
+    for c in &vault.cosigners {
+        let pool = c.decode_pubkey_pool()?;
+        for pk in &pool {
+            h.update(pk);
+        }
+        let reserve = c.decode_backup_reserve()?;
+        h.update(&(reserve.len() as u32).to_le_bytes());
+        for pk in &reserve {
+            h.update(pk);
+        }
+    }
+    Ok(hex::encode(h.finalize().as_bytes()))
+}
+
+fn network_config_name(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "mainnet",
+        Network::Testnet => "testnet",
+        Network::Devnet => "devnet",
+    }
+}
+
+fn parse_network_config_name(s: &str) -> Result<Network, WalletError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mainnet" => Ok(Network::Mainnet),
+        "testnet" => Ok(Network::Testnet),
+        "devnet" => Ok(Network::Devnet),
+        other => Err(WalletError::Msg(format!(
+            "unknown vault config network {other:?}"
+        ))),
+    }
+}
+
+/// Self-verifying public vault configuration backup (`.scruple-vault.json`).
+///
+/// Contains **zero private keys or seed phrases** — only public keys, threshold, account, labels,
+/// and a BLAKE3 integrity checksum. Storing this alongside your seed backups guarantees full vault
+/// recovery even if one cosigner device AND its seed phrase are permanently destroyed (any M-of-N
+/// surviving seeds + this file = 100% recovery).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultBackupConfig {
+    pub format: String,
+    pub network: String,
+    pub vault: MultisigVault,
+    pub security_code: String,
+    pub checksum_hex: String,
+}
+
+impl VaultBackupConfig {
+    /// Build a verified `VaultBackupConfig` ready for `.scruple-vault.json` export.
+    pub fn from_vault(network: Network, vault: &MultisigVault) -> Result<Self, WalletError> {
+        vault.validate()?;
+        let security_code = vault.security_code(network)?;
+        let checksum_hex = compute_vault_backup_checksum(network, vault)?;
+        Ok(Self {
+            format: VAULT_BACKUP_FORMAT_V1.to_string(),
+            network: network_config_name(network).to_string(),
+            vault: vault.clone(),
+            security_code,
+            checksum_hex,
+        })
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, WalletError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, WalletError> {
+        Ok(serde_json::from_str(json)?)
+    }
+
+    /// Validate format, network, vault invariants, every SQIsign public key curve, security code,
+    /// and BLAKE3 checksum, returning the recovered [`MultisigVault`].
+    pub fn into_validated_vault(
+        self,
+        expected_network: Network,
+    ) -> Result<MultisigVault, WalletError> {
+        if self.format != VAULT_BACKUP_FORMAT_V1 {
+            return Err(WalletError::Msg(format!(
+                "unsupported vault backup format {:?} (expected {VAULT_BACKUP_FORMAT_V1:?})",
+                self.format
+            )));
+        }
+        let cfg_net = parse_network_config_name(&self.network)?;
+        if cfg_net != expected_network {
+            return Err(WalletError::Msg(format!(
+                "vault backup is for {cfg_net:?}, but active network is {expected_network:?}"
+            )));
+        }
+        self.vault.validate()?;
+        let expected_code = self.vault.security_code(expected_network)?;
+        if self.security_code.trim() != expected_code {
+            return Err(WalletError::Msg(format!(
+                "vault backup security code mismatch (got {:?}, expected {expected_code:?})",
+                self.security_code
+            )));
+        }
+        let expected_checksum = compute_vault_backup_checksum(expected_network, &self.vault)?;
+        if !self
+            .checksum_hex
+            .trim()
+            .eq_ignore_ascii_case(&expected_checksum)
+        {
+            return Err(WalletError::Msg(
+                "vault backup checksum mismatch (file corrupted or modified)".into(),
+            ));
+        }
+        // Validate curve on every key in active pool and reserve.
+        for c in &self.vault.cosigners {
+            for pk in c.decode_pubkey_pool()? {
+                validate_public_key_curve(&pk)?;
+            }
+            for pk in c.decode_backup_reserve()? {
+                validate_public_key_curve(&pk)?;
+            }
+        }
+        Ok(self.vault)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), WalletError> {
+        let json = self.to_json_pretty()?;
+        write_file_atomic_0600(path, json.as_bytes())
+    }
+
+    pub fn load(path: &Path, expected_network: Network) -> Result<MultisigVault, WalletError> {
+        let raw = fs::read_to_string(path)?;
+        let cfg = Self::from_json(&raw)?;
+        cfg.into_validated_vault(expected_network)
+    }
+}
+
+/// Recover a complete rotating (or legacy single-address) [`MultisigVault`] purely from all `N`
+/// BIP-39 cosigner seed phrases — **no `.scruple-vault.json` backup file required**.
+///
+/// Deterministically derives each cosigner's public keypool in parallel, gap-limit scans on-chain
+/// via `find_used_hashes` (auto-expanding in batches if activity extends near the pool boundary),
+/// advances `next_receive_index` and `next_change_index` past all discovered activity, and
+/// immediately zeroizes every master seed and temporary secret key in RAM.
+///
+/// Returns `(recovered_vault, highest_used_index, used_address_count)`.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_vault_from_mnemonics<F>(
+    name: String,
+    threshold: u8,
+    account: u32,
+    cosigner_phrases: &[(String, CosignerRole, String)],
+    min_pool_size: u32,
+    gap_limit: u32,
+    created_at: u64,
+    mut find_used_hashes: F,
+) -> Result<(MultisigVault, Option<u32>, usize), WalletError>
+where
+    F: FnMut(&[Hash32]) -> Result<HashSet<Hash32>, WalletError>,
+{
+    if cosigner_phrases.is_empty() || cosigner_phrases.len() > MAX_MULTISIG_KEYS {
+        return Err(WalletError::Msg(format!(
+            "cosigner count {} out of range 1..={MAX_MULTISIG_KEYS}",
+            cosigner_phrases.len()
+        )));
+    }
+    if threshold == 0 || (threshold as usize) > cosigner_phrases.len() {
+        return Err(WalletError::Msg(format!(
+            "threshold {threshold} out of range 1..={}",
+            cosigner_phrases.len()
+        )));
+    }
+
+    // Parse all N mnemonics into zeroizing 64-byte master seeds.
+    let mut seeds: Vec<(String, CosignerRole, Zeroizing<[u8; 64]>)> =
+        Vec::with_capacity(cosigner_phrases.len());
+    for (idx, (label, role, phrase)) in cosigner_phrases.iter().enumerate() {
+        let normalized = Zeroizing::new(
+            phrase
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase(),
+        );
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, normalized.as_str())
+            .map_err(|e| {
+                WalletError::InvalidMnemonic(format!("cosigner #{} phrase invalid: {e}", idx + 1))
+            })?;
+        seeds.push((label.clone(), *role, Zeroizing::new(mnemonic.to_seed(""))));
+    }
+
+    let initial_batch = min_pool_size.clamp(1, MAX_VAULT_POOL_SIZE);
+    let step_batch = DEFAULT_VAULT_POOL_SIZE.min(MAX_VAULT_POOL_SIZE);
+    let gap_span = gap_limit.saturating_mul(2).max(2);
+
+    let mut pools: Vec<Vec<[u8; PK_LEN]>> = vec![Vec::new(); seeds.len()];
+    let mut all_used: HashSet<Hash32> = HashSet::new();
+    let mut highest_used: Option<u32> = None;
+    let mut derived_so_far: u32 = 0;
+
+    loop {
+        let batch_len = if derived_so_far == 0 {
+            initial_batch
+        } else {
+            step_batch.min(MAX_VAULT_POOL_SIZE.saturating_sub(derived_so_far))
+        };
+        if batch_len == 0 {
+            break;
+        }
+        for (i, (_, _, seed)) in seeds.iter().enumerate() {
+            let chunk = derive_multisig_pubkey_pool_with_progress(
+                seed,
+                account,
+                derived_so_far,
+                batch_len as usize,
+                |_, _| {},
+            );
+            pools[i].extend_from_slice(&chunk);
+        }
+
+        // Check for duplicate index-0 cosigners right after the first batch.
+        if derived_so_far == 0 {
+            let mut pk0s: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[0]).collect();
+            pk0s.sort();
+            for w in pk0s.windows(2) {
+                if w[0] == w[1] {
+                    return Err(WalletError::Msg(
+                        "duplicate cosigner seed phrases detected — each cosigner must have a distinct 24-word phrase".into(),
+                    ));
+                }
+            }
+        }
+
+        let mut batch_hashes = Vec::with_capacity(batch_len as usize);
+        for offset in 0..batch_len {
+            let idx = (derived_so_far + offset) as usize;
+            let pks: Vec<[u8; PK_LEN]> = pools.iter().map(|p| p[idx]).collect();
+            let h = MultisigDescriptor::new(threshold, pks)?.addr_hash()?;
+            batch_hashes.push(h);
+        }
+        let found = find_used_hashes(&batch_hashes)?;
+        for (offset, h) in batch_hashes.iter().enumerate() {
+            if found.contains(h) {
+                all_used.insert(*h);
+                let idx = derived_so_far + offset as u32;
+                highest_used = Some(highest_used.map(|prev| prev.max(idx)).unwrap_or(idx));
+            }
+        }
+        derived_so_far += batch_len;
+
+        // Keep expanding automatically if activity reached within `gap_span` of the pool edge.
+        let need_more = match highest_used {
+            Some(h) => h.saturating_add(gap_span) >= derived_so_far,
+            None => false,
+        };
+        if !need_more || derived_so_far >= MAX_VAULT_POOL_SIZE {
+            break;
+        }
+    }
+
+    // Explicitly drop and zeroize all temporary seeds before building the public vault.
+    let labels_and_roles: Vec<(String, CosignerRole)> = seeds
+        .into_iter()
+        .map(|(label, role, _seed)| (label, role))
+        .collect();
+
+    let entries = labels_and_roles
+        .into_iter()
+        .zip(pools)
+        .map(|((label, role), pool)| (label, role, pool, None))
+        .collect();
+    let mut vault = MultisigVault::new_with_pools(name, threshold, account, entries, created_at)?;
+    vault.next_receive_index = vault.next_unused_receive_index(&all_used)?;
+    vault.next_change_index = vault.next_unused_change_index(&all_used)?;
+    Ok((vault, highest_used, all_used.len()))
+}
+
 /// A single collected SQIsign signature attached to a [`PartialTx`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialSig {
@@ -4383,6 +5448,343 @@ impl PartialTx {
         Ok((partial, preview))
     }
 
+    /// Propose a canonical spend across one or more rotating `xsl2:` addresses belonging to the
+    /// same multisig vault, routing change `>= DUST_FLOOR` to a fresh unused odd `change_addr_hash`
+    /// and attaching only the `MultisigDescriptor`s actually referenced by the selected inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_multi_with_fee_rate(
+        descriptors_by_hash: &BTreeMap<Hash32, MultisigDescriptor>,
+        change_addr_hash: Hash32,
+        spendable: &[(OutPoint, Utxo)],
+        recipient_version: u8,
+        recipient_hash: Hash32,
+        amount: Option<u64>,
+        fee_rate_grains_per_byte: u64,
+        fee_override: Option<u64>,
+        explicit_coin_control: bool,
+    ) -> Result<(Self, TxBuildPreview), WalletError> {
+        if descriptors_by_hash.is_empty() {
+            return Err(WalletError::Msg(
+                "no multisig descriptors supplied for vault spend".into(),
+            ));
+        }
+        for (expected_hash, desc) in descriptors_by_hash {
+            desc.validate()?;
+            if &desc.addr_hash()? != expected_hash {
+                return Err(WalletError::Msg(
+                    "descriptor map key does not match descriptor addr_hash".into(),
+                ));
+            }
+        }
+        if !is_supported_addr_version(recipient_version) {
+            return Err(WalletError::Msg(format!(
+                "unsupported recipient address version {recipient_version}"
+            )));
+        }
+        if let Some(amt) = amount {
+            if amt < DUST_FLOOR {
+                return Err(WalletError::Msg(format!(
+                    "send amount {amt} is below dust floor {DUST_FLOOR}"
+                )));
+            }
+        }
+
+        let mut seen_ops: HashSet<OutPoint> = HashSet::new();
+        let mut owned: Vec<(OutPoint, Utxo)> = Vec::new();
+        for (op, u) in spendable {
+            if !seen_ops.insert(*op) {
+                continue;
+            }
+            if u.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                && descriptors_by_hash.contains_key(&u.output.addr_hash)
+                && u.output.amount > 0
+            {
+                owned.push((*op, u.clone()));
+            }
+        }
+        if owned.is_empty() {
+            return Err(WalletError::Msg(
+                "no mature multisig UTXOs available".into(),
+            ));
+        }
+
+        let eff_rate = fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+        let override_fee = fee_override.unwrap_or(0);
+
+        let exact_ms_bytes =
+            |sel: &[(OutPoint, Utxo)], sorted_inputs: &[OutPoint], outputs: &[Output]| -> usize {
+                let mut unique_addrs: BTreeSet<Hash32> = BTreeSet::new();
+                for (_, u) in sel {
+                    unique_addrs.insert(u.output.addr_hash);
+                }
+                let auth_len: usize = unique_addrs
+                    .iter()
+                    .filter_map(|h| descriptors_by_hash.get(h))
+                    .map(|d| d.auth_encoded_len())
+                    .sum();
+                let mut enc = Encoder::with_capacity(256);
+                enc.write_u8(0);
+                enc.write_varint(sorted_inputs.len() as u64);
+                for inp in sorted_inputs {
+                    inp.encode(&mut enc);
+                }
+                enc.write_varint(outputs.len() as u64);
+                for out in outputs {
+                    out.encode(&mut enc);
+                }
+                enc.write_varint(unique_addrs.len() as u64);
+                enc.as_slice().len() + auth_len
+            };
+
+        let plan_for =
+            |sel: &[(OutPoint, Utxo)]| -> Result<(Vec<Output>, TxBuildPreview), WalletError> {
+                if sel.len() > MAX_TX_IO {
+                    return Err(WalletError::Msg(format!(
+                        "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                        sel.len()
+                    )));
+                }
+                let mut sorted_inputs: Vec<OutPoint> = sel.iter().map(|(op, _)| *op).collect();
+                sorted_inputs.sort();
+                let total_in: u64 = sel
+                    .iter()
+                    .try_fold(0u64, |acc, (_, u)| acc.checked_add(u.output.amount))
+                    .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+
+                match amount {
+                    None => {
+                        let mut send_est = total_in;
+                        let mut best = None;
+                        for _ in 0..4 {
+                            let b = exact_ms_bytes(
+                                sel,
+                                &sorted_inputs,
+                                &[Output::new(recipient_version, recipient_hash, send_est)],
+                            );
+                            if b > MAX_TX_SIZE {
+                                return Err(WalletError::Msg(format!(
+                                    "transaction size {b} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                                )));
+                            }
+                            let min_fee = (b as u64)
+                                .checked_mul(eff_rate)
+                                .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                            let fee = min_fee.max(override_fee);
+                            if total_in <= fee {
+                                return Err(WalletError::Msg(format!(
+                                    "insufficient multisig funds for send-max fee: have {total_in}, fee {fee}"
+                                )));
+                            }
+                            let cand_send = total_in - fee;
+                            let actual_b = exact_ms_bytes(
+                                sel,
+                                &sorted_inputs,
+                                &[Output::new(recipient_version, recipient_hash, cand_send)],
+                            );
+                            if actual_b <= b {
+                                best = Some((actual_b, fee, cand_send));
+                                if actual_b == b {
+                                    break;
+                                }
+                                send_est = cand_send;
+                            } else {
+                                break;
+                            }
+                        }
+                        let (exact_bytes, fee, send_amount) = best.ok_or_else(|| {
+                            WalletError::Msg(
+                                "failed to converge on exact multisig send-max size".into(),
+                            )
+                        })?;
+                        if send_amount < DUST_FLOOR {
+                            return Err(WalletError::Msg(format!(
+                                "send-max amount {send_amount} after fee {fee} is below dust floor {DUST_FLOOR}"
+                            )));
+                        }
+                        Ok((
+                            vec![Output::new(recipient_version, recipient_hash, send_amount)],
+                            TxBuildPreview {
+                                exact_bytes,
+                                fee,
+                                effective_fee_rate: fee as f64 / exact_bytes as f64,
+                                send_amount,
+                                change_amount: 0,
+                                change_absorbed_as_fee: 0,
+                                input_count: sorted_inputs.len(),
+                                output_count: 1,
+                            },
+                        ))
+                    }
+                    Some(amt) => {
+                        let out_recip = Output::new(recipient_version, recipient_hash, amt);
+                        let mut best_two = None;
+                        let mut two_out_blocked_by_size = false;
+                        if total_in > amt {
+                            let mut chg_est = total_in - amt;
+                            for _ in 0..4 {
+                                let b2 = exact_ms_bytes(
+                                    sel,
+                                    &sorted_inputs,
+                                    &[out_recip.clone(), Output::new_v2(change_addr_hash, chg_est)],
+                                );
+                                if b2 > MAX_TX_SIZE {
+                                    two_out_blocked_by_size = true;
+                                    break;
+                                }
+                                let min_fee = (b2 as u64)
+                                    .checked_mul(eff_rate)
+                                    .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                                let fee = min_fee.max(override_fee);
+                                let target = amt.checked_add(fee).ok_or_else(|| {
+                                    WalletError::Msg("amount + fee overflow".into())
+                                })?;
+                                if total_in < target {
+                                    break;
+                                }
+                                let rem = total_in - target;
+                                if rem < DUST_FLOOR {
+                                    break;
+                                }
+                                let actual_b = exact_ms_bytes(
+                                    sel,
+                                    &sorted_inputs,
+                                    &[out_recip.clone(), Output::new_v2(change_addr_hash, rem)],
+                                );
+                                if actual_b <= b2 {
+                                    best_two = Some((actual_b, fee, rem));
+                                    if actual_b == b2 {
+                                        break;
+                                    }
+                                    chg_est = rem;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some((exact_bytes, fee, change_amount)) = best_two {
+                            Ok((
+                                vec![out_recip, Output::new_v2(change_addr_hash, change_amount)],
+                                TxBuildPreview {
+                                    exact_bytes,
+                                    fee,
+                                    effective_fee_rate: fee as f64 / exact_bytes as f64,
+                                    send_amount: amt,
+                                    change_amount,
+                                    change_absorbed_as_fee: 0,
+                                    input_count: sorted_inputs.len(),
+                                    output_count: 2,
+                                },
+                            ))
+                        } else {
+                            let b1 = exact_ms_bytes(
+                                sel,
+                                &sorted_inputs,
+                                std::slice::from_ref(&out_recip),
+                            );
+                            if b1 > MAX_TX_SIZE {
+                                return Err(WalletError::Msg(format!(
+                                    "transaction size {b1} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
+                                )));
+                            }
+                            let min_fee = (b1 as u64)
+                                .checked_mul(eff_rate)
+                                .ok_or_else(|| WalletError::Msg("fee overflow".into()))?;
+                            let req_fee = min_fee.max(override_fee);
+                            let target = amt
+                                .checked_add(req_fee)
+                                .ok_or_else(|| WalletError::Msg("amount + fee overflow".into()))?;
+                            if total_in < target {
+                                return Err(WalletError::Msg(format!(
+                                    "insufficient mature multisig funds: have {total_in}, need {target}"
+                                )));
+                            }
+                            let total_fee = total_in - amt;
+                            let absorbed = total_fee - req_fee;
+                            if two_out_blocked_by_size && absorbed >= DUST_FLOOR {
+                                return Err(WalletError::Msg(format!(
+                                    "adding a multisig change output exceeds MAX_TX_SIZE ({MAX_TX_SIZE}); refusing to burn {absorbed} grains as excess fee (use fewer inputs or Send Max)"
+                                )));
+                            }
+                            Ok((
+                                vec![out_recip],
+                                TxBuildPreview {
+                                    exact_bytes: b1,
+                                    fee: total_fee,
+                                    effective_fee_rate: total_fee as f64 / b1 as f64,
+                                    send_amount: amt,
+                                    change_amount: 0,
+                                    change_absorbed_as_fee: absorbed,
+                                    input_count: sorted_inputs.len(),
+                                    output_count: 1,
+                                },
+                            ))
+                        }
+                    }
+                }
+            };
+
+        owned.sort_by(|(op_a, ua), (op_b, ub)| {
+            ub.output
+                .amount
+                .cmp(&ua.output.amount)
+                .then_with(|| op_a.cmp(op_b))
+        });
+
+        let (selected, outputs, preview) = match (explicit_coin_control, amount) {
+            (false, Some(amt)) => {
+                let mut picked = Vec::new();
+                let mut total_in: u64 = 0;
+                let mut last_err = None;
+                let mut solved = None;
+                for item in owned {
+                    total_in = total_in
+                        .checked_add(item.1.output.amount)
+                        .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+                    picked.push(item);
+                    if picked.len() > MAX_TX_IO {
+                        return Err(WalletError::Msg(format!(
+                            "transaction requires {} inputs, exceeding MAX_TX_IO ({MAX_TX_IO})",
+                            picked.len()
+                        )));
+                    }
+                    if total_in >= amt {
+                        match plan_for(&picked) {
+                            Ok((outs, prev)) => {
+                                solved = Some((outs, prev));
+                                break;
+                            }
+                            Err(e) if e.to_string().contains("insufficient") => {
+                                last_err = Some(e);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                let (outs, prev) = solved.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        WalletError::Msg(format!(
+                            "insufficient mature multisig funds: have {total_in}, need at least {amt} plus fee"
+                        ))
+                    })
+                })?;
+                (picked, outs, prev)
+            }
+            _ => {
+                let (outs, prev) = plan_for(&owned)?;
+                (owned, outs, prev)
+            }
+        };
+
+        let mut used_descs: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
+        for (_, u) in &selected {
+            if let Some(d) = descriptors_by_hash.get(&u.output.addr_hash) {
+                used_descs.insert(u.output.addr_hash, d.clone());
+            }
+        }
+        let partial = Self::new_custom(&selected, outputs, used_descs.into_values().collect())?;
+        Ok((partial, preview))
+    }
+
     /// Construct a canonical unsigned `PartialTx` from explicit inputs (supporting mixed `xsl1:`
     /// and `xsl2:` UTXOs, up to `MAX_TX_IO`) and outputs (up to `MAX_STANDARD_TX_OUTPUTS`),
     /// validating `DUST_FLOOR` and `MAX_TX_SIZE`.
@@ -4472,6 +5874,43 @@ impl PartialTx {
             desc_map.insert(d.addr_hash()?, d.clone());
         }
 
+        // Build an on-the-fly lookup `(pubkey -> (account, index))` across saved rotating multisig
+        // vaults belonging to this HD wallet so we never need to store 500+ secret keys on disk.
+        let master_seed = wallet.decode_master_seed()?;
+        let mut vault_hd_lookup: HashMap<[u8; PK_LEN], (u32, u32)> = HashMap::new();
+        if let Some(seed) = master_seed.as_ref() {
+            for vault in &wallet.multisig_vaults {
+                if !vault.is_rotating() {
+                    continue;
+                }
+                let my_pk0 = if vault.account == 0 {
+                    pk_map
+                        .keys()
+                        .find(|pk| {
+                            vault
+                                .cosigners
+                                .iter()
+                                .any(|c| c.pubkey_bytes().ok().as_ref() == Some(*pk))
+                        })
+                        .copied()
+                        .unwrap_or_else(|| derive_multisig_pubkey(seed, 0, 0))
+                } else {
+                    derive_multisig_pubkey(seed, vault.account, 0)
+                };
+                for c in &vault.cosigners {
+                    if c.pubkey_bytes().ok() == Some(my_pk0) {
+                        if let Ok(pool) = c.decode_pubkey_pool() {
+                            for (idx, pk) in pool.into_iter().enumerate() {
+                                if !pk_map.contains_key(&pk) {
+                                    vault_hd_lookup.insert(pk, (vault.account, idx as u32));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
         for inp in &self.spent_inputs {
             required_addrs.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
@@ -4518,7 +5957,119 @@ impl PartialTx {
                                 });
                                 added += 1;
                             }
+                        } else if let (Some(seed), Some(&(account, idx))) =
+                            (master_seed.as_ref(), vault_hd_lookup.get(pk))
+                        {
+                            if !has_valid_partial_sig(&self.signatures, &addr_hash, pk, &sighash) {
+                                let (derived_pk, sk_raw) =
+                                    derive_multisig_keypair(seed, account, idx);
+                                let sk = Zeroizing::new(sk_raw);
+                                if &derived_pk == pk {
+                                    let pk_hex = hex::encode(pk);
+                                    self.signatures.retain(|s| {
+                                        !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
+                                            && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
+                                    });
+                                    let sig = sign_message(&sk, &sighash)?;
+                                    self.signatures.push(PartialSig {
+                                        addr_hash_hex: addr_hex.clone(),
+                                        pubkey_hex: pk_hex,
+                                        sig_hex: hex::encode(sig),
+                                    });
+                                    added += 1;
+                                }
+                            }
                         }
+                    }
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// Emergency volatile-RAM cosigning with an offline Paper Backup 24-word BIP-39 phrase.
+    ///
+    /// Matches the phrase's index-0 public key against `vault.cosigners`, re-derives only the
+    /// exact needed `sk_k` key(s) for inputs spent by this `PartialTx`, signs `&sighash`, and
+    /// immediately zeroizes the normalized phrase, master seed, and every temporary secret key.
+    pub fn sign_with_ephemeral_mnemonic(
+        &mut self,
+        phrase: &str,
+        vault: &MultisigVault,
+    ) -> Result<usize, WalletError> {
+        vault.validate()?;
+        let sighash = self.sighash()?;
+
+        let normalized = Zeroizing::new(
+            phrase
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase(),
+        );
+        let mnemonic = Mnemonic::parse_in_normalized(Language::English, normalized.as_str())
+            .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+        let seed = Zeroizing::new(mnemonic.to_seed(""));
+        let pk0 = derive_multisig_pubkey(&seed, vault.account, 0);
+
+        let cosigner = vault
+            .cosigners
+            .iter()
+            .find(|c| c.pubkey_bytes().ok() == Some(pk0))
+            .ok_or_else(|| {
+                WalletError::Msg(
+                    "That recovery phrase does not match any cosigner key in this vault.".into(),
+                )
+            })?;
+
+        let pool = cosigner.decode_pubkey_pool()?;
+        let mut pk_to_index: HashMap<[u8; PK_LEN], u32> = HashMap::with_capacity(pool.len());
+        for (i, pk) in pool.into_iter().enumerate() {
+            pk_to_index.insert(pk, i as u32);
+        }
+
+        let mut desc_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
+        for d in &self.multisig_descriptors {
+            d.validate()?;
+            desc_map.insert(d.addr_hash()?, d.clone());
+        }
+
+        let mut required_addrs: BTreeSet<Hash32> = BTreeSet::new();
+        for inp in &self.spent_inputs {
+            if inp.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                required_addrs.insert(inp.utxo.output.addr_hash);
+            }
+        }
+
+        let mut added = 0usize;
+        for addr_hash in required_addrs {
+            let Some(desc) = desc_map.get(&addr_hash) else {
+                continue;
+            };
+            let addr_hex = hex::encode(addr_hash);
+            for pk in &desc.pubkeys {
+                if let Some(&idx) = pk_to_index.get(pk) {
+                    if !has_valid_partial_sig(&self.signatures, &addr_hash, pk, &sighash) {
+                        let (derived_pk, sk_raw) =
+                            derive_multisig_keypair(&seed, vault.account, idx);
+                        let sk = Zeroizing::new(sk_raw);
+                        if &derived_pk != pk {
+                            return Err(WalletError::Msg(format!(
+                                "derived key at index {idx} did not match vault pool pubkey"
+                            )));
+                        }
+                        let pk_hex = hex::encode(pk);
+                        self.signatures.retain(|s| {
+                            !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
+                                && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
+                        });
+                        let sig = sign_message(&sk, &sighash)?;
+                        self.signatures.push(PartialSig {
+                            addr_hash_hex: addr_hex.clone(),
+                            pubkey_hex: pk_hex,
+                            sig_hex: hex::encode(sig),
+                        });
+                        added += 1;
                     }
                 }
             }

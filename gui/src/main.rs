@@ -8,6 +8,8 @@ mod fees;
 mod icons;
 mod miner;
 mod multisig;
+mod multisig_view;
+mod pairing;
 mod power;
 mod snapshot;
 mod theme;
@@ -15,6 +17,7 @@ mod ui_kit;
 mod views;
 mod visualizer;
 mod wallet_store;
+mod webcam_qr;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -413,6 +416,12 @@ pub(crate) enum Dialog {
     Qr {
         address: String,
     },
+    MultisigSyncQr {
+        title: String,
+        subtitle: String,
+        payload: String,
+        security_code: Option<String>,
+    },
     TxDetail {
         entry: Box<ChainTxHistoryRow>,
     },
@@ -470,6 +479,7 @@ impl Dialog {
             | Dialog::ConfirmSend { .. }
             | Dialog::DeleteWallet { .. }
             | Dialog::Qr { .. }
+            | Dialog::MultisigSyncQr { .. }
             | Dialog::TxDetail { .. } => {}
         }
     }
@@ -700,6 +710,7 @@ impl ScrupleApp {
         if let Some(mut d) = self.dialog.take() {
             d.zeroize_secrets();
         }
+        self.multisig.reset_wizard_and_secrets();
         let mut guard = self.active_wallet.lock().unwrap();
         if let Some(mut aw) = guard.take() {
             aw.zeroize_passphrase();
@@ -729,6 +740,7 @@ impl ScrupleApp {
             }
             *guard = Some(aw);
         }
+        self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
         self.last_reconciled_height = u64::MAX;
         self.mark_wallet_dirty();
@@ -781,6 +793,7 @@ impl ScrupleApp {
                 None
             }
         };
+        self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
         self.last_reconciled_height = u64::MAX;
         self.mark_wallet_dirty();
@@ -1374,7 +1387,7 @@ impl eframe::App for ScrupleApp {
                     Tab::Coins => self.tab_coins(ui, &snap, &palette),
                     Tab::Send => self.tab_send(ui, &snap, &palette),
                     Tab::Receive => self.tab_receive(ui, &snap, &palette),
-                    Tab::Multisig => self.tab_multisig(ui, &palette),
+                    Tab::Multisig => self.tab_multisig(ui, &snap, &palette),
                     Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
                     Tab::Node => self.tab_node(ui, &snap, &palette),
                 }
