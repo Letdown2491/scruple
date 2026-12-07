@@ -1127,12 +1127,19 @@ pub fn sparkline_chart(ui: &mut Ui, p: &Palette, samples: &[u64], color: Color32
 }
 
 /// Rounded, shadowed white QR card with crisp module rendering.
+/// Uses `EcLevel::L` for longer payloads (`> 260` bytes, e.g. `xslms1:v:` / `xslms1:p:`)
+/// and a full ISO 18004 4-module white quiet zone for fast phone & webcam scanning.
 pub fn qr_card(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
-    match qrcode::QrCode::new(text.as_bytes()) {
+    let ec = if text.len() > 260 {
+        qrcode::EcLevel::L
+    } else {
+        qrcode::EcLevel::M
+    };
+    match qrcode::QrCode::with_error_correction_level(text.as_bytes(), ec) {
         Ok(code) => {
             let colors = code.to_colors();
             let w = code.width();
-            let quiet = 3usize;
+            let quiet = 4usize;
             let n = w + quiet * 2;
             let cell = size / n as f32;
             let outer_pad = 10.0;

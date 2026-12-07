@@ -11,7 +11,7 @@ use scruple::crypto::Hash32;
 use scruple::params::{ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, TICKER};
 use scruple::wallet::DEFAULT_GAP_LIMIT;
 
-use crate::byoe::{EntropySource, TARGET_ENTROPY_BITS};
+use crate::byoe::{ByoeWizardState, EntropySource, TARGET_ENTROPY_BITS};
 use crate::explorer;
 use crate::icons::Icon;
 use crate::snapshot::HistoryKind;
@@ -26,7 +26,7 @@ use crate::{
     fmt_grains, fmt_time, fmt_xsl_signed, fmt_xsl_sym, outpoint_key, short, Dialog, ScrupleApp, Tab,
 };
 
-fn render_mnemonic_grid(ui: &mut egui::Ui, p: &Palette, id_salt: &str, mnemonic: &str) {
+pub(crate) fn render_mnemonic_grid(ui: &mut egui::Ui, p: &Palette, id_salt: &str, mnemonic: &str) {
     let words: Vec<&str> = mnemonic.split_whitespace().collect();
     let cols = 4usize;
     let rows = words.len().div_ceil(cols).max(1);
@@ -71,6 +71,200 @@ fn render_mnemonic_grid(ui: &mut egui::Ui, p: &Palette, id_salt: &str, mnemonic:
                 ui.end_row();
             }
         });
+}
+
+/// Clean 2-column numbered 24-word recovery phrase display (`01..12` left, `13..24` right),
+/// non-selectable so words cannot be copied accidentally. Matches the 2-column confirmation quiz.
+pub(crate) fn render_mnemonic_two_columns(ui: &mut egui::Ui, p: &Palette, mnemonic: &str) {
+    let words: Vec<&str> = mnemonic.split_whitespace().collect();
+    let split = words.len().div_ceil(2);
+    ui.columns(2, |cols| {
+        for (col_idx, col_ui) in cols.iter_mut().enumerate() {
+            let range = if col_idx == 0 {
+                0..split.min(words.len())
+            } else {
+                split.min(words.len())..words.len()
+            };
+            col_ui.spacing_mut().item_spacing.y = 6.0;
+            for idx in range {
+                let word = words[idx];
+                egui::Frame::new()
+                    .fill(p.bg_inset)
+                    .stroke(Stroke::new(1.0, p.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(col_ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{:02}", idx + 1))
+                                        .font(FontId::new(12.0, FontFamily::Monospace))
+                                        .color(p.text_muted),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(word)
+                                        .font(FontId::new(14.5, FontFamily::Monospace))
+                                        .color(p.text_primary),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                    });
+            }
+        }
+    });
+}
+
+/// Reusable BYOE entropy collection widget shared between Create Wallet and Paper Backup generation.
+pub(crate) fn render_byoe_entropy_selector(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    byoe: &mut ByoeWizardState,
+    error: &mut Option<String>,
+) -> crate::byoe::EntropyStatus {
+    let mut src = byoe.source;
+    if segmented_control(
+        ui,
+        p,
+        &mut src,
+        &[
+            (EntropySource::OsRandom, "OS Random"),
+            (EntropySource::DiceRolls, "Dice"),
+            (EntropySource::CoinFlips, "Coins"),
+            (EntropySource::RawHex, "Hex"),
+            (EntropySource::FreeformText, "Text"),
+        ],
+    ) {
+        byoe.switch_source(src);
+        *error = None;
+    }
+    ui.add_space(10.0);
+
+    match byoe.source {
+        EntropySource::OsRandom => {
+            inset_well(ui, p, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Generates 256 bits of cryptographic entropy directly from the OS CSPRNG.",
+                    )
+                    .color(p.text_secondary),
+                );
+            });
+        }
+        EntropySource::DiceRolls => {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Tap roll:").color(p.text_muted));
+                for face in '1'..='6' {
+                    if small_pill_button(ui, p, &face.to_string(), None, Some(p.accent)).clicked() {
+                        byoe.input.push(face);
+                    }
+                }
+                if small_pill_button(ui, p, "Undo", None, None).clicked() {
+                    byoe.input.pop();
+                }
+                if small_pill_button(ui, p, "Clear", None, Some(p.danger)).clicked() {
+                    byoe.clear_input();
+                }
+            });
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut byoe.input)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Enter dice rolls 1–6 (spaces allowed, e.g. 426153…)"),
+            );
+        }
+        EntropySource::CoinFlips => {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Tap flip:").color(p.text_muted));
+                if small_pill_button(ui, p, "Heads (H)", None, Some(p.accent)).clicked() {
+                    byoe.input.push('H');
+                }
+                if small_pill_button(ui, p, "Tails (T)", None, Some(p.info)).clicked() {
+                    byoe.input.push('T');
+                }
+                if small_pill_button(ui, p, "Undo", None, None).clicked() {
+                    byoe.input.pop();
+                }
+                if small_pill_button(ui, p, "Clear", None, Some(p.danger)).clicked() {
+                    byoe.clear_input();
+                }
+            });
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut byoe.input)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Enter coin flips H/T or 0/1 (spaces allowed)"),
+            );
+        }
+        EntropySource::RawHex => {
+            ui.add(
+                egui::TextEdit::singleline(&mut byoe.input)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("64 hexadecimal characters (32 bytes / 256 bits)"),
+            );
+        }
+        EntropySource::FreeformText => {
+            ui.add(
+                egui::TextEdit::multiline(&mut byoe.input)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(3)
+                    .hint_text(
+                        "Enter high-entropy text (at least 32 bytes if OS RNG mixing is off)",
+                    ),
+            );
+        }
+    }
+
+    if byoe.source != EntropySource::OsRandom {
+        ui.add_space(6.0);
+        ui.checkbox(&mut byoe.mix_os_rng, "Mix with OS Random (Recommended)");
+        if !byoe.mix_os_rng {
+            ui.label(
+                RichText::new(
+                    "Pure user-entropy mode: deterministic BIP-39 output (requires full 256-bit user entropy).",
+                )
+                .font(FontId::new(11.5, FontFamily::Proportional))
+                .color(p.warning),
+            );
+        }
+    }
+
+    let status = byoe.status();
+    ui.add_space(10.0);
+    let prog = (status.bits / TARGET_ENTROPY_BITS).clamp(0.0, 1.0) as f32;
+    let bar_col = if !status.valid {
+        p.danger
+    } else if status.ready {
+        p.success
+    } else {
+        p.info
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{:.1} / 256 bits", status.bits))
+                .font(FontId::new(11.5, FontFamily::Monospace))
+                .color(bar_col),
+        );
+        ui.label(
+            RichText::new(status.message.as_str())
+                .font(FontId::new(11.5, FontFamily::Proportional))
+                .color(p.text_secondary),
+        );
+    });
+    progress_bar(ui, p, prog, bar_col, 7.0);
+    status
 }
 
 impl ScrupleApp {
@@ -150,6 +344,12 @@ impl ScrupleApp {
                 Some("Scan to copy this Scruple address."),
                 380.0,
             ),
+            Dialog::MultisigSyncQr { payload, .. } => (
+                "modal_multisig_sync_qr",
+                "Scan with Scruple Android",
+                Some("Share this public Scruple QR code — no private keys are ever included."),
+                if payload.len() > 500 { 480.0 } else { 430.0 },
+            ),
             Dialog::TxDetail { .. } => (
                 "modal_tx_detail",
                 "Transaction Details",
@@ -207,146 +407,7 @@ impl ScrupleApp {
                     });
 
                 section_heading(ui, p, "Entropy Source (BYOE · 24-Word BIP-39)");
-                let mut src = byoe.source;
-                if segmented_control(
-                    ui,
-                    p,
-                    &mut src,
-                    &[
-                        (EntropySource::OsRandom, "OS Random"),
-                        (EntropySource::DiceRolls, "Dice"),
-                        (EntropySource::CoinFlips, "Coins"),
-                        (EntropySource::RawHex, "Hex"),
-                        (EntropySource::FreeformText, "Text"),
-                    ],
-                ) {
-                    byoe.switch_source(src);
-                    *error = None;
-                }
-                ui.add_space(10.0);
-
-                match byoe.source {
-                    EntropySource::OsRandom => {
-                        inset_well(ui, p, |ui| {
-                            ui.label(
-                                RichText::new(
-                                    "Generates 256 bits of cryptographic entropy directly from the OS CSPRNG.",
-                                )
-                                .color(p.text_secondary),
-                            );
-                        });
-                    }
-                    EntropySource::DiceRolls => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(RichText::new("Tap roll:").color(p.text_muted));
-                            for face in '1'..='6' {
-                                if small_pill_button(ui, p, &face.to_string(), None, Some(p.accent))
-                                    .clicked()
-                                {
-                                    byoe.input.push(face);
-                                }
-                            }
-                            if small_pill_button(ui, p, "Undo", None, None).clicked() {
-                                byoe.input.pop();
-                            }
-                            if small_pill_button(ui, p, "Clear", None, Some(p.danger)).clicked() {
-                                byoe.clear_input();
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.add(
-                            egui::TextEdit::multiline(&mut byoe.input)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text("Enter dice rolls 1–6 (spaces allowed, e.g. 426153…)"),
-                        );
-                    }
-                    EntropySource::CoinFlips => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Tap flip:").color(p.text_muted));
-                            if small_pill_button(ui, p, "Heads (H)", None, Some(p.accent)).clicked()
-                            {
-                                byoe.input.push('H');
-                            }
-                            if small_pill_button(ui, p, "Tails (T)", None, Some(p.info)).clicked() {
-                                byoe.input.push('T');
-                            }
-                            if small_pill_button(ui, p, "Undo", None, None).clicked() {
-                                byoe.input.pop();
-                            }
-                            if small_pill_button(ui, p, "Clear", None, Some(p.danger)).clicked() {
-                                byoe.clear_input();
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.add(
-                            egui::TextEdit::multiline(&mut byoe.input)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text("Enter coin flips H/T or 0/1 (spaces allowed)"),
-                        );
-                    }
-                    EntropySource::RawHex => {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut byoe.input)
-                                .desired_width(f32::INFINITY)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text("64 hexadecimal characters (32 bytes / 256 bits)"),
-                        );
-                    }
-                    EntropySource::FreeformText => {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut byoe.input)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3)
-                                .hint_text(
-                                    "Enter high-entropy text (at least 32 bytes if OS RNG mixing is off)",
-                                ),
-                        );
-                    }
-                }
-
-                if byoe.source != EntropySource::OsRandom {
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut byoe.mix_os_rng, "Mix with OS Random (Recommended)");
-                    if !byoe.mix_os_rng {
-                        ui.label(
-                            RichText::new(
-                                "Pure user-entropy mode: deterministic BIP-39 output (requires full 256-bit user entropy).",
-                            )
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(p.warning),
-                        );
-                    }
-                }
-
-                let status = byoe.status();
-                ui.add_space(10.0);
-                let prog = (status.bits / TARGET_ENTROPY_BITS).clamp(0.0, 1.0) as f32;
-                let bar_col = if !status.valid {
-                    p.danger
-                } else if status.ready {
-                    p.success
-                } else {
-                    p.info
-                };
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{:.1} / 256 bits", status.bits))
-                            .font(FontId::new(11.5, FontFamily::Monospace))
-                            .color(bar_col),
-                    );
-                    ui.label(
-                        RichText::new(status.message)
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(p.text_secondary),
-                    );
-                });
-                progress_bar(ui, p, prog, bar_col, 7.0);
+                let status = render_byoe_entropy_selector(ui, p, byoe, error);
 
                 if let Some(e) = error {
                     ui.add_space(6.0);
@@ -1346,6 +1407,69 @@ impl ScrupleApp {
                 if let Some(url) = open_url {
                     self.open_explorer_url(&url);
                 }
+            }
+
+            Dialog::MultisigSyncQr {
+                title: inner_title,
+                subtitle: inner_subtitle,
+                payload,
+                security_code,
+            } => {
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(inner_title.as_str())
+                            .font(FontId::new(15.0, font_bold()))
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(inner_subtitle.as_str())
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_secondary),
+                    );
+                    ui.add_space(12.0);
+                    let qr_px = if payload.len() > 500 { 340.0 } else { 250.0 };
+                    qr_card(ui, p, payload, qr_px);
+                    if let Some(code) = security_code {
+                        ui.add_space(12.0);
+                        inset_well(ui, p, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("VAULT SECURITY CODE")
+                                        .font(FontId::new(10.5, font_semibold()))
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(code.as_str())
+                                        .font(FontId::new(22.0, FontFamily::Monospace))
+                                        .color(p.accent),
+                                );
+                            });
+                        });
+                    }
+                    ui.add_space(12.0);
+                    if action_button(
+                        ui,
+                        p,
+                        "Copy Code",
+                        Some(Icon::Copy),
+                        ButtonTone::Primary,
+                        true,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(payload.clone());
+                        self.set_ok("Copied public pairing code to clipboard.");
+                    }
+                    ui.add_space(6.0);
+                    if action_button(ui, p, "Done", None, ButtonTone::Secondary, true, true)
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
             }
 
             Dialog::TxDetail { entry } => {
