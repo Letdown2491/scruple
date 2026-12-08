@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
-use crate::crypto::{blake3_domain, validate_public_key_curve, verify_signature, Hash32};
+use crate::crypto::{
+    blake3_domain, check_signature_hints_fast, validate_public_key_curve, verify_signature,
+    CryptoError, Hash32,
+};
 use crate::params::{
     is_supported_addr_version, NetworkParams, ADDR_VERSION_SQISIGN_L1, BLOCK_REWARD, BLOCK_VERSION,
     CONSENSUS_MIN_OUTPUT, DEFAULT_MEMPOOL_TTL_SECS, DUST_FLOOR, LWMA_WINDOW, MAX_BLOCK_SIZE,
@@ -51,6 +54,11 @@ const MAX_PENDING_DSPROOFS: usize = 1_024;
 /// Maximum number of legitimately superseded FSS-RBF ancestor txids tracked to prevent
 /// late-arriving pre-RBF transactions or stale DSProofs from falsely poisoning bumped txs.
 const MAX_RBF_SUPERSEDED: usize = 8_192;
+
+/// Maximum number of distinct alternate (`wtxid`) SQIsign witnesses verified for a single
+/// already-admitted mempool `txid`. Caps non-SUF-CMA malleation replay (including auxiliary
+/// isogeny rerouting) to O(1) verifications per mempool entry.
+const MAX_ALT_AUTH_RECHECKS_PER_TX: usize = 2;
 
 /// Storage and indexing configuration for opening a persistent `ChainState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -171,6 +179,70 @@ pub struct MempoolEntry {
     pub spent_utxos: Vec<Utxo>,
     /// Local admission timestamp used for bounded mempool TTL expiration.
     pub received_at: Instant,
+    /// Distinct alternate `wtxid`s already verified valid for this `txid` (capped at
+    /// `MAX_ALT_AUTH_RECHECKS_PER_TX` to prevent unpenalized non-SUF-CMA re-verification DoS).
+    pub verified_alt_wtxids: Vec<Hash32>,
+}
+
+/// Proof that a transaction's SQIsign signatures (and optionally non-consensus multisig pubkey
+/// curve checks) were already verified outside the `ChainState` lock against `spent_utxos`.
+#[derive(Debug, Clone)]
+pub struct PreverifiedTx {
+    wtxid: Hash32,
+    spent_utxos: Vec<Utxo>,
+    multisig_curves_checked: bool,
+}
+
+/// Cached off-lock verification outcome for a single `RbfShrinkProof`.
+#[derive(Debug, Clone)]
+struct PreverifiedShrinkProof {
+    old_txid: Hash32,
+    digest: Hash32,
+    auth: TxAuth,
+    result: Result<(), String>,
+}
+
+/// Proof bundle produced outside `ChainState` lock for `MSG_TX_BUMP`.
+#[derive(Debug, Clone)]
+pub struct PreverifiedRbfBump {
+    tx: Option<PreverifiedTx>,
+    shrink_proofs: Vec<PreverifiedShrinkProof>,
+}
+
+/// Cheap pre-lock-release classification of an inbound mempool transaction for P2P.
+#[derive(Debug, Clone)]
+pub enum MempoolTxPreflight {
+    /// Identical tx or already-verified alternate `wtxid` is already in mempool.
+    AlreadyKnown { txid: Hash32, fee: u64 },
+    /// Needs off-lock SQIsign verification before committing to `ChainState`.
+    NeedsVerify {
+        spent_utxos: Vec<Utxo>,
+        check_multisig_curves: bool,
+    },
+}
+
+/// Cheap pre-lock-release classification of an inbound `TxBump` for P2P.
+#[derive(Debug, Clone)]
+pub enum RbfBumpPreflight {
+    /// Identical tx or already-verified alternate `wtxid` is already in mempool.
+    AlreadyKnown { txid: Hash32, fee: u64 },
+    /// Needs off-lock SQIsign verification of `bump.tx` (and any matched shrink proofs).
+    NeedsVerify {
+        spent_utxos: Vec<Utxo>,
+        check_multisig_curves: bool,
+        shrink_checks: Vec<(Hash32, TxAuth, Hash32)>,
+    },
+}
+
+/// Shared non-signature evaluation result for an RBF bump conflicting with mempool transactions.
+struct RbfBumpPlan<'a> {
+    size: usize,
+    fee: u64,
+    spent_utxos: Vec<Utxo>,
+    sum_old_bytes: usize,
+    proofs_to_verify: Vec<(&'a RbfShrinkProof, Hash32)>,
+    first_shrink_err: Option<ChainError>,
+    unauthorized_old_ids: HashSet<Hash32>,
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -2083,6 +2155,58 @@ impl ChainState {
         Ok(())
     }
 
+    /// Non-consensus mempool/relay O(1) hint pre-check on a single `TxAuth` entry.
+    ///
+    /// Strictly decodes keys/signatures first (mapping malformed encodings to `SQIsign verification
+    /// failed` so forged spam is penalized) and rejects the `hint_p == 0` search-past-128 fallback
+    /// on non-zero curve coefficients as `non-standard tx:` before `verify_signature` can enter
+    /// the 1,024-iteration `find_nqr_factor` loop.
+    fn check_auth_sig_hints(a: &TxAuth) -> Result<(), ChainError> {
+        a.validate_structure().map_err(ChainError::InvalidTx)?;
+        match a {
+            TxAuth::SingleSig { pubkey, sig } => match check_signature_hints_fast(pubkey, sig) {
+                Ok(()) => Ok(()),
+                Err(CryptoError::NonCanonicalHint) => Err(ChainError::InvalidTx(
+                    "non-standard tx: non-canonical SQIsign basis hint".into(),
+                )),
+                Err(e) => Err(ChainError::InvalidTx(format!(
+                    "SQIsign verification failed: {e}"
+                ))),
+            },
+            TxAuth::Multisig { pubkeys, sigs, .. } => {
+                for (signer_idx, sig) in sigs {
+                    let pk = pubkeys.get(*signer_idx as usize).ok_or_else(|| {
+                        ChainError::InvalidTx(format!(
+                            "multisig signer index {signer_idx} out of bounds"
+                        ))
+                    })?;
+                    match check_signature_hints_fast(pk, sig) {
+                        Ok(()) => {}
+                        Err(CryptoError::NonCanonicalHint) => {
+                            return Err(ChainError::InvalidTx(format!(
+                                "non-standard tx: non-canonical SQIsign basis hint for signer {signer_idx}"
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(ChainError::InvalidTx(format!(
+                                "SQIsign multisig verification failed for signer {signer_idx}: {e}"
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Non-consensus mempool/relay O(1) hint pre-check across all `TxAuth` entries of `tx`.
+    fn check_mempool_sig_hints(tx: &Transaction) -> Result<(), ChainError> {
+        for a in &tx.auth {
+            Self::check_auth_sig_hints(a)?;
+        }
+        Ok(())
+    }
+
     /// Non-consensus mempool/relay anti-inscription check on `TxAuth::Multisig` entries:
     /// verifies that every **non-signing** cosigner public key encodes a valid SQIsign Level 1
     /// supersingular curve with canonical `hint_pk` and full `E[2^f]` torsion basis.
@@ -2112,7 +2236,7 @@ impl ChainState {
 
     /// Verify a single `TxAuth` entry (`SingleSig` or `Multisig`) against an arbitrary 32-byte digest.
     fn verify_single_auth(a: &TxAuth, digest: &Hash32) -> Result<(), ChainError> {
-        a.validate_structure().map_err(ChainError::InvalidTx)?;
+        Self::check_auth_sig_hints(a)?;
         match a {
             TxAuth::SingleSig { pubkey, sig } => verify_signature(pubkey, digest, sig)
                 .map_err(|e| ChainError::InvalidTx(format!("SQIsign verification failed: {e}"))),
@@ -2132,6 +2256,429 @@ impl ChainState {
                 Ok(())
             }
         }
+    }
+
+    /// Cheap, read-only mempool preflight intended to run under a brief lock before running
+    /// expensive SQIsign verification outside the lock via [`Self::verify_preverified_tx`].
+    pub fn preflight_mempool_tx(&self, tx: &Transaction) -> Result<MempoolTxPreflight, ChainError> {
+        let txid = tx.txid();
+        let wtxid = tx.wtxid();
+        if let Some(existing) = self.mempool.get(&txid) {
+            if existing.tx == *tx || existing.verified_alt_wtxids.contains(&wtxid) {
+                return Ok(MempoolTxPreflight::AlreadyKnown {
+                    txid,
+                    fee: existing.fee,
+                });
+            }
+            if existing.verified_alt_wtxids.len() >= MAX_ALT_AUTH_RECHECKS_PER_TX {
+                return Err(ChainError::InvalidTx(
+                    "non-standard tx: excessive alternate signatures for mempool txid".into(),
+                ));
+            }
+            let next_height = self.height() + 1;
+            let (_fee, spent) = Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })?;
+            Self::check_mempool_sig_hints(tx)?;
+            return Ok(MempoolTxPreflight::NeedsVerify {
+                spent_utxos: spent,
+                check_multisig_curves: false,
+            });
+        }
+
+        let next_height = self.height() + 1;
+        let conflicts: Vec<(OutPoint, Hash32)> = tx
+            .inputs
+            .iter()
+            .filter_map(|op| self.mempool_spent.get(op).map(|&orig| (*op, orig)))
+            .collect();
+        if !conflicts.is_empty() {
+            if self.rbf_superseded.contains(&txid)
+                || conflicts
+                    .iter()
+                    .all(|(op, _)| self.dsproofs.contains_key(op))
+                || tx.to_bytes().len() > MAX_TX_SIZE
+            {
+                return Err(ChainError::InvalidTx(
+                    "double-spend conflict in mempool".into(),
+                ));
+            }
+            if let Ok((_fee, spent)) =
+                Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
+                    Ok(self.store.get_utxo(op)?)
+                })
+            {
+                Self::check_mempool_sig_hints(tx)?;
+                return Ok(MempoolTxPreflight::NeedsVerify {
+                    spent_utxos: spent,
+                    check_multisig_curves: false,
+                });
+            }
+            return Err(ChainError::InvalidTx(
+                "double-spend conflict in mempool".into(),
+            ));
+        }
+
+        let size = tx.to_bytes().len();
+        if size > self.max_mempool_bytes {
+            return Err(ChainError::MempoolFull);
+        }
+        let (fee, spent_utxos) =
+            Self::check_tx_without_sigs(&self.params, tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })?;
+        Self::check_mempool_policy(tx)?;
+        let min_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
+        if fee < min_fee {
+            return Err(ChainError::FeeTooLow { fee, min_fee, size });
+        }
+        let empty_excl = HashSet::new();
+        let _ = self.plan_mempool_evictions(size, fee, self.mempool_bytes, &empty_excl)?;
+        Self::check_mempool_sig_hints(tx)?;
+        Ok(MempoolTxPreflight::NeedsVerify {
+            spent_utxos,
+            check_multisig_curves: true,
+        })
+    }
+
+    /// Run expensive SQIsign verification (and optional non-signing multisig curve validation)
+    /// completely outside the `ChainState` lock.
+    ///
+    /// `spent_utxos` must correspond 1-to-1 with `tx.inputs` (as returned by
+    /// [`Self::preflight_mempool_tx`], [`Self::preflight_rbf_bump`], or
+    /// [`Self::preflight_dsproof`]); returns `Err(ChainError::InvalidTx(_))` on length mismatch.
+    pub fn verify_preverified_tx(
+        tx: &Transaction,
+        spent_utxos: Vec<Utxo>,
+        check_multisig_curves: bool,
+    ) -> Result<PreverifiedTx, ChainError> {
+        if tx.inputs.len() != spent_utxos.len() {
+            return Err(ChainError::InvalidTx(
+                "spent_utxos length does not match transaction inputs".into(),
+            ));
+        }
+        Self::check_mempool_sig_hints(tx)?;
+        Self::verify_tx_sigs(tx, &spent_utxos)?;
+        if check_multisig_curves {
+            Self::check_mempool_multisig_pubkeys(tx)?;
+        }
+        Ok(PreverifiedTx {
+            wtxid: tx.wtxid(),
+            spent_utxos,
+            multisig_curves_checked: check_multisig_curves,
+        })
+    }
+
+    /// Single source of truth for non-signature RBF bump validation shared by
+    /// [`Self::preflight_rbf_bump`] and [`Self::add_rbf_bump_preverified`]: size/UTXO/policy,
+    /// strict fee-rate & absolute-fee improvement, exact multiset output preservation, and
+    /// shrink-proof structural matching.
+    fn evaluate_rbf_bump_policy<'a>(
+        &self,
+        bump: &'a TxBump,
+        new_txid: Hash32,
+        conflicted_ids: &[Hash32],
+    ) -> Result<RbfBumpPlan<'a>, ChainError> {
+        let size = bump.tx.to_bytes().len();
+        if size > self.max_mempool_bytes {
+            return Err(ChainError::MempoolFull);
+        }
+
+        let next_height = self.height() + 1;
+        let (fee, spent_utxos) =
+            Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })?;
+        Self::check_mempool_policy(&bump.tx)?;
+
+        let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
+        if fee < min_relay_fee {
+            return Err(ChainError::FeeTooLow {
+                fee,
+                min_fee: min_relay_fee,
+                size,
+            });
+        }
+
+        // 1. Verify strict fee-rate and absolute fee improvement over ALL conflicted entries.
+        let mut sum_old_fees: u64 = 0;
+        let mut sum_old_bytes: usize = 0;
+        for old_id in conflicted_ids {
+            let old = self
+                .mempool
+                .get(old_id)
+                .ok_or_else(|| ChainError::InvalidTx("missing conflicted mempool entry".into()))?;
+            sum_old_fees = sum_old_fees.saturating_add(old.fee);
+            sum_old_bytes = sum_old_bytes.saturating_add(old.size);
+
+            let lhs = (fee as u128) * (old.size.max(1) as u128);
+            let rhs = (old.fee as u128) * (size.max(1) as u128)
+                + (MIN_RELAY_FEE_PER_BYTE as u128)
+                    * (size.max(1) as u128)
+                    * (old.size.max(1) as u128);
+            if lhs < rhs {
+                return Err(ChainError::InvalidTx(format!(
+                    "RBF bump fee rate too low: must exceed replaced tx by at least {MIN_RELAY_FEE_PER_BYTE} grain/B"
+                )));
+            }
+        }
+        let min_abs_fee = sum_old_fees.saturating_add(min_relay_fee);
+        if fee < min_abs_fee {
+            return Err(ChainError::FeeTooLow {
+                fee,
+                min_fee: min_abs_fee,
+                size,
+            });
+        }
+
+        // 2. Ownership-Proven output preservation: exact multiset matching of outputs across ALL
+        // conflicted txs; any unpreserved output requires a valid SQIsign shrink proof from that
+        // output's own `(addr_version, addr_hash)`.
+        let mut remaining_new_outputs: HashMap<(u8, Hash32, u64), usize> = HashMap::new();
+        for out in &bump.tx.outputs {
+            *remaining_new_outputs
+                .entry((out.addr_version, out.addr_hash, out.amount))
+                .or_insert(0) += 1;
+        }
+
+        let mut required_shrinks: BTreeSet<(Hash32, u8, Hash32)> = BTreeSet::new();
+        for old_id in conflicted_ids {
+            let old = &self.mempool[old_id];
+            for out in &old.tx.outputs {
+                let key = (out.addr_version, out.addr_hash, out.amount);
+                if let Some(cnt) = remaining_new_outputs.get_mut(&key) {
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        continue;
+                    }
+                }
+                required_shrinks.insert((*old_id, out.addr_version, out.addr_hash));
+            }
+        }
+
+        // Match each required shrink authorization against provided proofs (structure checked first).
+        let mut proofs_to_verify: Vec<(&'a RbfShrinkProof, Hash32)> =
+            Vec::with_capacity(required_shrinks.len());
+        let mut first_shrink_err: Option<ChainError> = None;
+        let mut unauthorized_old_ids: HashSet<Hash32> = HashSet::new();
+        for (old_id, ver, addr_hash) in &required_shrinks {
+            let mut matched: Option<&'a RbfShrinkProof> = None;
+            let mut struct_err: Option<ChainError> = None;
+            for p in &bump.shrink_proofs {
+                if p.old_txid == *old_id
+                    && p.auth.addr_version() == *ver
+                    && p.auth.addr_hash() == *addr_hash
+                {
+                    match p.auth.validate_structure() {
+                        Ok(()) => matched = Some(p),
+                        Err(e) => struct_err = Some(ChainError::InvalidTx(e)),
+                    }
+                    break;
+                }
+            }
+            if let Some(err) = struct_err {
+                unauthorized_old_ids.insert(*old_id);
+                if first_shrink_err.is_none() {
+                    first_shrink_err = Some(err);
+                }
+                continue;
+            }
+            let Some(proof) = matched else {
+                unauthorized_old_ids.insert(*old_id);
+                if first_shrink_err.is_none() {
+                    first_shrink_err = Some(ChainError::InvalidTx(
+                        "RBF bump modifies or removes a payment output without valid owner shrink proof"
+                            .into(),
+                    ));
+                }
+                continue;
+            };
+            proofs_to_verify.push((proof, rbf_shrink_sighash(old_id, &new_txid)));
+        }
+
+        Ok(RbfBumpPlan {
+            size,
+            fee,
+            spent_utxos,
+            sum_old_bytes,
+            proofs_to_verify,
+            first_shrink_err,
+            unauthorized_old_ids,
+        })
+    }
+
+    /// Cheap, read-only preflight for `MSG_TX_BUMP` so SQIsign verification runs outside the lock.
+    pub fn preflight_rbf_bump(&self, bump: &TxBump) -> Result<RbfBumpPreflight, ChainError> {
+        if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
+            return Err(ChainError::InvalidTx(format!(
+                "too many RBF shrink proofs ({} > {MAX_RBF_SHRINK_PROOFS})",
+                bump.shrink_proofs.len()
+            )));
+        }
+        let new_txid = bump.tx.txid();
+        let new_wtxid = bump.tx.wtxid();
+        if let Some(existing) = self.mempool.get(&new_txid) {
+            if existing.tx == bump.tx || existing.verified_alt_wtxids.contains(&new_wtxid) {
+                return Ok(RbfBumpPreflight::AlreadyKnown {
+                    txid: new_txid,
+                    fee: existing.fee,
+                });
+            }
+            if existing.verified_alt_wtxids.len() >= MAX_ALT_AUTH_RECHECKS_PER_TX {
+                return Err(ChainError::InvalidTx(
+                    "non-standard tx: excessive alternate signatures for mempool txid".into(),
+                ));
+            }
+            let next_height = self.height() + 1;
+            let (_fee, spent) =
+                Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
+                    Ok(self.store.get_utxo(op)?)
+                })?;
+            Self::check_mempool_sig_hints(&bump.tx)?;
+            return Ok(RbfBumpPreflight::NeedsVerify {
+                spent_utxos: spent,
+                check_multisig_curves: false,
+                shrink_checks: Vec::new(),
+            });
+        }
+
+        let mut conflicted_ids: Vec<Hash32> = Vec::new();
+        let mut conflicted_set: HashSet<Hash32> = HashSet::new();
+        for op in &bump.tx.inputs {
+            if let Some(&old_id) = self.mempool_spent.get(op) {
+                if conflicted_set.insert(old_id) {
+                    conflicted_ids.push(old_id);
+                }
+            }
+        }
+        if conflicted_ids.is_empty() {
+            return match self.preflight_mempool_tx(&bump.tx)? {
+                MempoolTxPreflight::AlreadyKnown { txid, fee } => {
+                    Ok(RbfBumpPreflight::AlreadyKnown { txid, fee })
+                }
+                MempoolTxPreflight::NeedsVerify {
+                    spent_utxos,
+                    check_multisig_curves,
+                } => Ok(RbfBumpPreflight::NeedsVerify {
+                    spent_utxos,
+                    check_multisig_curves,
+                    shrink_checks: Vec::new(),
+                }),
+            };
+        }
+
+        let plan = self.evaluate_rbf_bump_policy(bump, new_txid, &conflicted_ids)?;
+        let missing_or_bad_shrink = plan.first_shrink_err.is_some();
+        if !missing_or_bad_shrink {
+            let bytes_after_conflicts = self.mempool_bytes.saturating_sub(plan.sum_old_bytes);
+            let _ = self.plan_mempool_evictions(
+                plan.size,
+                plan.fee,
+                bytes_after_conflicts,
+                &conflicted_set,
+            )?;
+        }
+        Self::check_mempool_sig_hints(&bump.tx)?;
+        let shrink_checks = if missing_or_bad_shrink {
+            Vec::new()
+        } else {
+            plan.proofs_to_verify
+                .into_iter()
+                .map(|(proof, digest)| (proof.old_txid, proof.auth.clone(), digest))
+                .collect()
+        };
+        Ok(RbfBumpPreflight::NeedsVerify {
+            spent_utxos: plan.spent_utxos,
+            check_multisig_curves: !missing_or_bad_shrink,
+            shrink_checks,
+        })
+    }
+
+    /// Run expensive SQIsign verification for an RBF bump and its shrink proofs outside the lock.
+    pub fn verify_preverified_rbf_bump(
+        bump: &TxBump,
+        spent_utxos: Vec<Utxo>,
+        check_multisig_curves: bool,
+        shrink_checks: Vec<(Hash32, TxAuth, Hash32)>,
+    ) -> Result<PreverifiedRbfBump, ChainError> {
+        let mut verified_shrinks = Vec::with_capacity(shrink_checks.len());
+        let mut any_shrink_failed = false;
+        for (old_txid, auth, digest) in shrink_checks {
+            let res = match Self::verify_single_auth(&auth, &digest) {
+                Ok(()) => Ok(()),
+                Err(ChainError::InvalidTx(msg)) => {
+                    any_shrink_failed = true;
+                    Err(msg)
+                }
+                Err(e) => {
+                    any_shrink_failed = true;
+                    Err(e.to_string())
+                }
+            };
+            verified_shrinks.push(PreverifiedShrinkProof {
+                old_txid,
+                digest,
+                auth,
+                result: res,
+            });
+        }
+        // Always verify `bump.tx` spend signatures outside the lock too: if `bump.tx` is forged
+        // we reject immediately (no DSProof can be recorded); if valid, `add_rbf_bump_preverified`
+        // can record DSProofs or admit the bump with zero SQIsign work under lock.
+        let pv_tx = Self::verify_preverified_tx(
+            &bump.tx,
+            spent_utxos,
+            check_multisig_curves && !any_shrink_failed,
+        )?;
+        Ok(PreverifiedRbfBump {
+            tx: Some(pv_tx),
+            shrink_proofs: verified_shrinks,
+        })
+    }
+
+    /// Cheap, read-only preflight for `MSG_DSPROOF` so SQIsign verification runs outside the lock.
+    /// Returns `Ok(Some(spent_utxos))` when off-lock verification is needed, `Ok(None)` if already
+    /// known/irrelevant, or `Err` on structural/hint violations.
+    pub fn preflight_dsproof(
+        &self,
+        proof: &DoubleSpendProof,
+    ) -> Result<Option<Vec<Utxo>>, ChainError> {
+        if self.dsproofs.contains_key(&proof.outpoint) {
+            return Ok(None);
+        }
+        if proof.conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
+            return Err(ChainError::InvalidTx("dsproof tx exceeds max size".into()));
+        }
+        if proof.conflicting_tx.txid() == proof.original_txid {
+            return Err(ChainError::InvalidTx(
+                "dsproof conflicting_tx has same txid as original".into(),
+            ));
+        }
+        if !proof.conflicting_tx.inputs.contains(&proof.outpoint) {
+            return Err(ChainError::InvalidTx(
+                "dsproof conflicting_tx does not spend declared outpoint".into(),
+            ));
+        }
+        if self.store.get_utxo(&proof.outpoint)?.is_none() {
+            return Ok(None);
+        }
+        let Some(&mem_txid) = self.mempool_spent.get(&proof.outpoint) else {
+            return Ok(None);
+        };
+        let conflicting_txid = proof.conflicting_tx.txid();
+        if mem_txid != proof.original_txid || mem_txid == conflicting_txid {
+            return Ok(None);
+        }
+        if self.rbf_superseded.contains(&conflicting_txid) {
+            return Ok(None);
+        }
+        let next_height = self.height() + 1;
+        let (_fee, spent) =
+            Self::check_tx_without_sigs(&self.params, &proof.conflicting_tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })?;
+        Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
+        Ok(Some(spent))
     }
 
     /// Collect evictable lowest-fee-rate mempool entries (excluding `exclude_txids`) needed to make
@@ -2181,62 +2728,40 @@ impl ChainState {
     /// If `conflicting_tx` is a validly signed unauthorized spend conflicting with one or more
     /// mempool `(outpoint, original_txid)` pairs, verify `conflicting_tx` once and record a 0-conf
     /// `DoubleSpendProof` for every unrecorded conflicting outpoint.
+    ///
+    /// Propagates signature / hint-policy failures (so forged conflicting transactions are penalized
+    /// instead of silently returning `"double-spend conflict in mempool"` with zero ban score).
     fn maybe_record_conflict_dsproofs(
         &mut self,
         conflicts: &[(OutPoint, Hash32)],
         conflicting_tx: &Transaction,
         next_height: u64,
-    ) {
+        preverified: Option<&PreverifiedTx>,
+    ) -> Result<(), ChainError> {
         let missing: Vec<(OutPoint, Hash32)> = conflicts
             .iter()
             .copied()
             .filter(|(op, _)| !self.dsproofs.contains_key(op))
             .collect();
         if missing.is_empty() {
-            return;
+            return Ok(());
         }
         if conflicting_tx.to_bytes().len() > MAX_TX_SIZE {
-            return;
+            return Ok(());
         }
         if let Ok((_fee, spent)) =
             Self::check_tx_without_sigs(&self.params, conflicting_tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })
         {
-            if Self::verify_tx_sigs(conflicting_tx, &spent).is_ok() {
-                for (conflict_op, original_txid) in missing {
-                    self.record_dsproof(
-                        DoubleSpendProof {
-                            outpoint: conflict_op,
-                            original_txid,
-                            conflicting_tx: conflicting_tx.clone(),
-                        },
-                        spent.clone(),
-                        true,
-                    );
-                }
+            Self::check_mempool_sig_hints(conflicting_tx)?;
+            let wtxid = conflicting_tx.wtxid();
+            let already_ok = preverified.is_some_and(|pv| {
+                pv.wtxid == wtxid && pv.spent_utxos.as_slice() == spent.as_slice()
+            });
+            if !already_ok {
+                Self::verify_tx_sigs(conflicting_tx, &spent)?;
             }
-        }
-    }
-
-    /// Record 0-conf `DoubleSpendProof`s for all unrecorded `(outpoint, original_txid)` conflicts
-    /// when `conflicting_tx` has already passed `check_tx_without_sigs` with `spent_utxos` and
-    /// carries valid spend signatures.
-    fn maybe_record_checked_conflict_dsproofs(
-        &mut self,
-        conflicts: &[(OutPoint, Hash32)],
-        conflicting_tx: &Transaction,
-        spent_utxos: &[Utxo],
-    ) {
-        let missing: Vec<(OutPoint, Hash32)> = conflicts
-            .iter()
-            .copied()
-            .filter(|(op, _)| !self.dsproofs.contains_key(op))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        if Self::verify_tx_sigs(conflicting_tx, spent_utxos).is_ok() {
             for (conflict_op, original_txid) in missing {
                 self.record_dsproof(
                     DoubleSpendProof {
@@ -2244,11 +2769,54 @@ impl ChainState {
                         original_txid,
                         conflicting_tx: conflicting_tx.clone(),
                     },
-                    spent_utxos.to_vec(),
+                    spent.clone(),
                     true,
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Record 0-conf `DoubleSpendProof`s for all unrecorded `(outpoint, original_txid)` conflicts
+    /// when `conflicting_tx` has already passed `check_tx_without_sigs` with `spent_utxos` and
+    /// carries valid spend signatures.
+    ///
+    /// Propagates signature / hint-policy failures so forged `TxBump` spend signatures are penalized
+    /// rather than silently swallowed behind a benign shrink-proof error.
+    fn maybe_record_checked_conflict_dsproofs(
+        &mut self,
+        conflicts: &[(OutPoint, Hash32)],
+        conflicting_tx: &Transaction,
+        spent_utxos: &[Utxo],
+        preverified: Option<&PreverifiedTx>,
+    ) -> Result<(), ChainError> {
+        let missing: Vec<(OutPoint, Hash32)> = conflicts
+            .iter()
+            .copied()
+            .filter(|(op, _)| !self.dsproofs.contains_key(op))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Self::check_mempool_sig_hints(conflicting_tx)?;
+        let wtxid = conflicting_tx.wtxid();
+        let already_ok = preverified
+            .is_some_and(|pv| pv.wtxid == wtxid && pv.spent_utxos.as_slice() == spent_utxos);
+        if !already_ok {
+            Self::verify_tx_sigs(conflicting_tx, spent_utxos)?;
+        }
+        for (conflict_op, original_txid) in missing {
+            self.record_dsproof(
+                DoubleSpendProof {
+                    outpoint: conflict_op,
+                    original_txid,
+                    conflicting_tx: conflicting_tx.clone(),
+                },
+                spent_utxos.to_vec(),
+                true,
+            );
+        }
+        Ok(())
     }
 
     /// Submit a transaction to the local DoS-hardened mempool.
@@ -2263,20 +2831,49 @@ impl ChainState {
     ///
     /// Returns `(txid, fee)`.
     pub fn add_to_mempool(&mut self, tx: Transaction) -> Result<(Hash32, u64), ChainError> {
+        self.add_to_mempool_preverified(tx, None)
+    }
+
+    /// Submit a transaction to the local mempool, reusing an optional off-lock [`PreverifiedTx`]
+    /// when `wtxid` and resolved `spent_utxos` still match the active UTXO set.
+    pub fn add_to_mempool_preverified(
+        &mut self,
+        tx: Transaction,
+        preverified: Option<PreverifiedTx>,
+    ) -> Result<(Hash32, u64), ChainError> {
         let txid = tx.txid();
+        let wtxid = tx.wtxid();
         if let Some(existing) = self.mempool.get(&txid) {
-            if existing.tx == tx {
+            if existing.tx == tx || existing.verified_alt_wtxids.contains(&wtxid) {
                 return Ok((txid, existing.fee));
             }
+            if existing.verified_alt_wtxids.len() >= MAX_ALT_AUTH_RECHECKS_PER_TX {
+                return Err(ChainError::InvalidTx(
+                    "non-standard tx: excessive alternate signatures for mempool txid".into(),
+                ));
+            }
             // Same txid with different auth (non-SUF-CMA): verify full auth before returning Ok
-            // so garbage-signature mutations are rejected rather than treated as valid.
+            // so garbage-signature mutations are rejected rather than treated as valid, then cache
+            // the verified alternate `wtxid` (capped at MAX_ALT_AUTH_RECHECKS_PER_TX).
+            let existing_fee = existing.fee;
             let next_height = self.height() + 1;
             let (_fee, spent) =
                 Self::check_tx_without_sigs(&self.params, &tx, next_height, |op| {
                     Ok(self.store.get_utxo(op)?)
                 })?;
-            Self::verify_tx_sigs(&tx, &spent)?;
-            return Ok((txid, existing.fee));
+            Self::check_mempool_sig_hints(&tx)?;
+            let already_ok = preverified
+                .as_ref()
+                .is_some_and(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent);
+            if !already_ok {
+                Self::verify_tx_sigs(&tx, &spent)?;
+            }
+            if let Some(entry) = self.mempool.get_mut(&txid) {
+                if !entry.verified_alt_wtxids.contains(&wtxid) {
+                    entry.verified_alt_wtxids.push(wtxid);
+                }
+            }
+            return Ok((txid, existing_fee));
         }
 
         let next_height = self.height() + 1;
@@ -2289,7 +2886,12 @@ impl ChainState {
             // Do not emit false DSProofs if `tx` is an older ancestor already legitimately
             // superseded by an Ownership-Proven FSS-RBF fee bump.
             if !self.rbf_superseded.contains(&txid) {
-                self.maybe_record_conflict_dsproofs(&conflicts, &tx, next_height);
+                self.maybe_record_conflict_dsproofs(
+                    &conflicts,
+                    &tx,
+                    next_height,
+                    preverified.as_ref(),
+                )?;
             }
             return Err(ChainError::InvalidTx(
                 "double-spend conflict in mempool".into(),
@@ -2319,8 +2921,16 @@ impl ChainState {
         let empty_excl = HashSet::new();
         let to_evict = self.plan_mempool_evictions(size, fee, self.mempool_bytes, &empty_excl)?;
 
-        Self::verify_tx_sigs(&tx, &spent_utxos)?;
-        Self::check_mempool_multisig_pubkeys(&tx)?;
+        Self::check_mempool_sig_hints(&tx)?;
+        let pv_matches = preverified
+            .as_ref()
+            .filter(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent_utxos);
+        if pv_matches.is_none() {
+            Self::verify_tx_sigs(&tx, &spent_utxos)?;
+        }
+        if !pv_matches.is_some_and(|pv| pv.multisig_curves_checked) {
+            Self::check_mempool_multisig_pubkeys(&tx)?;
+        }
 
         for vid in to_evict {
             if let Some(evicted) = self.mempool.remove(&vid) {
@@ -2343,6 +2953,7 @@ impl ChainState {
                 size,
                 spent_utxos,
                 received_at: Instant::now(),
+                verified_alt_wtxids: Vec::new(),
             },
         );
         Ok((txid, fee))
@@ -2367,6 +2978,16 @@ impl ChainState {
     ///
     /// Returns `(new_txid, new_fee, replaced_txids)`.
     pub fn add_rbf_bump(&mut self, bump: TxBump) -> Result<(Hash32, u64, Vec<Hash32>), ChainError> {
+        self.add_rbf_bump_preverified(bump, None)
+    }
+
+    /// Submit an Ownership-Proven FSS-RBF fee bump, reusing optional off-lock SQIsign
+    /// verification results from [`Self::verify_preverified_rbf_bump`].
+    pub fn add_rbf_bump_preverified(
+        &mut self,
+        bump: TxBump,
+        preverified: Option<PreverifiedRbfBump>,
+    ) -> Result<(Hash32, u64, Vec<Hash32>), ChainError> {
         if bump.shrink_proofs.len() > MAX_RBF_SHRINK_PROOFS {
             return Err(ChainError::InvalidTx(format!(
                 "too many RBF shrink proofs ({} > {MAX_RBF_SHRINK_PROOFS})",
@@ -2375,17 +2996,35 @@ impl ChainState {
         }
 
         let new_txid = bump.tx.txid();
+        let new_wtxid = bump.tx.wtxid();
+        let preverified_tx = preverified.as_ref().and_then(|p| p.tx.as_ref());
         if let Some(existing) = self.mempool.get(&new_txid) {
-            if existing.tx == bump.tx {
+            if existing.tx == bump.tx || existing.verified_alt_wtxids.contains(&new_wtxid) {
                 return Ok((new_txid, existing.fee, Vec::new()));
             }
+            if existing.verified_alt_wtxids.len() >= MAX_ALT_AUTH_RECHECKS_PER_TX {
+                return Err(ChainError::InvalidTx(
+                    "non-standard tx: excessive alternate signatures for mempool txid".into(),
+                ));
+            }
+            let existing_fee = existing.fee;
             let next_height = self.height() + 1;
             let (_fee, spent) =
                 Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
                     Ok(self.store.get_utxo(op)?)
                 })?;
-            Self::verify_tx_sigs(&bump.tx, &spent)?;
-            return Ok((new_txid, existing.fee, Vec::new()));
+            Self::check_mempool_sig_hints(&bump.tx)?;
+            let already_ok =
+                preverified_tx.is_some_and(|pv| pv.wtxid == new_wtxid && pv.spent_utxos == spent);
+            if !already_ok {
+                Self::verify_tx_sigs(&bump.tx, &spent)?;
+            }
+            if let Some(entry) = self.mempool.get_mut(&new_txid) {
+                if !entry.verified_alt_wtxids.contains(&new_wtxid) {
+                    entry.verified_alt_wtxids.push(new_wtxid);
+                }
+            }
+            return Ok((new_txid, existing_fee, Vec::new()));
         }
 
         // Gather all conflicted mempool `(outpoint, txid)` pairs via `mempool_spent`.
@@ -2403,129 +3042,25 @@ impl ChainState {
 
         // No mempool conflict on this node: admit normally (e.g. peer never saw `T_1`).
         if conflicted_ids.is_empty() {
-            let (id, fee) = self.add_to_mempool(bump.tx)?;
+            let pv_tx = preverified.and_then(|p| p.tx);
+            let (id, fee) = self.add_to_mempool_preverified(bump.tx, pv_tx)?;
             return Ok((id, fee, Vec::new()));
         }
 
-        let size = bump.tx.to_bytes().len();
-        if size > self.max_mempool_bytes {
-            return Err(ChainError::MempoolFull);
-        }
-
-        let next_height = self.height() + 1;
-        let (fee, spent_utxos) =
-            Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
-        Self::check_mempool_policy(&bump.tx)?;
-
-        let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
-        if fee < min_relay_fee {
-            return Err(ChainError::FeeTooLow {
-                fee,
-                min_fee: min_relay_fee,
-                size,
-            });
-        }
-
-        // 1. Verify strict fee-rate and absolute fee improvement over ALL conflicted entries.
-        let mut sum_old_fees: u64 = 0;
-        let mut sum_old_bytes: usize = 0;
-        for old_id in &conflicted_ids {
-            let old = self
-                .mempool
-                .get(old_id)
-                .ok_or_else(|| ChainError::InvalidTx("missing conflicted mempool entry".into()))?;
-            sum_old_fees = sum_old_fees.saturating_add(old.fee);
-            sum_old_bytes = sum_old_bytes.saturating_add(old.size);
-
-            let lhs = (fee as u128) * (old.size.max(1) as u128);
-            let rhs = (old.fee as u128) * (size.max(1) as u128)
-                + (MIN_RELAY_FEE_PER_BYTE as u128)
-                    * (size.max(1) as u128)
-                    * (old.size.max(1) as u128);
-            if lhs < rhs {
-                return Err(ChainError::InvalidTx(format!(
-                    "RBF bump fee rate too low: must exceed replaced tx by at least {MIN_RELAY_FEE_PER_BYTE} grain/B"
-                )));
-            }
-        }
-        let min_abs_fee = sum_old_fees.saturating_add(min_relay_fee);
-        if fee < min_abs_fee {
-            return Err(ChainError::FeeTooLow {
-                fee,
-                min_fee: min_abs_fee,
-                size,
-            });
-        }
-
-        // 2. Ownership-Proven output preservation: exact multiset matching of outputs across ALL
-        // conflicted txs; any unpreserved output requires a valid SQIsign shrink proof from that
-        // output's own `(addr_version, addr_hash)`.
-        let mut remaining_new_outputs: HashMap<(u8, Hash32, u64), usize> = HashMap::new();
-        for out in &bump.tx.outputs {
-            *remaining_new_outputs
-                .entry((out.addr_version, out.addr_hash, out.amount))
-                .or_insert(0) += 1;
-        }
-
-        let mut required_shrinks: BTreeSet<(Hash32, u8, Hash32)> = BTreeSet::new();
-        for old_id in &conflicted_ids {
-            let old = &self.mempool[old_id];
-            for out in &old.tx.outputs {
-                let key = (out.addr_version, out.addr_hash, out.amount);
-                if let Some(cnt) = remaining_new_outputs.get_mut(&key) {
-                    if *cnt > 0 {
-                        *cnt -= 1;
-                        continue;
-                    }
-                }
-                required_shrinks.insert((*old_id, out.addr_version, out.addr_hash));
-            }
-        }
-
-        // Match each required shrink authorization against provided proofs (structure checked first).
-        let mut proofs_to_verify: Vec<(&RbfShrinkProof, Hash32)> =
-            Vec::with_capacity(required_shrinks.len());
-        let mut first_shrink_err: Option<ChainError> = None;
-        let mut unauthorized_old_ids: HashSet<Hash32> = HashSet::new();
-        for (old_id, ver, addr_hash) in &required_shrinks {
-            let mut matched: Option<&RbfShrinkProof> = None;
-            let mut struct_err: Option<ChainError> = None;
-            for p in &bump.shrink_proofs {
-                if p.old_txid == *old_id
-                    && p.auth.addr_version() == *ver
-                    && p.auth.addr_hash() == *addr_hash
-                {
-                    match p.auth.validate_structure() {
-                        Ok(()) => matched = Some(p),
-                        Err(e) => struct_err = Some(ChainError::InvalidTx(e)),
-                    }
-                    break;
-                }
-            }
-            if let Some(err) = struct_err {
-                unauthorized_old_ids.insert(*old_id);
-                if first_shrink_err.is_none() {
-                    first_shrink_err = Some(err);
-                }
-                continue;
-            }
-            let Some(proof) = matched else {
-                unauthorized_old_ids.insert(*old_id);
-                if first_shrink_err.is_none() {
-                    first_shrink_err = Some(ChainError::InvalidTx(
-                        "RBF bump modifies or removes a payment output without valid owner shrink proof"
-                            .into(),
-                    ));
-                }
-                continue;
-            };
-            proofs_to_verify.push((proof, rbf_shrink_sighash(old_id, &new_txid)));
-        }
+        // 1–2. Shared fee-rate, absolute-fee, output-preservation, and shrink-proof matching.
+        let RbfBumpPlan {
+            size,
+            fee,
+            spent_utxos,
+            sum_old_bytes,
+            proofs_to_verify,
+            first_shrink_err,
+            unauthorized_old_ids,
+        } = self.evaluate_rbf_bump_policy(&bump, new_txid, &conflicted_ids)?;
         if let Some(err) = first_shrink_err {
             // Unauthorized output modification attempt: record 0-conf DSProofs for ALL affected
             // conflicted outpoints if the spend signatures on `bump.tx` are actually valid!
+            // Propagate signature/hint errors so forged spend auth is penalized.
             if !self.rbf_superseded.contains(&new_txid) {
                 let target_conflicts: Vec<(OutPoint, Hash32)> = conflicts
                     .iter()
@@ -2536,7 +3071,8 @@ impl ChainState {
                     &target_conflicts,
                     &bump.tx,
                     &spent_utxos,
-                );
+                    preverified_tx,
+                )?;
             }
             return Err(err);
         }
@@ -2546,11 +3082,24 @@ impl ChainState {
         let to_evict =
             self.plan_mempool_evictions(size, fee, bytes_after_conflicts, &conflicted_set)?;
 
-        // 4. Run expensive SQIsign verifications (shrink proofs + replacement tx spend auth).
+        // 4. Run expensive SQIsign verifications (shrink proofs + replacement tx spend auth),
+        //    reusing off-lock preverified outcomes when available.
         let mut first_sig_err: Option<ChainError> = None;
         let mut failed_sig_old_ids: HashSet<Hash32> = HashSet::new();
         for (proof, digest) in proofs_to_verify {
-            if let Err(e) = Self::verify_single_auth(&proof.auth, &digest) {
+            let cached = preverified.as_ref().and_then(|pv| {
+                pv.shrink_proofs.iter().find(|sp| {
+                    sp.old_txid == proof.old_txid && sp.digest == digest && sp.auth == proof.auth
+                })
+            });
+            let verify_res = match cached {
+                Some(sp) => match &sp.result {
+                    Ok(()) => Ok(()),
+                    Err(msg) => Err(ChainError::InvalidTx(msg.clone())),
+                },
+                None => Self::verify_single_auth(&proof.auth, &digest),
+            };
+            if let Err(e) = verify_res {
                 failed_sig_old_ids.insert(proof.old_txid);
                 if first_sig_err.is_none() {
                     first_sig_err = Some(e);
@@ -2570,12 +3119,20 @@ impl ChainState {
                     &target_conflicts,
                     &bump.tx,
                     &spent_utxos,
-                );
+                    preverified_tx,
+                )?;
             }
             return Err(err);
         }
-        Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
-        Self::check_mempool_multisig_pubkeys(&bump.tx)?;
+        Self::check_mempool_sig_hints(&bump.tx)?;
+        let pv_tx_matches =
+            preverified_tx.filter(|pv| pv.wtxid == new_wtxid && pv.spent_utxos == spent_utxos);
+        if pv_tx_matches.is_none() {
+            Self::verify_tx_sigs(&bump.tx, &spent_utxos)?;
+        }
+        if !pv_tx_matches.is_some_and(|pv| pv.multisig_curves_checked) {
+            Self::check_mempool_multisig_pubkeys(&bump.tx)?;
+        }
 
         // 5. Atomically remove replaced conflicted entries and any capacity evictions, then insert `new_tx`.
         for old_id in &conflicted_ids {
@@ -2607,6 +3164,7 @@ impl ChainState {
                 size,
                 spent_utxos,
                 received_at: Instant::now(),
+                verified_alt_wtxids: Vec::new(),
             },
         );
         Ok((new_txid, fee, conflicted_ids))
@@ -2616,6 +3174,16 @@ impl ChainState {
     /// Returns `Ok(true)` if the proof is newly verified and stored (should be relayed to peers),
     /// `Ok(false)` if already known or no longer relevant (outpoint already spent on-chain).
     pub fn add_dsproof(&mut self, proof: DoubleSpendProof) -> Result<bool, ChainError> {
+        self.add_dsproof_preverified(proof, None)
+    }
+
+    /// Validate and store an incoming P2P 0-conf `DoubleSpendProof`, reusing an optional off-lock
+    /// [`PreverifiedTx`] when `wtxid` and resolved `spent_utxos` still match.
+    pub fn add_dsproof_preverified(
+        &mut self,
+        proof: DoubleSpendProof,
+        preverified: Option<PreverifiedTx>,
+    ) -> Result<bool, ChainError> {
         if self.dsproofs.contains_key(&proof.outpoint) {
             return Ok(false);
         }
@@ -2655,7 +3223,14 @@ impl ChainState {
             Self::check_tx_without_sigs(&self.params, &proof.conflicting_tx, next_height, |op| {
                 Ok(self.store.get_utxo(op)?)
             })?;
-        Self::verify_tx_sigs(&proof.conflicting_tx, &spent)?;
+        Self::check_mempool_sig_hints(&proof.conflicting_tx)?;
+        let wtxid = proof.conflicting_tx.wtxid();
+        let already_ok = preverified
+            .as_ref()
+            .is_some_and(|pv| pv.wtxid == wtxid && pv.spent_utxos == spent);
+        if !already_ok {
+            Self::verify_tx_sigs(&proof.conflicting_tx, &spent)?;
+        }
         Ok(self.record_dsproof(proof, spent, false))
     }
 

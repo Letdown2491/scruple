@@ -8,7 +8,7 @@ use sqisign_verify::ec::EcCurve;
 use sqisign_verify::precomp::EXTRA_TORSION;
 use sqisign_verify::sqisign::{level1 as sqisign_level1_params, public_key_from_bytes};
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::params::{is_supported_addr_version, Network, MAX_MULTISIG_KEYS};
 
@@ -31,6 +31,8 @@ pub enum CryptoError {
     InvalidSignatureEncoding,
     #[error("signature verification failed")]
     VerificationFailed,
+    #[error("non-canonical SQIsign basis hint")]
+    NonCanonicalHint,
     #[error("signing failed")]
     SigningFailed,
     #[error("invalid multisig parameters: {0}")]
@@ -353,8 +355,8 @@ pub fn merkle_root(leaves: &[Hash32]) -> Hash32 {
 }
 
 /// Generate a fresh SQIsign Round-3 Level 1 keypair using OS randomness.
-/// Returns `(pubkey_bytes [83], secret_key_bytes)`.
-pub fn generate_keypair() -> ([u8; PK_LEN], Vec<u8>) {
+/// Returns `(pubkey_bytes [83], Zeroizing<secret_key_bytes>)`.
+pub fn generate_keypair() -> ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
     let mut rng = OsRng;
     let (pk, sk): (PublicKey<Level1>, SigningKey<Level1>) = sqisign_rs::generate(&mut rng);
     let pk_arr: [u8; PK_LEN] = pk
@@ -362,9 +364,7 @@ pub fn generate_keypair() -> ([u8; PK_LEN], Vec<u8>) {
         .as_slice()
         .try_into()
         .expect("83-byte Level1 pk");
-    let mut sk_zero = sk.to_bytes();
-    let sk_bytes = std::mem::take(&mut *sk_zero);
-    (pk_arr, sk_bytes)
+    (pk_arr, sk.to_bytes())
 }
 
 /// Deterministically derive a SQIsign Round-3 Level 1 keypair from a 32-byte seed.
@@ -372,7 +372,7 @@ pub fn generate_keypair() -> ([u8; PK_LEN], Vec<u8>) {
 /// Uses `ChaCha20Rng::from_seed(seed)` feeding `sqisign_rs::generate(&mut rng)`.
 /// Identical 32-byte seeds always yield byte-identical 83-byte public keys and
 /// valid signing keys.
-pub fn generate_keypair_from_seed(mut seed: [u8; 32]) -> ([u8; PK_LEN], Vec<u8>) {
+pub fn generate_keypair_from_seed(mut seed: [u8; 32]) -> ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
     let mut rng = ChaCha20Rng::from_seed(seed);
     seed.zeroize();
     let (pk, sk): (PublicKey<Level1>, SigningKey<Level1>) = sqisign_rs::generate(&mut rng);
@@ -381,9 +381,7 @@ pub fn generate_keypair_from_seed(mut seed: [u8; 32]) -> ([u8; PK_LEN], Vec<u8>)
         .as_slice()
         .try_into()
         .expect("83-byte Level1 pk");
-    let mut sk_zero = sk.to_bytes();
-    let sk_bytes = std::mem::take(&mut *sk_zero);
-    (pk_arr, sk_bytes)
+    (pk_arr, sk.to_bytes())
 }
 
 /// Derive a 32-byte child keygen seed from a 64-byte BIP-39 master seed and a
@@ -422,17 +420,15 @@ pub fn derive_multisig_keypair(
     master_seed: &[u8; 64],
     account: u32,
     index: u32,
-) -> ([u8; PK_LEN], Vec<u8>) {
-    let child_seed =
-        zeroize::Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
+) -> ([u8; PK_LEN], Zeroizing<Vec<u8>>) {
+    let child_seed = Zeroizing::new(derive_multisig_child_seed(master_seed, account, index));
     generate_keypair_from_seed(*child_seed)
 }
 
 /// Deterministically derive ONLY the 83-byte SQIsign Level 1 public key for multisig HD
 /// `(account, index)`, immediately zeroizing the temporary secret key.
 pub fn derive_multisig_pubkey(master_seed: &[u8; 64], account: u32, index: u32) -> [u8; PK_LEN] {
-    let (pk, mut sk) = derive_multisig_keypair(master_seed, account, index);
-    sk.zeroize();
+    let (pk, _sk) = derive_multisig_keypair(master_seed, account, index);
     pk
 }
 
@@ -541,21 +537,64 @@ pub fn derive_multisig_pubkey_pool(
     derive_multisig_pubkey_pool_with_progress(master_seed, account, start_index, count, |_, _| {})
 }
 
+/// Maximum attempts for `sign_message` to recover from the negligible internal rejection events
+/// (non-coprime norms / `RepresentInteger` retries) that `sqisign_rs::SigningKey::sign` can surface.
+const MAX_SIGN_ATTEMPTS: usize = 4;
+
 /// Sign a message using a serialized SQIsign Level 1 secret key, returning a 176-byte compressed sig.
 pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> Result<[u8; SIG_LEN], CryptoError> {
     let sk =
         SigningKey::<Level1>::from_bytes(sk_bytes).map_err(|_| CryptoError::InvalidSecretKey)?;
     let mut rng = OsRng;
-    let sig = sk
-        .sign(msg, &mut rng)
-        .map_err(|_| CryptoError::SigningFailed)?;
-    let compressed = sig.compress();
-    let bytes = compressed.to_bytes();
-    let arr: [u8; SIG_LEN] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| CryptoError::SigningFailed)?;
-    Ok(arr)
+    for _ in 0..MAX_SIGN_ATTEMPTS {
+        if let Ok(sig) = sk.sign(msg, &mut rng) {
+            let compressed = sig.compress();
+            let bytes = compressed.to_bytes();
+            if let Ok(arr) = <[u8; SIG_LEN]>::try_from(bytes.as_slice()) {
+                return Ok(arr);
+            }
+        }
+    }
+    Err(CryptoError::SigningFailed)
+}
+
+/// Fast O(1) non-consensus mempool/relay pre-check for SQIsign `(pubkey, compressed_sig)` pairs.
+///
+/// 1. Strictly decodes `pk` and `sig` first so malformed encodings (out-of-range Fp coordinates,
+///    both pivots even, upper `bits` set) still return `InvalidPublicKey` /
+///    `InvalidSignatureEncoding` (triggering P2P misbehavior penalties).
+/// 2. Rejects the `hint_p == 0` search-past-128 fallback with [`CryptoError::NonCanonicalHint`]
+///    so an attacker cannot craft ordinary curves (e.g. `Re(A^2) = 2`) with `hint_aux = 1` to
+///    trigger the 1,024-iteration `find_nqr_factor` loop (~2,000 quadratic-character tests per
+///    signature):
+///    - For `hint_pk` and `hint_aux`, the check is skipped when `A == 0` (curve `E0`).
+///    - For `hint_chall`, the challenge curve `E_chall` is not known without computing the
+///      challenge isogeny, so `(hint_chall >> 1) == 0` is rejected unconditionally in this
+///      non-consensus policy check (a genuine signature hits `E_chall == E0` with probability
+///      `~12 / p` ≈ `2^-322`, or `hint_p == 0` past 128 trials with probability `< (3/4)^127`
+///      ≈ `1.3e-16`; block consensus verification remains untouched).
+pub fn check_signature_hints_fast(
+    pk_bytes: &[u8; PK_LEN],
+    sig_bytes: &[u8; SIG_LEN],
+) -> Result<(), CryptoError> {
+    let pk =
+        PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
+    let sig = CompressedSignature::<Level1>::from_bytes(sig_bytes)
+        .map_err(|_| CryptoError::InvalidSignatureEncoding)?;
+
+    let pk_inner = pk.inner();
+    if !bool::from(pk_inner.curve.a.ct_is_zero()) && (pk_inner.hint_pk >> 1) == 0 {
+        return Err(CryptoError::NonCanonicalHint);
+    }
+
+    let sig_inner = sig.inner();
+    if !bool::from(sig_inner.e_aux_a.ct_is_zero()) && (sig_inner.hint_aux >> 1) == 0 {
+        return Err(CryptoError::NonCanonicalHint);
+    }
+    if (sig_inner.hint_chall >> 1) == 0 {
+        return Err(CryptoError::NonCanonicalHint);
+    }
+    Ok(())
 }
 
 /// Verify that an 83-byte SQIsign Level 1 public key encodes a genuine supersingular elliptic curve
@@ -898,5 +937,121 @@ mod tests {
                 Err(CryptoError::InvalidPublicKey)
             ));
         }
+    }
+
+    #[test]
+    fn check_signature_hints_fast_accepts_genuine_and_blocks_nqr_amplification() {
+        let (pk, sk) = generate_keypair_from_seed([0x42u8; 32]);
+        let msg = b"scruple fast hint check";
+        let sig = sign_message(&sk, msg).expect("sign");
+
+        // 1. Genuine SQIsign (pk, sig) pair MUST pass.
+        check_signature_hints_fast(&pk, &sig).expect("genuine pair must pass");
+
+        // 2. Malformed encodings (e.g. all-zero sig with even pivots, out-of-range pk, bad bits)
+        //    MUST fail with InvalidPublicKey / InvalidSignatureEncoding (NOT NonCanonicalHint)
+        //    so P2P still penalizes forged/malformed spam.
+        assert!(matches!(
+            check_signature_hints_fast(&pk, &[0u8; SIG_LEN]),
+            Err(CryptoError::InvalidSignatureEncoding)
+        ));
+        assert!(matches!(
+            check_signature_hints_fast(&[0xffu8; PK_LEN], &sig),
+            Err(CryptoError::InvalidPublicKey)
+        ));
+
+        // 3. Crafted ordinary curve Re(A^2) == 2 in e_aux_a with hint_aux = 0 or 1 (hint_p == 0)
+        //    MUST be rejected in O(1) with NonCanonicalHint instead of running the 1,024-iteration
+        //    find_nqr_factor search.
+        let a_crafted = sqisign_verify::fp::Fp2::<Level1>::from_small(2).sqrt();
+        let a_enc = a_crafted.encode();
+        for bad_hint_aux in [0u8, 1u8] {
+            let mut crafted_sig = sig;
+            crafted_sig[..a_enc.len()].copy_from_slice(&a_enc);
+            crafted_sig[SIG_LEN - 2] = bad_hint_aux;
+            assert!(matches!(
+                check_signature_hints_fast(&pk, &crafted_sig),
+                Err(CryptoError::NonCanonicalHint)
+            ));
+        }
+
+        // 4. hint_chall with hint_p == 0 (0 or 1) MUST be rejected with NonCanonicalHint.
+        for bad_hint_chall in [0u8, 1u8] {
+            let mut crafted_sig = sig;
+            crafted_sig[SIG_LEN - 1] = bad_hint_chall;
+            assert!(matches!(
+                check_signature_hints_fast(&pk, &crafted_sig),
+                Err(CryptoError::NonCanonicalHint)
+            ));
+        }
+
+        // 5. hint_pk with hint_p == 0 (0 or 1) on non-zero A_pk MUST fail with NonCanonicalHint.
+        for bad_hint_pk in [0u8, 1u8] {
+            let mut bad_pk = pk;
+            bad_pk[PK_LEN - 1] = bad_hint_pk;
+            assert!(matches!(
+                check_signature_hints_fast(&bad_pk, &sig),
+                Err(CryptoError::NonCanonicalHint)
+            ));
+        }
+    }
+
+    #[test]
+    fn hd_derivation_golden_vectors_pinned_to_sqisign_0_6_1() {
+        // Hardcoded golden vectors guarding BIP-39 / `scruple-hd-v1` / `scruple-ms-hd-v1`
+        // address stability across any future dependency or compiler updates.
+        let (pk_seed42, _) = generate_keypair_from_seed([0x42u8; 32]);
+        assert_eq!(
+            hex::encode(pk_seed42),
+            "3efeddff16d4434f6093a6bc1bffae53bdb57bb71c20dfb673dfa2545053b2ecb504853439a680661aa50641441b2559dcf17639ae3574b1d0e77e604dab527a0d3d86bf99c4ed3b51b95ee55613874bb62d08",
+            "generate_keypair_from_seed([0x42; 32]) golden pubkey drifted!"
+        );
+
+        let master = [0x11u8; 64];
+        let (pk_hd0, _) = generate_keypair_from_seed(derive_child_seed(&master, 0));
+        assert_eq!(
+            hex::encode(pk_hd0),
+            "f7510d52ac6a1a6593c2ddc5b898e8207e11aab65b0dc31826530e7a4e4b304b945a16a642d3d07d1189b93f1507ba97eb348f6a70f56e1b286185b002cd96ba04c190b35c17630e76a0923ec4f2bceff52f05",
+            "scruple-hd-v1 index 0 golden pubkey drifted!"
+        );
+
+        let pk_ms12 = derive_multisig_pubkey(&master, 1, 2);
+        assert_eq!(
+            hex::encode(pk_ms12),
+            "32e7d19b4d7edfe05b527f2e53238b3b4d1b664c46e116091e582b888e7261fb9a2e59608205a20a2e6004c1980e1bbce36472d990d0bba299c495a2dca593af1a191777deb15083027f1701aba27baae12d05",
+            "scruple-ms-hd-v1 (account=1, index=2) golden pubkey drifted!"
+        );
+    }
+
+    #[test]
+    fn portable_and_auto_field_backends_agree_on_keygen_sign_and_verify() {
+        let (pk, sk) = generate_keypair_from_seed([0x42u8; 32]);
+        let msg = b"scruple differential arithmetic backend check";
+        let sig = sign_message(&sk, msg).expect("sign under default backend");
+
+        // Verify deterministic HD keygen and signature verification under portable Rust kernels.
+        sqisign_verify::fp::force_portable_arithmetic();
+        let (pk_portable, sk_portable) = generate_keypair_from_seed([0x42u8; 32]);
+        let portable_ok = verify_signature(&pk, msg, &sig);
+        let mut tampered = sig;
+        tampered[SIG_LEN - 4] ^= 0x01;
+        let portable_bad = verify_signature(&pk, msg, &tampered);
+        // Always restore auto dispatch before asserting.
+        sqisign_verify::fp::force_auto_arithmetic();
+
+        assert_eq!(
+            pk_portable, pk,
+            "portable and auto backends must derive identical HD pubkeys"
+        );
+        assert_eq!(
+            *sk_portable, *sk,
+            "portable and auto backends must derive identical HD secret keys"
+        );
+        portable_ok.expect("portable backend must accept valid sig");
+        assert!(
+            portable_bad.is_err(),
+            "portable backend must reject tampered sig"
+        );
+        verify_signature(&pk, msg, &sig).expect("auto backend must accept valid sig");
     }
 }
