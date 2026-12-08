@@ -234,6 +234,17 @@ pub enum RbfBumpPreflight {
     },
 }
 
+/// Shared non-signature evaluation result for an RBF bump conflicting with mempool transactions.
+struct RbfBumpPlan<'a> {
+    size: usize,
+    fee: u64,
+    spent_utxos: Vec<Utxo>,
+    sum_old_bytes: usize,
+    proofs_to_verify: Vec<(&'a RbfShrinkProof, Hash32)>,
+    first_shrink_err: Option<ChainError>,
+    unauthorized_old_ids: HashSet<Hash32>,
+}
+
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2332,11 +2343,20 @@ impl ChainState {
 
     /// Run expensive SQIsign verification (and optional non-signing multisig curve validation)
     /// completely outside the `ChainState` lock.
+    ///
+    /// `spent_utxos` must correspond 1-to-1 with `tx.inputs` (as returned by
+    /// [`Self::preflight_mempool_tx`], [`Self::preflight_rbf_bump`], or
+    /// [`Self::preflight_dsproof`]); returns `Err(ChainError::InvalidTx(_))` on length mismatch.
     pub fn verify_preverified_tx(
         tx: &Transaction,
         spent_utxos: Vec<Utxo>,
         check_multisig_curves: bool,
     ) -> Result<PreverifiedTx, ChainError> {
+        if tx.inputs.len() != spent_utxos.len() {
+            return Err(ChainError::InvalidTx(
+                "spent_utxos length does not match transaction inputs".into(),
+            ));
+        }
         Self::check_mempool_sig_hints(tx)?;
         Self::verify_tx_sigs(tx, &spent_utxos)?;
         if check_multisig_curves {
@@ -2346,6 +2366,144 @@ impl ChainState {
             wtxid: tx.wtxid(),
             spent_utxos,
             multisig_curves_checked: check_multisig_curves,
+        })
+    }
+
+    /// Single source of truth for non-signature RBF bump validation shared by
+    /// [`Self::preflight_rbf_bump`] and [`Self::add_rbf_bump_preverified`]: size/UTXO/policy,
+    /// strict fee-rate & absolute-fee improvement, exact multiset output preservation, and
+    /// shrink-proof structural matching.
+    fn evaluate_rbf_bump_policy<'a>(
+        &self,
+        bump: &'a TxBump,
+        new_txid: Hash32,
+        conflicted_ids: &[Hash32],
+    ) -> Result<RbfBumpPlan<'a>, ChainError> {
+        let size = bump.tx.to_bytes().len();
+        if size > self.max_mempool_bytes {
+            return Err(ChainError::MempoolFull);
+        }
+
+        let next_height = self.height() + 1;
+        let (fee, spent_utxos) =
+            Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
+                Ok(self.store.get_utxo(op)?)
+            })?;
+        Self::check_mempool_policy(&bump.tx)?;
+
+        let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
+        if fee < min_relay_fee {
+            return Err(ChainError::FeeTooLow {
+                fee,
+                min_fee: min_relay_fee,
+                size,
+            });
+        }
+
+        // 1. Verify strict fee-rate and absolute fee improvement over ALL conflicted entries.
+        let mut sum_old_fees: u64 = 0;
+        let mut sum_old_bytes: usize = 0;
+        for old_id in conflicted_ids {
+            let old = self
+                .mempool
+                .get(old_id)
+                .ok_or_else(|| ChainError::InvalidTx("missing conflicted mempool entry".into()))?;
+            sum_old_fees = sum_old_fees.saturating_add(old.fee);
+            sum_old_bytes = sum_old_bytes.saturating_add(old.size);
+
+            let lhs = (fee as u128) * (old.size.max(1) as u128);
+            let rhs = (old.fee as u128) * (size.max(1) as u128)
+                + (MIN_RELAY_FEE_PER_BYTE as u128)
+                    * (size.max(1) as u128)
+                    * (old.size.max(1) as u128);
+            if lhs < rhs {
+                return Err(ChainError::InvalidTx(format!(
+                    "RBF bump fee rate too low: must exceed replaced tx by at least {MIN_RELAY_FEE_PER_BYTE} grain/B"
+                )));
+            }
+        }
+        let min_abs_fee = sum_old_fees.saturating_add(min_relay_fee);
+        if fee < min_abs_fee {
+            return Err(ChainError::FeeTooLow {
+                fee,
+                min_fee: min_abs_fee,
+                size,
+            });
+        }
+
+        // 2. Ownership-Proven output preservation: exact multiset matching of outputs across ALL
+        // conflicted txs; any unpreserved output requires a valid SQIsign shrink proof from that
+        // output's own `(addr_version, addr_hash)`.
+        let mut remaining_new_outputs: HashMap<(u8, Hash32, u64), usize> = HashMap::new();
+        for out in &bump.tx.outputs {
+            *remaining_new_outputs
+                .entry((out.addr_version, out.addr_hash, out.amount))
+                .or_insert(0) += 1;
+        }
+
+        let mut required_shrinks: BTreeSet<(Hash32, u8, Hash32)> = BTreeSet::new();
+        for old_id in conflicted_ids {
+            let old = &self.mempool[old_id];
+            for out in &old.tx.outputs {
+                let key = (out.addr_version, out.addr_hash, out.amount);
+                if let Some(cnt) = remaining_new_outputs.get_mut(&key) {
+                    if *cnt > 0 {
+                        *cnt -= 1;
+                        continue;
+                    }
+                }
+                required_shrinks.insert((*old_id, out.addr_version, out.addr_hash));
+            }
+        }
+
+        // Match each required shrink authorization against provided proofs (structure checked first).
+        let mut proofs_to_verify: Vec<(&'a RbfShrinkProof, Hash32)> =
+            Vec::with_capacity(required_shrinks.len());
+        let mut first_shrink_err: Option<ChainError> = None;
+        let mut unauthorized_old_ids: HashSet<Hash32> = HashSet::new();
+        for (old_id, ver, addr_hash) in &required_shrinks {
+            let mut matched: Option<&'a RbfShrinkProof> = None;
+            let mut struct_err: Option<ChainError> = None;
+            for p in &bump.shrink_proofs {
+                if p.old_txid == *old_id
+                    && p.auth.addr_version() == *ver
+                    && p.auth.addr_hash() == *addr_hash
+                {
+                    match p.auth.validate_structure() {
+                        Ok(()) => matched = Some(p),
+                        Err(e) => struct_err = Some(ChainError::InvalidTx(e)),
+                    }
+                    break;
+                }
+            }
+            if let Some(err) = struct_err {
+                unauthorized_old_ids.insert(*old_id);
+                if first_shrink_err.is_none() {
+                    first_shrink_err = Some(err);
+                }
+                continue;
+            }
+            let Some(proof) = matched else {
+                unauthorized_old_ids.insert(*old_id);
+                if first_shrink_err.is_none() {
+                    first_shrink_err = Some(ChainError::InvalidTx(
+                        "RBF bump modifies or removes a payment output without valid owner shrink proof"
+                            .into(),
+                    ));
+                }
+                continue;
+            };
+            proofs_to_verify.push((proof, rbf_shrink_sighash(old_id, &new_txid)));
+        }
+
+        Ok(RbfBumpPlan {
+            size,
+            fee,
+            spent_utxos,
+            sum_old_bytes,
+            proofs_to_verify,
+            first_shrink_err,
+            unauthorized_old_ids,
         })
     }
 
@@ -2409,117 +2567,30 @@ impl ChainState {
             };
         }
 
-        let size = bump.tx.to_bytes().len();
-        if size > self.max_mempool_bytes {
-            return Err(ChainError::MempoolFull);
-        }
-        let next_height = self.height() + 1;
-        let (fee, spent_utxos) =
-            Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
-        Self::check_mempool_policy(&bump.tx)?;
-
-        let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
-        if fee < min_relay_fee {
-            return Err(ChainError::FeeTooLow {
-                fee,
-                min_fee: min_relay_fee,
-                size,
-            });
-        }
-
-        let mut sum_old_fees: u64 = 0;
-        let mut sum_old_bytes: usize = 0;
-        for old_id in &conflicted_ids {
-            let old = self
-                .mempool
-                .get(old_id)
-                .ok_or_else(|| ChainError::InvalidTx("missing conflicted mempool entry".into()))?;
-            sum_old_fees = sum_old_fees.saturating_add(old.fee);
-            sum_old_bytes = sum_old_bytes.saturating_add(old.size);
-            let lhs = (fee as u128) * (old.size.max(1) as u128);
-            let rhs = (old.fee as u128) * (size.max(1) as u128)
-                + (MIN_RELAY_FEE_PER_BYTE as u128)
-                    * (size.max(1) as u128)
-                    * (old.size.max(1) as u128);
-            if lhs < rhs {
-                return Err(ChainError::InvalidTx(format!(
-                    "RBF bump fee rate too low: must exceed replaced tx by at least {MIN_RELAY_FEE_PER_BYTE} grain/B"
-                )));
-            }
-        }
-        let min_abs_fee = sum_old_fees.saturating_add(min_relay_fee);
-        if fee < min_abs_fee {
-            return Err(ChainError::FeeTooLow {
-                fee,
-                min_fee: min_abs_fee,
-                size,
-            });
-        }
-
-        let mut remaining_new_outputs: HashMap<(u8, Hash32, u64), usize> = HashMap::new();
-        for out in &bump.tx.outputs {
-            *remaining_new_outputs
-                .entry((out.addr_version, out.addr_hash, out.amount))
-                .or_insert(0) += 1;
-        }
-        let mut required_shrinks: BTreeSet<(Hash32, u8, Hash32)> = BTreeSet::new();
-        for old_id in &conflicted_ids {
-            let old = &self.mempool[old_id];
-            for out in &old.tx.outputs {
-                let key = (out.addr_version, out.addr_hash, out.amount);
-                if let Some(cnt) = remaining_new_outputs.get_mut(&key) {
-                    if *cnt > 0 {
-                        *cnt -= 1;
-                        continue;
-                    }
-                }
-                required_shrinks.insert((*old_id, out.addr_version, out.addr_hash));
-            }
-        }
-
-        let mut shrink_checks: Vec<(Hash32, TxAuth, Hash32)> =
-            Vec::with_capacity(required_shrinks.len());
-        let mut missing_or_bad_shrink = false;
-        for (old_id, ver, addr_hash) in &required_shrinks {
-            let mut matched: Option<&RbfShrinkProof> = None;
-            for p in &bump.shrink_proofs {
-                if p.old_txid == *old_id
-                    && p.auth.addr_version() == *ver
-                    && p.auth.addr_hash() == *addr_hash
-                {
-                    if p.auth.validate_structure().is_ok() {
-                        matched = Some(p);
-                    }
-                    break;
-                }
-            }
-            if let Some(proof) = matched {
-                shrink_checks.push((
-                    proof.old_txid,
-                    proof.auth.clone(),
-                    rbf_shrink_sighash(old_id, &new_txid),
-                ));
-            } else {
-                missing_or_bad_shrink = true;
-            }
-        }
-
+        let plan = self.evaluate_rbf_bump_policy(bump, new_txid, &conflicted_ids)?;
+        let missing_or_bad_shrink = plan.first_shrink_err.is_some();
         if !missing_or_bad_shrink {
-            let bytes_after_conflicts = self.mempool_bytes.saturating_sub(sum_old_bytes);
-            let _ =
-                self.plan_mempool_evictions(size, fee, bytes_after_conflicts, &conflicted_set)?;
+            let bytes_after_conflicts = self.mempool_bytes.saturating_sub(plan.sum_old_bytes);
+            let _ = self.plan_mempool_evictions(
+                plan.size,
+                plan.fee,
+                bytes_after_conflicts,
+                &conflicted_set,
+            )?;
         }
         Self::check_mempool_sig_hints(&bump.tx)?;
+        let shrink_checks = if missing_or_bad_shrink {
+            Vec::new()
+        } else {
+            plan.proofs_to_verify
+                .into_iter()
+                .map(|(proof, digest)| (proof.old_txid, proof.auth.clone(), digest))
+                .collect()
+        };
         Ok(RbfBumpPreflight::NeedsVerify {
-            spent_utxos,
+            spent_utxos: plan.spent_utxos,
             check_multisig_curves: !missing_or_bad_shrink,
-            shrink_checks: if missing_or_bad_shrink {
-                Vec::new()
-            } else {
-                shrink_checks
-            },
+            shrink_checks,
         })
     }
 
@@ -2976,122 +3047,16 @@ impl ChainState {
             return Ok((id, fee, Vec::new()));
         }
 
-        let size = bump.tx.to_bytes().len();
-        if size > self.max_mempool_bytes {
-            return Err(ChainError::MempoolFull);
-        }
-
-        let next_height = self.height() + 1;
-        let (fee, spent_utxos) =
-            Self::check_tx_without_sigs(&self.params, &bump.tx, next_height, |op| {
-                Ok(self.store.get_utxo(op)?)
-            })?;
-        Self::check_mempool_policy(&bump.tx)?;
-
-        let min_relay_fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
-        if fee < min_relay_fee {
-            return Err(ChainError::FeeTooLow {
-                fee,
-                min_fee: min_relay_fee,
-                size,
-            });
-        }
-
-        // 1. Verify strict fee-rate and absolute fee improvement over ALL conflicted entries.
-        let mut sum_old_fees: u64 = 0;
-        let mut sum_old_bytes: usize = 0;
-        for old_id in &conflicted_ids {
-            let old = self
-                .mempool
-                .get(old_id)
-                .ok_or_else(|| ChainError::InvalidTx("missing conflicted mempool entry".into()))?;
-            sum_old_fees = sum_old_fees.saturating_add(old.fee);
-            sum_old_bytes = sum_old_bytes.saturating_add(old.size);
-
-            let lhs = (fee as u128) * (old.size.max(1) as u128);
-            let rhs = (old.fee as u128) * (size.max(1) as u128)
-                + (MIN_RELAY_FEE_PER_BYTE as u128)
-                    * (size.max(1) as u128)
-                    * (old.size.max(1) as u128);
-            if lhs < rhs {
-                return Err(ChainError::InvalidTx(format!(
-                    "RBF bump fee rate too low: must exceed replaced tx by at least {MIN_RELAY_FEE_PER_BYTE} grain/B"
-                )));
-            }
-        }
-        let min_abs_fee = sum_old_fees.saturating_add(min_relay_fee);
-        if fee < min_abs_fee {
-            return Err(ChainError::FeeTooLow {
-                fee,
-                min_fee: min_abs_fee,
-                size,
-            });
-        }
-
-        // 2. Ownership-Proven output preservation: exact multiset matching of outputs across ALL
-        // conflicted txs; any unpreserved output requires a valid SQIsign shrink proof from that
-        // output's own `(addr_version, addr_hash)`.
-        let mut remaining_new_outputs: HashMap<(u8, Hash32, u64), usize> = HashMap::new();
-        for out in &bump.tx.outputs {
-            *remaining_new_outputs
-                .entry((out.addr_version, out.addr_hash, out.amount))
-                .or_insert(0) += 1;
-        }
-
-        let mut required_shrinks: BTreeSet<(Hash32, u8, Hash32)> = BTreeSet::new();
-        for old_id in &conflicted_ids {
-            let old = &self.mempool[old_id];
-            for out in &old.tx.outputs {
-                let key = (out.addr_version, out.addr_hash, out.amount);
-                if let Some(cnt) = remaining_new_outputs.get_mut(&key) {
-                    if *cnt > 0 {
-                        *cnt -= 1;
-                        continue;
-                    }
-                }
-                required_shrinks.insert((*old_id, out.addr_version, out.addr_hash));
-            }
-        }
-
-        // Match each required shrink authorization against provided proofs (structure checked first).
-        let mut proofs_to_verify: Vec<(&RbfShrinkProof, Hash32)> =
-            Vec::with_capacity(required_shrinks.len());
-        let mut first_shrink_err: Option<ChainError> = None;
-        let mut unauthorized_old_ids: HashSet<Hash32> = HashSet::new();
-        for (old_id, ver, addr_hash) in &required_shrinks {
-            let mut matched: Option<&RbfShrinkProof> = None;
-            let mut struct_err: Option<ChainError> = None;
-            for p in &bump.shrink_proofs {
-                if p.old_txid == *old_id
-                    && p.auth.addr_version() == *ver
-                    && p.auth.addr_hash() == *addr_hash
-                {
-                    match p.auth.validate_structure() {
-                        Ok(()) => matched = Some(p),
-                        Err(e) => struct_err = Some(ChainError::InvalidTx(e)),
-                    }
-                    break;
-                }
-            }
-            if let Some(err) = struct_err {
-                unauthorized_old_ids.insert(*old_id);
-                if first_shrink_err.is_none() {
-                    first_shrink_err = Some(err);
-                }
-                continue;
-            }
-            let Some(proof) = matched else {
-                unauthorized_old_ids.insert(*old_id);
-                if first_shrink_err.is_none() {
-                    first_shrink_err = Some(ChainError::InvalidTx(
-                        "RBF bump modifies or removes a payment output without valid owner shrink proof"
-                            .into(),
-                    ));
-                }
-                continue;
-            };
-            proofs_to_verify.push((proof, rbf_shrink_sighash(old_id, &new_txid)));
-        }
+        // 1–2. Shared fee-rate, absolute-fee, output-preservation, and shrink-proof matching.
+        let RbfBumpPlan {
+            size,
+            fee,
+            spent_utxos,
+            sum_old_bytes,
+            proofs_to_verify,
+            first_shrink_err,
+            unauthorized_old_ids,
+        } = self.evaluate_rbf_bump_policy(&bump, new_txid, &conflicted_ids)?;
         if let Some(err) = first_shrink_err {
             // Unauthorized output modification attempt: record 0-conf DSProofs for ALL affected
             // conflicted outpoints if the spend signatures on `bump.tx` are actually valid!

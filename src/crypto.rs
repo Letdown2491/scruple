@@ -563,11 +563,16 @@ pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> Result<[u8; SIG_LEN], Crypto
 /// 1. Strictly decodes `pk` and `sig` first so malformed encodings (out-of-range Fp coordinates,
 ///    both pivots even, upper `bits` set) still return `InvalidPublicKey` /
 ///    `InvalidSignatureEncoding` (triggering P2P misbehavior penalties).
-/// 2. Rejects the `hint_p == 0` search-past-128 fallback on non-zero curve coefficients
-///    (`hint_pk`, `hint_aux`, and `hint_chall`) with [`CryptoError::NonCanonicalHint`] so an
-///    attacker cannot craft ordinary curves (e.g. `Re(A^2) = 2`) with `hint_aux = 1` to trigger
-///    the 1,024-iteration `find_nqr_factor` loop (~2,000 quadratic-character tests per signature).
-///    Genuine SQIsign keys/signatures hit `hint_p == 0` with probability `< (3/4)^127` (~1.3e-16).
+/// 2. Rejects the `hint_p == 0` search-past-128 fallback with [`CryptoError::NonCanonicalHint`]
+///    so an attacker cannot craft ordinary curves (e.g. `Re(A^2) = 2`) with `hint_aux = 1` to
+///    trigger the 1,024-iteration `find_nqr_factor` loop (~2,000 quadratic-character tests per
+///    signature):
+///    - For `hint_pk` and `hint_aux`, the check is skipped when `A == 0` (curve `E0`).
+///    - For `hint_chall`, the challenge curve `E_chall` is not known without computing the
+///      challenge isogeny, so `(hint_chall >> 1) == 0` is rejected unconditionally in this
+///      non-consensus policy check (a genuine signature hits `E_chall == E0` with probability
+///      `~12 / p` ≈ `2^-322`, or `hint_p == 0` past 128 trials with probability `< (3/4)^127`
+///      ≈ `1.3e-16`; block consensus verification remains untouched).
 pub fn check_signature_hints_fast(
     pk_bytes: &[u8; PK_LEN],
     sig_bytes: &[u8; SIG_LEN],
@@ -1019,13 +1024,14 @@ mod tests {
     }
 
     #[test]
-    fn portable_and_auto_field_backends_agree_on_sign_and_verify() {
+    fn portable_and_auto_field_backends_agree_on_keygen_sign_and_verify() {
         let (pk, sk) = generate_keypair_from_seed([0x42u8; 32]);
         let msg = b"scruple differential arithmetic backend check";
         let sig = sign_message(&sk, msg).expect("sign under default backend");
 
-        // Verify under portable Rust field kernels.
+        // Verify deterministic HD keygen and signature verification under portable Rust kernels.
         sqisign_verify::fp::force_portable_arithmetic();
+        let (pk_portable, sk_portable) = generate_keypair_from_seed([0x42u8; 32]);
         let portable_ok = verify_signature(&pk, msg, &sig);
         let mut tampered = sig;
         tampered[SIG_LEN - 4] ^= 0x01;
@@ -1033,6 +1039,14 @@ mod tests {
         // Always restore auto dispatch before asserting.
         sqisign_verify::fp::force_auto_arithmetic();
 
+        assert_eq!(
+            pk_portable, pk,
+            "portable and auto backends must derive identical HD pubkeys"
+        );
+        assert_eq!(
+            *sk_portable, *sk,
+            "portable and auto backends must derive identical HD secret keys"
+        );
         portable_ok.expect("portable backend must accept valid sig");
         assert!(
             portable_bad.is_err(),

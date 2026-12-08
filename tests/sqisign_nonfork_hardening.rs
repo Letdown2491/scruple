@@ -302,4 +302,13 @@ fn crafted_nqr_hint_aux_is_rejected_in_o1_by_mempool_and_dsproof() {
         matches!(dsp_err, ChainError::InvalidTx(ref m) if m.starts_with("non-standard tx:") && m.contains("non-canonical SQIsign basis hint")),
         "unexpected preflight_dsproof error: {dsp_err:?}"
     );
+
+    // Public `verify_preverified_tx` must return Err (not panic) if spent_utxos length mismatches.
+    let mismatch_err =
+        ChainState::verify_preverified_tx(&dsproof.conflicting_tx, Vec::new(), false)
+            .expect_err("mismatched spent_utxos length must return InvalidTx instead of panicking");
+    assert!(
+        matches!(mismatch_err, ChainError::InvalidTx(ref m) if m.contains("spent_utxos length")),
+        "unexpected mismatch error: {mismatch_err:?}"
+    );
 }
