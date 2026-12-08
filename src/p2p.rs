@@ -1594,6 +1594,40 @@ impl P2pState {
         }
     }
 
+    /// Record an outbound session that connected over TCP but closed or timed out before
+    /// receiving `MSG_HELLO` (e.g., remote hit `MAX_INBOUND` or `MAX_INBOUND_PER_IP`).
+    /// Applies exponential backoff (`30s -> 60s -> 120s -> 240s -> 480s`) without evicting the
+    /// peer from `known_addrs`, preventing both 5-second redial storms and immediate re-insertion
+    /// with `failures = 0` from subsequent `MSG_PEERS` gossip.
+    fn record_handshake_rejection(&mut self, addr: &str) {
+        let now = Instant::now();
+        if let Some(info) = self.known_addrs.get_mut(addr) {
+            info.failures = info.failures.saturating_add(1);
+            let shift = info.failures.min(5);
+            info.next_retry = now + Duration::from_secs(15 * (1u64 << shift));
+        }
+    }
+
+    /// Apply appropriate retry backoff/cooldown when an outbound session terminates.
+    fn note_outbound_disconnect(&mut self, sess: &PeerSession) {
+        if sess.direction != PeerDirection::Outbound {
+            return;
+        }
+        let Some(ref dial) = sess.dial_addr else {
+            return;
+        };
+        if !sess.hello_received {
+            self.record_handshake_rejection(dial);
+        } else if sess.is_dns_seed {
+            if let Some(info) = self.known_addrs.get_mut(dial) {
+                let cooldown_until = Instant::now() + SEED_MODE_PEER_TTL;
+                if info.next_retry < cooldown_until {
+                    info.next_retry = cooldown_until;
+                }
+            }
+        }
+    }
+
     fn buffer_pending_block(&mut self, hash: Hash32, entry: PendingBlockEntry) {
         if self.pending_blocks.contains_key(&hash) {
             return;
@@ -2777,7 +2811,12 @@ impl NodeContext {
             let mut st = ctx.state.lock().unwrap();
             st.connecting_addrs.remove(&addr);
             match outcome {
-                DialOutcome::Connected => st.record_dial_success(&addr),
+                DialOutcome::Connected => {
+                    // Do not reset `failures` / `next_retry` on bare TCP connect: a remote node
+                    // at `MAX_INBOUND` or `MAX_INBOUND_PER_IP` accepts TCP and immediately closes
+                    // before sending `MSG_HELLO`. `record_dial_success` runs only after a valid
+                    // `MSG_HELLO` is received on the outbound session.
+                }
                 DialOutcome::Failed => st.record_dial_failure(&addr),
                 DialOutcome::SkippedPolicy => {}
             }
@@ -3110,6 +3149,7 @@ fn maintain_peers(ctx: &Arc<NodeContext>, poll_peers: bool) {
         for id in to_disconnect {
             if let Some(sess) = st.sessions.remove(&id) {
                 let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+                st.note_outbound_disconnect(&sess);
             }
         }
 
@@ -3506,6 +3546,9 @@ fn register_session(
             let mut st = reader_ctx.state.lock().unwrap();
             if let Some(sess) = st.sessions.remove(&session_id) {
                 let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+                if !reader_ctx.is_shutdown() {
+                    st.note_outbound_disconnect(&sess);
+                }
             }
             st.sessions
                 .values()
@@ -3708,19 +3751,31 @@ fn handle_frame(
                 sess.hello_received = true;
                 sess.best_height = peer_height;
                 sess.best_hash = peer_tip;
+                let outbound_dial = if sess.direction == PeerDirection::Outbound {
+                    sess.dial_addr.clone()
+                } else {
+                    None
+                };
+                let remote_str = sess.remote_addr.to_string();
                 if valid_addr {
                     sess.advertised_addr = Some(peer_addr.clone());
                     st.add_known_addr(peer_addr, false);
                 } else if sess.direction == PeerDirection::Outbound {
                     // We just connected outbound to `sess.remote_addr`, so it is already proven
                     // reachable even if the peer advertised `0.0.0.0:<port>` without `--external-addr`.
-                    let verified = sess.remote_addr.to_string();
+                    let verified = remote_str.clone();
                     if is_valid_gossip_addr(&verified, remote_ip) {
                         sess.advertised_addr = Some(verified.clone());
                         st.add_known_addr(verified, false);
                     }
                 } else if let Some(cand) = inferred_feeler_addr(&peer_addr, remote_ip) {
                     feeler_candidate = Some(cand);
+                }
+                if let Some(dial) = outbound_dial {
+                    st.record_dial_success(&dial);
+                    if dial != remote_str {
+                        st.record_dial_success(&remote_str);
+                    }
                 }
             }
             if let Some(cand) = feeler_candidate {
@@ -7535,5 +7590,186 @@ mod tests {
         }
         // Legitimate globally routable IPv6 remains accepted.
         assert!(is_valid_gossip_addr("[2604:5580:21::12d8:d01d]:18333", ext));
+    }
+
+    #[test]
+    fn pre_hello_tcp_eof_backs_off_instead_of_redial_storm() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+
+        // Listener that simulates a remote peer rejecting immediately on accept()
+        // (e.g., MAX_INBOUND_PER_IP or MAX_INBOUND full): accepts TCP and drops before MSG_HELLO.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let addr_str = laddr.to_string();
+        let genesis = ctx.chain.lock().unwrap().genesis_hash();
+        let magic = params.p2p_magic;
+
+        let server = thread::spawn(move || {
+            // Attempt 1: accept and immediately close without sending MSG_HELLO.
+            let (s1, _) = listener.accept().unwrap();
+            let _ = s1.shutdown(Shutdown::Both);
+            drop(s1);
+
+            // Attempt 2: accept and complete a valid MSG_HELLO handshake.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ =
+                write_frame_with_magic(&mut s2, magic, MSG_HELLO, &encode_hello(0, genesis, ""));
+            // Keep socket open briefly so client processes MSG_HELLO cleanly.
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.add_known_addr(addr_str.clone(), false);
+        }
+
+        // First dial: TCP succeeds, remote closes before HELLO -> must back off without eviction.
+        ctx.spawn_outbound_connect(addr_str.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let done = {
+                let st = ctx.state.lock().unwrap();
+                st.sessions.is_empty()
+                    && !st.connecting_addrs.contains(&addr_str)
+                    && st
+                        .known_addrs
+                        .get(&addr_str)
+                        .map(|i| i.failures > 0)
+                        .unwrap_or(false)
+            };
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        {
+            let mut st = ctx.state.lock().unwrap();
+            let info = st
+                .known_addrs
+                .get(&addr_str)
+                .expect("peer should remain in known_addrs with backoff rather than being evicted");
+            assert_eq!(info.failures, 1);
+            assert!(
+                info.next_retry > Instant::now() + Duration::from_secs(20),
+                "expected ~30s backoff after pre-HELLO EOF"
+            );
+
+            // Immediately selecting dial candidates must NOT re-dial this peer.
+            let cands = st.select_dial_candidates(Instant::now());
+            assert!(
+                !cands.contains(&addr_str),
+                "backed-off peer must not be re-selected immediately: {cands:?}"
+            );
+
+            // Re-learning the address via MSG_PEERS gossip must NOT reset failures or backoff.
+            assert!(!st.add_known_addr(addr_str.clone(), false));
+            assert_eq!(st.known_addrs[&addr_str].failures, 1);
+            assert!(st.known_addrs[&addr_str].next_retry > Instant::now());
+
+            // Must also be excluded from peers.json snapshot while failing.
+            assert!(!st.healthy_peers_snapshot().contains(&addr_str));
+
+            // Advance retry eligibility to simulate backoff expiry and dial again.
+            st.known_addrs.get_mut(&addr_str).unwrap().next_retry = Instant::now();
+        }
+
+        // Second dial: remote sends valid MSG_HELLO -> failures resets to 0.
+        ctx.spawn_outbound_connect(addr_str.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let ok = {
+                let st = ctx.state.lock().unwrap();
+                st.known_addrs
+                    .get(&addr_str)
+                    .map(|i| i.failures == 0)
+                    .unwrap_or(false)
+                    && st.sessions.values().any(|s| s.hello_received)
+            };
+            if ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.known_addrs[&addr_str].failures, 0);
+            assert!(st.sessions.values().any(|s| s.hello_received));
+        }
+
+        ctx.shutdown();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_seed_post_hello_disconnect_sets_reconnect_cooldown() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let addr_str = laddr.to_string();
+        let genesis = ctx.chain.lock().unwrap().genesis_hash();
+        let magic = params.p2p_magic;
+
+        // Simulate a --seed-mode DNS seed that sends MSG_HELLO and then rotates the client out.
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = write_frame_with_magic(&mut s, magic, MSG_HELLO, &encode_hello(0, genesis, ""));
+            // Wait briefly for client to process HELLO, then disconnect.
+            thread::sleep(Duration::from_millis(120));
+            let _ = s.shutdown(Shutdown::Both);
+        });
+
+        assert_eq!(ctx.enqueue_resolved_dns_addrs(&[laddr]), 1);
+        ctx.spawn_outbound_connect(addr_str.clone());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let done = {
+                let st = ctx.state.lock().unwrap();
+                st.sessions.is_empty()
+                    && !st.connecting_addrs.contains(&addr_str)
+                    && st
+                        .known_addrs
+                        .get(&addr_str)
+                        .map(|i| i.next_retry > Instant::now())
+                        .unwrap_or(false)
+            };
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        {
+            let st = ctx.state.lock().unwrap();
+            let info = &st.known_addrs[&addr_str];
+            assert_eq!(
+                info.failures, 0,
+                "clean seed rotation should not count as a failure"
+            );
+            assert!(
+                info.next_retry > Instant::now() + Duration::from_secs(30),
+                "expected SEED_MODE_PEER_TTL reconnect cooldown after DNS seed disconnect"
+            );
+            assert!(
+                !st.select_dial_candidates(Instant::now())
+                    .contains(&addr_str),
+                "DNS seed must not be redialed immediately during post-disconnect cooldown"
+            );
+        }
+
+        ctx.shutdown();
+        server.join().unwrap();
     }
 }
