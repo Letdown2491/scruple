@@ -1572,12 +1572,16 @@ impl P2pState {
         true
     }
 
+    fn apply_dial_backoff(info: &mut KnownAddrInfo, now: Instant) {
+        info.failures = info.failures.saturating_add(1);
+        let shift = info.failures.min(5);
+        info.next_retry = now + Duration::from_secs(15 * (1u64 << shift));
+    }
+
     fn record_dial_failure(&mut self, addr: &str) {
         let now = Instant::now();
         let remove = if let Some(info) = self.known_addrs.get_mut(addr) {
-            info.failures = info.failures.saturating_add(1);
-            let shift = info.failures.min(5);
-            info.next_retry = now + Duration::from_secs(15 * (1u64 << shift));
+            Self::apply_dial_backoff(info, now);
             !info.is_seed && info.failures >= 3
         } else {
             false
@@ -1602,9 +1606,7 @@ impl P2pState {
     fn record_handshake_rejection(&mut self, addr: &str) {
         let now = Instant::now();
         if let Some(info) = self.known_addrs.get_mut(addr) {
-            info.failures = info.failures.saturating_add(1);
-            let shift = info.failures.min(5);
-            info.next_retry = now + Duration::from_secs(15 * (1u64 << shift));
+            Self::apply_dial_backoff(info, now);
         }
     }
 
@@ -3177,6 +3179,7 @@ fn maintain_peers(ctx: &Arc<NodeContext>, poll_peers: bool) {
                 if let Some(vid) = seed_victim {
                     if let Some(sess) = st.sessions.remove(&vid) {
                         let _ = sess.shutdown_stream.shutdown(Shutdown::Both);
+                        st.note_outbound_disconnect(&sess);
                     }
                 }
             }
@@ -7609,6 +7612,7 @@ mod tests {
         let genesis = ctx.chain.lock().unwrap().genesis_hash();
         let magic = params.p2p_magic;
 
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             // Attempt 1: accept and immediately close without sending MSG_HELLO.
             let (s1, _) = listener.accept().unwrap();
@@ -7619,8 +7623,8 @@ mod tests {
             let (mut s2, _) = listener.accept().unwrap();
             let _ =
                 write_frame_with_magic(&mut s2, magic, MSG_HELLO, &encode_hello(0, genesis, ""));
-            // Keep socket open briefly so client processes MSG_HELLO cleanly.
-            thread::sleep(Duration::from_millis(300));
+            // Keep socket open until the test finishes observing the live HELLO session.
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         {
@@ -7702,6 +7706,7 @@ mod tests {
             assert!(st.sessions.values().any(|s| s.hello_received));
         }
 
+        let _ = done_tx.send(());
         ctx.shutdown();
         server.join().unwrap();
     }
@@ -7722,16 +7727,40 @@ mod tests {
         let magic = params.p2p_magic;
 
         // Simulate a --seed-mode DNS seed that sends MSG_HELLO and then rotates the client out.
+        let (close_tx, close_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let _ = write_frame_with_magic(&mut s, magic, MSG_HELLO, &encode_hello(0, genesis, ""));
-            // Wait briefly for client to process HELLO, then disconnect.
-            thread::sleep(Duration::from_millis(120));
+            let _ = close_rx.recv_timeout(Duration::from_secs(5));
             let _ = s.shutdown(Shutdown::Both);
         });
 
         assert_eq!(ctx.enqueue_resolved_dns_addrs(&[laddr]), 1);
         ctx.spawn_outbound_connect(addr_str.clone());
+
+        // Wait until the client has completed MSG_HELLO before triggering seed-side rotation.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if ctx
+                .state
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .any(|s| s.hello_received)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(ctx
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .any(|s| s.hello_received));
+        let _ = close_tx.send(());
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
