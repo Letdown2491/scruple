@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use thiserror::Error;
 
@@ -586,6 +588,15 @@ impl<B: RxAllocBackend> MinerAllocState<B> {
 
         Ok(())
     }
+}
+
+/// Draw a fresh cryptographically random 64-bit starting nonce for a mining template.
+///
+/// Used by `get_block_template`, continuous CLI miners, and the GUI miner so multiple LAN rigs
+/// mining against the same node (even to the same payout address) scan independent regions of
+/// the 64-bit nonce space with zero duplicate work.
+pub fn random_start_nonce() -> u64 {
+    OsRng.next_u64()
 }
 
 /// Multi-threaded production RandomX miner supporting both Light (~256 MB) and Full-Memory (2 GB) modes.

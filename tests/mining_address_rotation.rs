@@ -504,6 +504,7 @@ fn continuous_miner_with_payout_cancel_never_burns_address_and_rotates_on_found_
     let cfg_hard = ContinuousMineConfig {
         rpc_addr: hard_rpc.to_string(),
         cookie: Some(hard_cookie),
+        cookie_path: None,
         reward_address: initial_addr.clone(),
         threads: 1,
         full_mem: false,
@@ -545,6 +546,7 @@ fn continuous_miner_with_payout_cancel_never_burns_address_and_rotates_on_found_
     let cfg_dev = ContinuousMineConfig {
         rpc_addr: dev_rpc.to_string(),
         cookie: Some(dev_cookie),
+        cookie_path: None,
         reward_address: initial_addr,
         threads: 1,
         full_mem: false,

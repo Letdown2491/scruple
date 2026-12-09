@@ -165,7 +165,8 @@ When running multiple machines on the same home LAN (same `/16`, e.g. `192.168.1
   --peer 192.168.1.11:28333
 
 # Continuous headless CPU solo miner against local testnet RPC (28332):
-# Polls `info` every 2s to cancel stale templates immediately, prints live H/s, and exits cleanly on Ctrl-C.
+# Polls `info` every 2s to cancel stale templates immediately, draws a random 64-bit starting
+# nonce per template, automatically reloads `.cookie` if the node restarts, and exits cleanly on Ctrl-C.
 ./target/release/scruple mine \
   --continuous \
   --data-dir ./testnet-lan-1 \
@@ -174,6 +175,33 @@ When running multiple machines on the same home LAN (same `/16`, e.g. `192.168.1
   --threads 8 \
   --full-mem
 ```
+
+#### One Full Node + Multiple Miner-Only LAN PCs
+
+You do **not** need a full node on every mining PC. Run one validating node (or `scruple-gui`) on your LAN bound to its private LAN IP with a persistent `--rpc-token` file (or `$SCRUPLE_RPC_TOKEN`, >= 32 non-whitespace ASCII chars), and point all other PCs at it with `scruple mine --continuous`:
+
+```bash
+# 1. Generate a shared 32-byte LAN RPC token once (mode 0600) and copy it to your miner PCs
+(umask 077 && openssl rand -hex 32 > ./lan-rpc.token)
+
+# 2. On the single LAN full-node PC (firewall port 18332 from the public internet!)
+./target/release/scruple node \
+  --data-dir ./mainnet-data \
+  --rpc 192.168.1.10:18332 \
+  --rpc-token ./lan-rpc.token
+
+# 3. On each miner-only PC (no local node or chain data required; every template uses a fresh
+#    random 64-bit starting nonce so multiple rigs can safely share the same payout address,
+#    and miners reconnect automatically if the node restarts):
+./target/release/scruple mine \
+  --continuous \
+  --rpc 192.168.1.10:18332 \
+  --cookie ./lan-rpc.token \
+  --to <YOUR_XSL1_PAYOUT_ADDRESS> \
+  --threads 8 \
+  --full-mem
+```
+*(You can also set `SCRUPLE_RPC_TOKEN` in the environment on both the node and remote miners instead of passing `--rpc-token` / `--cookie`.)*
 
 ---
 
@@ -304,7 +332,7 @@ Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` 
 
 - [ ] **Back Up Your 24-Word Phrase Offline:** Write down your BIP-39 recovery phrase on paper/metal before receiving or mining coins; never store it in cloud notes, clipboard history, or screenshots.
 - [ ] **Encrypt Wallets at Rest:** Use `--encrypt` (or `$SCRUPLE_PASSPHRASE`, or **Encrypt Wallet** in the GUI) instead of `--passphrase` on the command line so your passphrase stays out of shell history and `ps`; your SQIsign private keys and HD master seed are protected with Argon2id + ChaCha20-Poly1305 (`0600` file permissions).
-- [ ] **Keep JSON-RPC Bound to Localhost:** Bind `--rpc 127.0.0.1:18332` (the default; never `0.0.0.0` on an untrusted network) and protect `<data-dir>/.cookie` (`0600`). Remember `.cookie` is freshly regenerated on every node restart, so external RPC clients should always read it dynamically from disk.
+- [ ] **Keep JSON-RPC Off Untrusted Networks:** Bind `--rpc 127.0.0.1:18332` by default (or a private LAN IP behind a firewall for multi-PC LAN mining; never expose plaintext HTTP RPC to the public internet) and protect `<data-dir>/.cookie` / `--rpc-token` files (`0600`). By default `.cookie` rotates on every restart (and `scruple mine --continuous` reloads file-backed cookies automatically); use `--rpc-token <0600-file>` or `$SCRUPLE_RPC_TOKEN` for persistent LAN miner auth.
 - [ ] **Use Numeric `--external-addr` for Public Peer Gossip:** When advertising a public VPS node bound to `0.0.0.0`, pass a numeric IP and port (`--external-addr <PUBLIC_IP>:18333` on mainnet or `<PUBLIC_IP>:28333` on testnet) rather than a DNS hostname so peer gossip accepts and relays it.
 - [ ] **Prune Carefully if Running a Mining/Wallet Node:** `--prune <N>` (minimum `288` blocks) keeps all headers and the full active UTXO set while limiting disk usage, but cannot reorg deeper than `N` blocks. Use `N >= 1000` (or archive mode) on production nodes.
 - [ ] **Hardware Sizing:** Validating nodes need ~256 MB RAM (RandomX Light mode); solo miners enabling `--full-mem` need at least ~2.5 GB free RAM for the shared 2 GB RandomX dataset.

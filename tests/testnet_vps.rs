@@ -23,8 +23,9 @@ use scruple::params::{
 };
 use scruple::pow::genesis_randomx_seed;
 use scruple::rpc::{
-    call_rpc, read_rpc_cookie, run_continuous_miner, start_rpc_with_addr, ChainInfo,
-    ContinuousMineConfig, MAX_ADDR_HASH_FILTER,
+    call_rpc, read_rpc_cookie, run_continuous_miner, start_rpc_with_addr,
+    start_rpc_with_addr_and_token, ChainInfo, ContinuousMineConfig, MAX_ADDR_HASH_FILTER,
+    RPC_TOKEN_ENV,
 };
 use scruple::wallet::Wallet;
 
@@ -693,6 +694,7 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
     let cfg = ContinuousMineConfig {
         rpc_addr: rpc_str.clone(),
         cookie: Some(cookie.clone()),
+        cookie_path: None,
         reward_address: reward_addr.clone(),
         threads: 2,
         full_mem: false,
@@ -776,6 +778,71 @@ fn continuous_miner_rpc_roundtrip_and_cli_binary() {
 
     ctx.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_lan_miner_cli_uses_static_rpc_token_without_local_data_dir() {
+    let node_dir = temp_dir("lan_node_static_tok");
+    let empty_client_dir = temp_dir("lan_miner_no_node");
+    let static_token = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+    let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), Vec::new());
+    let (rpc_addr, active_token) = start_rpc_with_addr_and_token(
+        Arc::clone(&ctx),
+        "127.0.0.1:0",
+        &node_dir,
+        Some(static_token),
+    )
+    .unwrap();
+    assert_eq!(active_token, static_token);
+    let rpc_str = rpc_addr.to_string();
+
+    let (wallet, _) = Wallet::create_new();
+    let reward_addr = format_address(
+        ADDR_VERSION_SQISIGN_L1,
+        &wallet.keys[0].addr_hash().unwrap(),
+    );
+
+    // Simulate a miner-only LAN PC: no local node, no .cookie in --data-dir, auth via SCRUPLE_RPC_TOKEN.
+    let bin = env!("CARGO_BIN_EXE_scruple");
+    let out = Command::new(bin)
+        .env(RPC_TOKEN_ENV, static_token)
+        .args([
+            "mine",
+            "--continuous",
+            "--rpc",
+            &rpc_str,
+            "--data-dir",
+            empty_client_dir.to_str().unwrap(),
+            "--to",
+            &reward_addr,
+            "--blocks",
+            "1",
+            "--threads",
+            "2",
+        ])
+        .output()
+        .expect("spawn remote LAN miner");
+    assert!(
+        out.status.success(),
+        "remote LAN miner failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cli_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse remote LAN miner JSON");
+    assert_eq!(cli_json["blocks_found"], 1);
+
+    let info: ChainInfo = serde_json::from_value(
+        call_rpc(&rpc_str, "info", serde_json::json!({}), Some(static_token)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(info.height, 1);
+
+    ctx.shutdown();
+    let _ = fs::remove_dir_all(&node_dir);
+    let _ = fs::remove_dir_all(&empty_client_dir);
 }
 
 // ---------------------------------------------------------------------------

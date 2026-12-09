@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,10 +16,18 @@ use crate::chain::{ResolvedInput, MAX_HEADERS_RANGE};
 use crate::crypto::{format_address, parse_address, parse_address_for_network, Hash32};
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
 use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
-use crate::pow::{work_from_bits, RandomXMiner, RandomXMode, U256};
+use crate::pow::{random_start_nonce, work_from_bits, RandomXMiner, RandomXMode, U256};
 use crate::types::{Block, OutPoint, Output, Transaction, TxBump, Utxo};
 
 pub const RPC_COOKIE_FILENAME: &str = ".cookie";
+/// Environment variable consulted for a persistent RPC auth token (both node-side and client-side).
+pub const RPC_TOKEN_ENV: &str = "SCRUPLE_RPC_TOKEN";
+/// Minimum length for a user-configured static RPC token (32 printable non-whitespace ASCII chars).
+pub const MIN_STATIC_RPC_TOKEN_LEN: usize = 32;
+/// Maximum length for a user-configured static RPC token.
+pub const MAX_STATIC_RPC_TOKEN_LEN: usize = 512;
+/// Consecutive `unauthorized` retries allowed while waiting for a rotated `.cookie` file on disk.
+const MAX_COOKIE_RELOAD_RETRIES: u32 = 5;
 
 /// Maximum RPC HTTP request body size (large enough for hex-encoded 1 MB `submit_block` + JSON).
 pub const MAX_RPC_BODY_LEN: usize = MAX_BLOCK_SIZE * 2 + 65_536;
@@ -139,13 +147,95 @@ pub struct AddressHistoryEntry {
 // Cookie authentication helpers
 // ---------------------------------------------------------------------------
 
-/// Generate a fresh random 32-byte hex `.cookie` file in `data_dir` (Unix mode 0600)
-/// atomically via a private temp file + rename so permissions are never wider than 0600.
-pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
+/// Validate a user-supplied static RPC auth token (e.g. from `--rpc-token` or `$SCRUPLE_RPC_TOKEN`).
+///
+/// Requires `32..=512` printable non-whitespace ASCII characters (`0x21..=0x7e`) so weak LAN
+/// secrets are rejected and HTTP header injection (CR/LF/control bytes) is impossible.
+pub fn validate_static_rpc_token(raw: &str) -> Result<String, String> {
+    let token = raw.trim();
+    if token.len() < MIN_STATIC_RPC_TOKEN_LEN {
+        return Err(format!(
+            "static RPC token too short ({} chars; minimum is {MIN_STATIC_RPC_TOKEN_LEN} non-whitespace ASCII characters; tip: generate one with `openssl rand -hex 32`)",
+            token.len()
+        ));
+    }
+    if token.len() > MAX_STATIC_RPC_TOKEN_LEN {
+        return Err(format!(
+            "static RPC token too long ({} chars; maximum is {MAX_STATIC_RPC_TOKEN_LEN})",
+            token.len()
+        ));
+    }
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(
+            "static RPC token must contain only printable non-whitespace ASCII characters"
+                .to_string(),
+        );
+    }
+    Ok(token.to_string())
+}
+
+/// Heuristic to catch mistyped file paths (e.g. `/etc/scruple/missing.token` or `./rpc.token`)
+/// instead of silently treating a missing file path string as a literal RPC secret.
+pub fn looks_like_file_path(raw: &str) -> bool {
+    raw.contains('/') || raw.contains('\\') || raw.starts_with('.') || raw.starts_with('~')
+}
+
+/// Resolve an optional node-side static RPC token from `--rpc-token` (highest priority) or
+/// `$SCRUPLE_RPC_TOKEN` (`env_val`).
+///
+/// Each source may be either a path to an existing file containing the token or a literal token
+/// string. Returns `Ok(Some((validated_token, passed_inline_on_cli)))` when configured, or
+/// `Ok(None)` when neither source is set (falling back to a fresh random `.cookie`).
+pub fn resolve_static_rpc_token(
+    cli_arg: Option<&str>,
+    env_val: Option<&str>,
+) -> Result<Option<(String, bool)>, String> {
+    if let Some(raw) = cli_arg {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("--rpc-token cannot be empty".to_string());
+        }
+        let candidate = Path::new(trimmed);
+        if candidate.is_file() {
+            let content = read_rpc_cookie_file(candidate)?;
+            let tok = validate_static_rpc_token(&content)?;
+            return Ok(Some((tok, false)));
+        }
+        if looks_like_file_path(trimmed) {
+            return Err(format!("RPC token file {} does not exist", trimmed));
+        }
+        let tok = validate_static_rpc_token(trimmed)?;
+        return Ok(Some((tok, true)));
+    }
+
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let candidate = Path::new(trimmed);
+        if candidate.is_file() {
+            let content = read_rpc_cookie_file(candidate)?;
+            let tok = validate_static_rpc_token(&content)?;
+            return Ok(Some((tok, false)));
+        }
+        if looks_like_file_path(trimmed) {
+            return Err(format!(
+                "RPC token file {} (from ${RPC_TOKEN_ENV}) does not exist",
+                trimmed
+            ));
+        }
+        let tok = validate_static_rpc_token(trimmed)?;
+        return Ok(Some((tok, false)));
+    }
+
+    Ok(None)
+}
+
+/// Atomically write an RPC cookie/token to `<data_dir>/.cookie` (Unix mode 0600)
+/// via a private temp file + rename so permissions are never wider than 0600.
+pub fn write_rpc_cookie(data_dir: &Path, cookie: &str) -> std::io::Result<()> {
     fs::create_dir_all(data_dir)?;
-    let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
-    let cookie = hex::encode(bytes);
     let path = data_dir.join(RPC_COOKIE_FILENAME);
 
     let mut suffix = [0u8; 8];
@@ -176,20 +266,33 @@ pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
+    Ok(())
+}
 
+/// Generate a fresh random 32-byte hex `.cookie` file in `data_dir` (Unix mode 0600)
+/// atomically via a private temp file + rename so permissions are never wider than 0600.
+pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let cookie = hex::encode(bytes);
+    write_rpc_cookie(data_dir, &cookie)?;
     Ok(cookie)
 }
 
-/// Read the hex RPC cookie token from `<data_dir>/.cookie`.
-pub fn read_rpc_cookie(data_dir: &Path) -> Result<String, String> {
-    let path = data_dir.join(RPC_COOKIE_FILENAME);
-    let raw = fs::read_to_string(&path)
+/// Read a trimmed non-empty RPC cookie/token from an explicit file path.
+pub fn read_rpc_cookie_file(path: &Path) -> Result<String, String> {
+    let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read RPC cookie {}: {e}", path.display()))?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         return Err(format!("RPC cookie file {} is empty", path.display()));
     }
     Ok(trimmed)
+}
+
+/// Read the hex RPC cookie token from `<data_dir>/.cookie`.
+pub fn read_rpc_cookie(data_dir: &Path) -> Result<String, String> {
+    read_rpc_cookie_file(&data_dir.join(RPC_COOKIE_FILENAME))
 }
 
 /// Constant-time equality check to avoid leaking cookie bytes via timing.
@@ -296,7 +399,19 @@ pub fn start_rpc(
     bind_addr: String,
     data_dir: &Path,
 ) -> std::io::Result<String> {
-    let (_addr, cookie) = start_rpc_with_addr(ctx, &bind_addr, data_dir)?;
+    start_rpc_with_token(ctx, bind_addr, data_dir, None)
+}
+
+/// Start the hardened HTTP JSON-RPC server with either an explicit persistent `static_token`
+/// (validated via [`validate_static_rpc_token`] and mirrored to `<data_dir>/.cookie` mode 0600)
+/// or a freshly generated 32-byte random `.cookie` when `static_token` is `None`.
+pub fn start_rpc_with_token(
+    ctx: Arc<NodeContext>,
+    bind_addr: String,
+    data_dir: &Path,
+    static_token: Option<&str>,
+) -> std::io::Result<String> {
+    let (_addr, cookie) = start_rpc_with_addr_and_token(ctx, &bind_addr, data_dir, static_token)?;
     Ok(cookie)
 }
 
@@ -306,19 +421,44 @@ pub fn start_rpc_with_addr(
     bind_addr: &str,
     data_dir: &Path,
 ) -> std::io::Result<(SocketAddr, String)> {
-    let cookie = generate_rpc_cookie(data_dir)?;
+    start_rpc_with_addr_and_token(ctx, bind_addr, data_dir, None)
+}
+
+/// Start RPC with an optional persistent static token and return `(bound_addr, active_token)`.
+pub fn start_rpc_with_addr_and_token(
+    ctx: Arc<NodeContext>,
+    bind_addr: &str,
+    data_dir: &Path,
+    static_token: Option<&str>,
+) -> std::io::Result<(SocketAddr, String)> {
+    let (cookie, is_static) = match static_token {
+        Some(raw) => {
+            let validated = validate_static_rpc_token(raw)
+                .map_err(|msg| std::io::Error::new(ErrorKind::InvalidInput, msg))?;
+            write_rpc_cookie(data_dir, &validated)?;
+            (validated, true)
+        }
+        None => (generate_rpc_cookie(data_dir)?, false),
+    };
     let listener = TcpListener::bind(bind_addr)?;
     let local_addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     if !local_addr.ip().is_loopback() {
         eprintln!(
-            "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep .cookie secret!"
+            "[rpc] WARNING: RPC server is bound to non-loopback address {local_addr}; keep the RPC token/.cookie secret and firewall this port from untrusted networks!"
         );
     }
-    eprintln!(
-        "[rpc] listening on http://{local_addr} (cookie auth: {})",
-        data_dir.join(RPC_COOKIE_FILENAME).display()
-    );
+    if is_static {
+        eprintln!(
+            "[rpc] listening on http://{local_addr} (static token auth; mirrored to {})",
+            data_dir.join(RPC_COOKIE_FILENAME).display()
+        );
+    } else {
+        eprintln!(
+            "[rpc] listening on http://{local_addr} (cookie auth: {})",
+            data_dir.join(RPC_COOKIE_FILENAME).display()
+        );
+    }
 
     let expected_cookie = Arc::new(cookie.clone());
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -1435,7 +1575,7 @@ fn dispatch_rpc(
                 Ok(v) => v,
                 Err(e) => return err_resp(e),
             };
-            let (block, seed, height) = match ctx
+            let (mut block, seed, height) = match ctx
                 .chain
                 .lock()
                 .unwrap()
@@ -1444,6 +1584,9 @@ fn dispatch_rpc(
                 Ok(v) => v,
                 Err(e) => return err_resp(e.to_string()),
             };
+            // Randomize the 64-bit starting nonce per template so multiple LAN rigs calling
+            // `get_block_template` (even with the same payout address) never duplicate work.
+            block.header.nonce = random_start_nonce();
             let raw = block.to_bytes();
             ok_resp(serde_json::json!({
                 "height": height,
@@ -1841,6 +1984,9 @@ pub fn call_rpc_with_timeout(
 pub struct ContinuousMineConfig {
     pub rpc_addr: String,
     pub cookie: Option<String>,
+    /// Optional path to a `.cookie`/token file that the miner automatically reloads if the node
+    /// restarts and rotates its cookie (returning HTTP 401 `unauthorized`).
+    pub cookie_path: Option<PathBuf>,
     pub reward_address: String,
     pub threads: usize,
     pub full_mem: bool,
@@ -1887,6 +2033,27 @@ pub fn run_continuous_miner(
     run_continuous_miner_with_payout(config, stop, |_height, _used_addr| Ok(None))
 }
 
+fn try_reload_cookie(
+    cookie_path: Option<&Path>,
+    active_cookie: &Mutex<Option<String>>,
+) -> Result<bool, String> {
+    let Some(path) = cookie_path else {
+        return Ok(false);
+    };
+    let fresh = read_rpc_cookie_file(path)?;
+    let mut guard = active_cookie.lock().unwrap();
+    if guard.as_deref() != Some(fresh.as_str()) {
+        *guard = Some(fresh);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn current_cookie(active_cookie: &Mutex<Option<String>>) -> Option<String> {
+    active_cookie.lock().unwrap().clone()
+}
+
 /// Run a continuous local multi-threaded RandomX solo miner with a per-block payout rotation
 /// callback.
 ///
@@ -1924,6 +2091,12 @@ where
     let stats_interval = config.stats_interval.max(Duration::from_secs(1));
 
     let mut current_reward_address = config.reward_address.clone();
+    let initial_cookie = match (&config.cookie, &config.cookie_path) {
+        (Some(c), _) => Some(c.clone()),
+        (None, Some(path)) => Some(read_rpc_cookie_file(path)?),
+        (None, None) => None,
+    };
+    let active_cookie = Arc::new(Mutex::new(initial_cookie));
 
     eprintln!(
         "[miner] starting continuous solo miner -> rpc={} addr={} threads={} mode={mode_label}",
@@ -1979,6 +2152,7 @@ where
     let mut stats = ContinuousMineStats::default();
     let mut last_seed: Option<Hash32> = None;
     let mut fatal_err: Option<String> = None;
+    let mut unauth_retries: u32 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         if let Some(max) = config.max_blocks {
@@ -1987,15 +2161,47 @@ where
             }
         }
 
+        let cookie_now = current_cookie(&active_cookie);
         let tpl = match call_rpc(
             &config.rpc_addr,
             "get_block_template",
             serde_json::json!({ "address": &current_reward_address }),
-            config.cookie.as_deref(),
+            cookie_now.as_deref(),
         ) {
-            Ok(v) => v,
+            Ok(v) => {
+                unauth_retries = 0;
+                v
+            }
             Err(e) => {
-                if e.contains("unauthorized") || e.contains("invalid") || e.contains("missing") {
+                if e.contains("unauthorized") {
+                    if let Some(ref path) = config.cookie_path {
+                        match try_reload_cookie(Some(path.as_path()), &active_cookie) {
+                            Ok(true) => {
+                                eprintln!(
+                                    "[miner] reloaded updated RPC cookie from {}; retrying...",
+                                    path.display()
+                                );
+                                unauth_retries = 0;
+                                continue;
+                            }
+                            Ok(false) | Err(_) => {
+                                unauth_retries += 1;
+                                if unauth_retries <= MAX_COOKIE_RELOAD_RETRIES {
+                                    let wait = poll_interval.min(Duration::from_secs(2));
+                                    eprintln!(
+                                        "[miner] RPC unauthorized (cookie reload {unauth_retries}/{MAX_COOKIE_RELOAD_RETRIES} from {}); retrying...",
+                                        path.display()
+                                    );
+                                    sleep_interruptible(wait, &stop, None);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    fatal_err = Some(format!("get_block_template failed: {e}"));
+                    break;
+                }
+                if e.contains("invalid") || e.contains("missing") {
                     fatal_err = Some(format!("get_block_template failed: {e}"));
                     break;
                 }
@@ -2074,7 +2280,8 @@ where
             let done_w = Arc::clone(&watcher_done);
             let stop_w = Arc::clone(&stop);
             let rpc_w = config.rpc_addr.clone();
-            let cookie_w = config.cookie.clone();
+            let cookie_w = Arc::clone(&active_cookie);
+            let cookie_path_w = config.cookie_path.clone();
             let expected_tip = prev_hash_hex.clone();
             thread::spawn(move || {
                 let template_started = Instant::now();
@@ -2091,27 +2298,48 @@ where
                     }
                     if last_poll.elapsed() >= poll_interval {
                         last_poll = Instant::now();
-                        if let Ok(info_val) =
-                            call_rpc(&rpc_w, "info", serde_json::json!({}), cookie_w.as_deref())
-                        {
-                            if let Some(tip) = info_val.get("tip_hash").and_then(|v| v.as_str()) {
-                                if !expected_tip.is_empty() && tip != expected_tip {
-                                    eprintln!(
-                                        "[miner] tip changed ({}.. -> {}..); refreshing template for height {height}",
-                                        &expected_tip[..expected_tip.len().min(12)],
-                                        &tip[..tip.len().min(12)]
-                                    );
-                                    stale_w.store(true, Ordering::SeqCst);
-                                    cancel_w.store(true, Ordering::SeqCst);
-                                    break;
+                        let cur_tok = current_cookie(&cookie_w);
+                        match call_rpc(&rpc_w, "info", serde_json::json!({}), cur_tok.as_deref()) {
+                            Ok(info_val) => {
+                                if let Some(tip) = info_val.get("tip_hash").and_then(|v| v.as_str())
+                                {
+                                    if !expected_tip.is_empty() && tip != expected_tip {
+                                        eprintln!(
+                                            "[miner] tip changed ({}.. -> {}..); refreshing template for height {height}",
+                                            &expected_tip[..expected_tip.len().min(12)],
+                                            &tip[..tip.len().min(12)]
+                                        );
+                                        stale_w.store(true, Ordering::SeqCst);
+                                        cancel_w.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
                                 }
                             }
+                            Err(e) if e.contains("unauthorized") => {
+                                if let Some(ref p) = cookie_path_w {
+                                    if matches!(
+                                        try_reload_cookie(Some(p.as_path()), &cookie_w),
+                                        Ok(true)
+                                    ) {
+                                        eprintln!(
+                                            "[miner] watcher reloaded updated RPC cookie from {}",
+                                            p.display()
+                                        );
+                                    }
+                                }
+                            }
+                            Err(_) => {}
                         }
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
             })
         };
+
+        // Always draw a fresh random 64-bit starting nonce locally (in addition to
+        // `get_block_template`) so multi-rig LAN mining never duplicates work even against
+        // older nodes that return `nonce: 0`.
+        block.header.nonce = random_start_nonce();
 
         let solved = miner.mine_header(
             seed,
@@ -2128,12 +2356,41 @@ where
             Ok(Some((solved_hdr, pow_hash))) => {
                 block.header = solved_hdr;
                 let block_hash_hex = hex::encode(block.header.block_hash());
-                match call_rpc(
+                let block_hex_payload = hex::encode(block.to_bytes());
+                let submit_cookie = current_cookie(&active_cookie);
+                let submit_res = match call_rpc(
                     &config.rpc_addr,
                     "submit_block",
-                    serde_json::json!({ "block_hex": hex::encode(block.to_bytes()) }),
-                    config.cookie.as_deref(),
+                    serde_json::json!({ "block_hex": &block_hex_payload }),
+                    submit_cookie.as_deref(),
                 ) {
+                    Err(e) if e.contains("unauthorized") && config.cookie_path.is_some() => {
+                        if let Some(ref path) = config.cookie_path {
+                            if matches!(
+                                try_reload_cookie(Some(path.as_path()), &active_cookie),
+                                Ok(true)
+                            ) {
+                                eprintln!(
+                                    "[miner] reloaded updated RPC cookie from {}; retrying submit_block...",
+                                    path.display()
+                                );
+                                let fresh_cookie = current_cookie(&active_cookie);
+                                call_rpc(
+                                    &config.rpc_addr,
+                                    "submit_block",
+                                    serde_json::json!({ "block_hex": &block_hex_payload }),
+                                    fresh_cookie.as_deref(),
+                                )
+                            } else {
+                                Err(e)
+                            }
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    other => other,
+                };
+                match submit_res {
                     Ok(resp) => {
                         stats.blocks_found += 1;
                         blocks_found.store(stats.blocks_found, Ordering::Relaxed);
@@ -2917,6 +3174,7 @@ mod tests {
         let cfg = ContinuousMineConfig {
             rpc_addr: addr_str,
             cookie: Some(cookie),
+            cookie_path: None,
             reward_address: initial_addr,
             threads: 1,
             full_mem: false,
@@ -2949,6 +3207,208 @@ mod tests {
             assert_eq!(paid, rotated_addrs[(h - 1) as usize]);
         }
         drop(c);
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_rpc_token_validation_and_resolution() {
+        assert!(validate_static_rpc_token("short").is_err());
+        assert!(validate_static_rpc_token(&"a".repeat(MIN_STATIC_RPC_TOKEN_LEN - 1)).is_err());
+        assert!(validate_static_rpc_token(&"a".repeat(MAX_STATIC_RPC_TOKEN_LEN + 1)).is_err());
+        assert!(
+            validate_static_rpc_token(&format!("{} {}", "a".repeat(20), "b".repeat(20))).is_err()
+        );
+        assert!(
+            validate_static_rpc_token(&format!("{}\r\nX-Injected: 1", "a".repeat(32))).is_err()
+        );
+
+        let valid = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+        assert_eq!(
+            validate_static_rpc_token(&format!("  {valid}\n")).unwrap(),
+            valid
+        );
+
+        // Neither CLI nor env -> None (use ephemeral random .cookie).
+        assert_eq!(resolve_static_rpc_token(None, None).unwrap(), None);
+        assert_eq!(resolve_static_rpc_token(None, Some("   ")).unwrap(), None);
+
+        // Inline CLI token marks passed_inline = true; env token marks passed_inline = false.
+        let tok_cli = "c".repeat(64);
+        let tok_env = "d".repeat(64);
+        assert_eq!(
+            resolve_static_rpc_token(Some(&tok_cli), Some(&tok_env)).unwrap(),
+            Some((tok_cli.clone(), true))
+        );
+        assert_eq!(
+            resolve_static_rpc_token(None, Some(&tok_env)).unwrap(),
+            Some((tok_env.clone(), false))
+        );
+
+        // Missing file path fails loudly instead of being treated as a literal secret.
+        assert!(resolve_static_rpc_token(Some("./nonexistent-rpc-token-file.txt"), None).is_err());
+        assert!(resolve_static_rpc_token(None, Some("/nonexistent/scruple/rpc.token")).is_err());
+
+        // Existing token file is loaded cleanly and marks passed_inline = false.
+        let dir = temp_dir("static_token_file");
+        let tok_path = dir.join("lan.token");
+        fs::write(&tok_path, format!("{tok_env}\n")).unwrap();
+        assert_eq!(
+            resolve_static_rpc_token(Some(tok_path.to_str().unwrap()), None).unwrap(),
+            Some((tok_env.clone(), false))
+        );
+        assert_eq!(
+            resolve_static_rpc_token(None, Some(tok_path.to_str().unwrap())).unwrap(),
+            Some((tok_env, false))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_rpc_with_static_token_persists_across_restarts_and_writes_0600_cookie() {
+        let dir = temp_dir("static_rpc_persist");
+        let token = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+        // Rejects weak static token before binding.
+        let chain0 = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx0 = NodeContext::new(chain0, "127.0.0.1:0".into(), vec![]);
+        let err =
+            start_rpc_with_addr_and_token(Arc::clone(&ctx0), "127.0.0.1:0", &dir, Some("weak"))
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        ctx0.shutdown();
+
+        // First node start with static token.
+        let chain1 = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx1 = NodeContext::new(chain1, "127.0.0.1:0".into(), vec![]);
+        let (addr1, returned1) =
+            start_rpc_with_addr_and_token(Arc::clone(&ctx1), "127.0.0.1:0", &dir, Some(token))
+                .unwrap();
+        assert_eq!(returned1, token);
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(RPC_COOKIE_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(call_rpc(
+            &addr1.to_string(),
+            "info",
+            serde_json::json!({}),
+            Some(token)
+        )
+        .is_ok());
+        assert!(call_rpc(
+            &addr1.to_string(),
+            "info",
+            serde_json::json!({}),
+            Some(&"0".repeat(64))
+        )
+        .is_err());
+        ctx1.shutdown();
+
+        // Second node start with same static token keeps working with the exact same credential.
+        let chain2 = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx2 = NodeContext::new(chain2, "127.0.0.1:0".into(), vec![]);
+        let (addr2, returned2) =
+            start_rpc_with_addr_and_token(Arc::clone(&ctx2), "127.0.0.1:0", &dir, Some(token))
+                .unwrap();
+        assert_eq!(returned2, token);
+        assert_eq!(read_rpc_cookie(&dir).unwrap(), token);
+        assert!(call_rpc(
+            &addr2.to_string(),
+            "info",
+            serde_json::json!({}),
+            Some(token)
+        )
+        .is_ok());
+        ctx2.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn get_block_template_randomizes_starting_nonce() {
+        let dir = temp_dir("gbt_random_nonce");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, cookie) = start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+        let payout = format_address(crate::params::ADDR_VERSION_SQISIGN_L1, &[0x42; 32]);
+
+        let mut nonces = HashSet::new();
+        for _ in 0..8 {
+            let tpl = call_rpc(
+                &addr_str,
+                "get_block_template",
+                serde_json::json!({ "address": &payout }),
+                Some(&cookie),
+            )
+            .unwrap();
+            let raw = hex::decode(tpl["block_hex"].as_str().unwrap()).unwrap();
+            let block = Block::from_bytes(&raw).unwrap();
+            nonces.insert(block.header.nonce);
+        }
+        assert!(
+            nonces.len() >= 7,
+            "expected distinct random 64-bit starting nonces across templates, got {nonces:?}"
+        );
+
+        ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn continuous_miner_reloads_rotated_cookie_file_and_fails_fast_without_path() {
+        let dir = temp_dir("miner_cookie_reload");
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+        let (addr, fresh_cookie) =
+            start_rpc_with_addr(Arc::clone(&ctx), "127.0.0.1:0", &dir).unwrap();
+        let addr_str = addr.to_string();
+        let payout = format_address(crate::params::ADDR_VERSION_SQISIGN_L1, &[0x55; 32]);
+        let stale_cookie = "0".repeat(64);
+        assert_ne!(stale_cookie, fresh_cookie);
+
+        // Without cookie_path: stale cookie fails immediately with unauthorized.
+        let cfg_no_path = ContinuousMineConfig {
+            rpc_addr: addr_str.clone(),
+            cookie: Some(stale_cookie.clone()),
+            cookie_path: None,
+            reward_address: payout.clone(),
+            threads: 1,
+            full_mem: false,
+            max_blocks: Some(1),
+            poll_interval: Duration::from_millis(200),
+            stats_interval: Duration::from_secs(60),
+        };
+        let err = run_continuous_miner(&cfg_no_path, Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(
+            err.contains("unauthorized"),
+            "expected unauthorized error, got: {err}"
+        );
+
+        // With cookie_path pointing to the updated `.cookie`: miner reloads automatically and mines 1 block!
+        let cfg_reload = ContinuousMineConfig {
+            rpc_addr: addr_str,
+            cookie: Some(stale_cookie),
+            cookie_path: Some(dir.join(RPC_COOKIE_FILENAME)),
+            reward_address: payout,
+            threads: 1,
+            full_mem: false,
+            max_blocks: Some(1),
+            poll_interval: Duration::from_millis(200),
+            stats_interval: Duration::from_secs(60),
+        };
+        let stats = run_continuous_miner(&cfg_reload, Arc::new(AtomicBool::new(false)))
+            .expect("miner should reload rotated .cookie and mine 1 block");
+        assert_eq!(stats.blocks_found, 1);
 
         ctx.shutdown();
         let _ = fs::remove_dir_all(&dir);
