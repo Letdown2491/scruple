@@ -269,6 +269,44 @@ pub fn hash_meets_target(hash: &Hash32, target_bits: u32) -> Result<bool, PowErr
     Ok(val <= target)
 }
 
+/// Convert an integer "1-in-N" pool share difficulty into a 256-bit PoW target (`floor(U256::MAX / difficulty)`).
+pub fn difficulty_to_target(difficulty: u64) -> U256 {
+    if difficulty <= 1 {
+        U256::MAX
+    } else {
+        U256::MAX.div_u64(difficulty)
+    }
+}
+
+/// Return the effective share target for pool mining: never harder than the network block target,
+/// so a valid mainnet/testnet/devnet block hash is always accepted as a share.
+pub fn effective_share_target(
+    share_difficulty: u64,
+    network_target_bits: u32,
+) -> Result<U256, PowError> {
+    let net_target = bits_to_target(network_target_bits)?;
+    Ok(difficulty_to_target(share_difficulty.max(1)).max(net_target))
+}
+
+/// Approximate 1-in-N difficulty achieved by `hash` (first 64 big-endian bits of hash digest).
+pub fn hash_difficulty_approx(hash: &Hash32) -> u64 {
+    let hi = u64::from_be_bytes([
+        hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+    ]);
+    if hi == 0 {
+        u64::MAX
+    } else {
+        (((1u128 << 64) / (hi as u128)).min(u64::MAX as u128)) as u64
+    }
+}
+
+/// A nonce/hash hit discovered while mining a disjoint pool nonce range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolShareHit {
+    pub nonce: u64,
+    pub hash: Hash32,
+}
+
 /// Compute the RandomX seed key height for a given block height.
 /// Rotates every `RANDOMX_EPOCH_LENGTH` blocks with a `RANDOMX_EPOCH_LAG`-block delay.
 pub fn randomx_seed_height(height: u64) -> Option<u64> {
@@ -826,6 +864,242 @@ impl RandomXMiner {
         }
         let result = winner.lock().unwrap().take();
         Ok(result)
+    }
+
+    /// Mine `template_header` continuously across `threads` CPU workers restricted to the disjoint
+    /// nonce interval `[nonce_start, nonce_end]`.
+    ///
+    /// Unlike solo [`Self::mine_header`], discovering a hash meeting `share_target` sends a
+    /// [`PoolShareHit`] on `share_tx` and continues scanning remaining nonces until `cancel` is set
+    /// (new job arrived / stop requested) or the assigned nonce slice is exhausted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mine_pool_range(
+        &mut self,
+        seed: Hash32,
+        template_header: BlockHeader,
+        nonce_start: u64,
+        nonce_end: u64,
+        share_target: U256,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+        hash_counter: Arc<AtomicU64>,
+        best_diff: Option<Arc<AtomicU64>>,
+        share_tx: std::sync::mpsc::Sender<PoolShareHit>,
+    ) -> Result<(), PowError> {
+        let _ = self.mine_pool_range_with_sink(
+            seed,
+            template_header,
+            nonce_start,
+            nonce_end,
+            share_target,
+            0,
+            threads,
+            cancel,
+            hash_counter,
+            best_diff,
+            None,
+            move |hit| {
+                let _ = share_tx.send(hit);
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Variant of [`Self::mine_pool_range`] that polls `live_share_diff` on every hash iteration
+    /// so pool VarDiff changes take effect immediately without canceling or restarting workers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mine_pool_range_dynamic(
+        &mut self,
+        seed: Hash32,
+        template_header: BlockHeader,
+        nonce_start: u64,
+        nonce_end: u64,
+        share_target: U256,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+        hash_counter: Arc<AtomicU64>,
+        best_diff: Option<Arc<AtomicU64>>,
+        live_share_diff: Option<Arc<AtomicU64>>,
+        share_tx: std::sync::mpsc::Sender<PoolShareHit>,
+    ) -> Result<(), PowError> {
+        let initial_diff = live_share_diff
+            .as_ref()
+            .map(|d| d.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let _ = self.mine_pool_range_with_sink(
+            seed,
+            template_header,
+            nonce_start,
+            nonce_end,
+            share_target,
+            initial_diff,
+            threads,
+            cancel,
+            hash_counter,
+            best_diff,
+            live_share_diff,
+            move |hit| {
+                let _ = share_tx.send(hit);
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Internal callback-based pool range scanner used by the pool client so qualified shares and
+    /// full block solutions can be routed without spawning per-job forwarding threads.
+    ///
+    /// Returns `Ok(true)` if the entire `[nonce_start, nonce_end]` range was exhausted without
+    /// cancellation, or `Ok(false)` if cancelled or empty.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mine_pool_range_with_sink<F>(
+        &mut self,
+        seed: Hash32,
+        template_header: BlockHeader,
+        nonce_start: u64,
+        nonce_end: u64,
+        initial_share_target: U256,
+        initial_share_diff: u64,
+        threads: usize,
+        cancel: Arc<AtomicBool>,
+        hash_counter: Arc<AtomicU64>,
+        best_diff: Option<Arc<AtomicU64>>,
+        live_share_diff: Option<Arc<AtomicU64>>,
+        on_hit: F,
+    ) -> Result<bool, PowError>
+    where
+        F: Fn(PoolShareHit) + Send + Sync + 'static,
+    {
+        bits_to_target(template_header.target_bits)?;
+        if cancel.load(Ordering::Acquire) || nonce_start > nonce_end {
+            return Ok(false);
+        }
+
+        self.ensure_seed(seed)?;
+        let worker_count = threads.max(1);
+        let first_err: Arc<Mutex<Option<PowError>>> = Arc::new(Mutex::new(None));
+        let on_hit = Arc::new(on_hit);
+
+        let mode = self.mode;
+        // Keep `self.flags` without `FLAG_LARGE_PAGES` for worker VMs (see `create_worker_vm`).
+        let flags = self.flags;
+        let shared_cache = self.alloc.cache.clone();
+        let shared_dataset = self.alloc.dataset.clone();
+
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker_idx in 0..worker_count {
+            let cancel_w = Arc::clone(&cancel);
+            let counter_w = Arc::clone(&hash_counter);
+            let best_w = best_diff.clone();
+            let live_diff_w = live_share_diff.clone();
+            let err_w = Arc::clone(&first_err);
+            let hit_cb = Arc::clone(&on_hit);
+            let cache_w = shared_cache.clone();
+            let dataset_w = shared_dataset.clone();
+            let Some(worker_start) = nonce_start.checked_add(worker_idx as u64) else {
+                continue;
+            };
+            if worker_start > nonce_end {
+                continue;
+            }
+            let mut hdr = template_header.clone();
+            hdr.nonce = worker_start;
+            let step = worker_count as u64;
+
+            handles.push(thread::spawn(move || {
+                let vm_res = match mode {
+                    RandomXMode::Light => {
+                        let c = cache_w.expect("shared cache present");
+                        RandomXVM::new(flags, Some(c.0), None)
+                    }
+                    RandomXMode::FullMemory => {
+                        let d = dataset_w.expect("shared dataset present");
+                        RandomXVM::new(flags | RandomXFlag::FLAG_FULL_MEM, None, Some(d.0))
+                    }
+                };
+                let vm = match vm_res {
+                    Ok(vm) => vm,
+                    Err(e) => {
+                        let mut slot = err_w.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(PowError::RandomX(e.to_string()));
+                        }
+                        return;
+                    }
+                };
+
+                let mut hdr_bytes = hdr.to_bytes();
+                let mut active_share_target = initial_share_target;
+                let mut cached_diff: u64 = initial_share_diff;
+                let mut local_best: u64 = best_w
+                    .as_ref()
+                    .map(|b| b.load(Ordering::Relaxed))
+                    .unwrap_or(0);
+
+                while !cancel_w.load(Ordering::Acquire) {
+                    if let Some(ref d_atom) = live_diff_w {
+                        let d = d_atom.load(Ordering::Relaxed);
+                        if d > 0 && d != cached_diff {
+                            cached_diff = d;
+                            if let Ok(t) = effective_share_target(d, hdr.target_bits) {
+                                active_share_target = t;
+                            }
+                        }
+                    }
+                    hdr_bytes[BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN]
+                        .copy_from_slice(&hdr.nonce.to_le_bytes());
+                    let out = match vm.calculate_hash(&hdr_bytes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let mut slot = err_w.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(PowError::RandomX(e.to_string()));
+                            }
+                            break;
+                        }
+                    };
+                    let hash: Hash32 = match out.try_into() {
+                        Ok(h) => h,
+                        Err(_) => {
+                            let mut slot = err_w.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(PowError::RandomX("unexpected hash length".into()));
+                            }
+                            break;
+                        }
+                    };
+                    counter_w.fetch_add(1, Ordering::Relaxed);
+
+                    if let Some(ref bd) = best_w {
+                        let d = hash_difficulty_approx(&hash);
+                        if d > local_best {
+                            local_best = d;
+                            bd.fetch_max(d, Ordering::Relaxed);
+                        }
+                    }
+
+                    if U256::from_be_bytes(&hash) <= active_share_target {
+                        hit_cb(PoolShareHit {
+                            nonce: hdr.nonce,
+                            hash,
+                        });
+                    }
+
+                    match hdr.nonce.checked_add(step) {
+                        Some(next) if next <= nonce_end => hdr.nonce = next,
+                        _ => break,
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+
+        if let Some(err) = first_err.lock().unwrap().take() {
+            return Err(err);
+        }
+        Ok(!cancel.load(Ordering::Acquire))
     }
 }
 

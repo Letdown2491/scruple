@@ -34,10 +34,11 @@ use eframe::egui::{self, Margin, Ui};
 use zeroize::{Zeroize, Zeroizing};
 
 use scruple::chain::{ChainConfig, ChainState};
-use scruple::crypto::Hash32;
+use scruple::crypto::{format_address_bech32m, Hash32};
 use scruple::p2p::{start_p2p, NodeContext, NodeContextConfig, PEERS_FILENAME};
 use scruple::params::{
-    Network, NetworkParams, DUST_FLOOR, GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
+    Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, GRAINS_PER_SCRUPLE,
+    MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{start_rpc, RPC_COOKIE_FILENAME};
@@ -45,7 +46,10 @@ use scruple::types::{OutPoint, Utxo};
 use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 
 use byoe::ByoeWizardState;
-use miner::{spawn_continuous_miner, spawn_single_block_miner, MinerControl};
+use miner::{
+    load_saved_pools, save_pools_atomic, spawn_continuous_miner, spawn_gui_pool_miner,
+    spawn_single_block_miner, MinerControl, SavedPoolEntry,
+};
 use multisig::MultisigState;
 use power::ActivityGuard;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
@@ -203,18 +207,23 @@ pub(crate) fn outpoint_key(op: &OutPoint) -> String {
 }
 
 pub(crate) fn short(s: &str, keep: usize) -> String {
-    if s.len() <= keep * 2 + 1 {
+    let char_count = s.chars().count();
+    if char_count <= keep.saturating_mul(2).saturating_add(1) {
         s.to_string()
     } else {
-        format!("{}…{}", &s[..keep], &s[s.len() - keep..])
+        let prefix: String = s.chars().take(keep).collect();
+        let suffix: String = s.chars().skip(char_count - keep).collect();
+        format!("{prefix}…{suffix}")
     }
 }
 
 #[allow(dead_code)]
 pub(crate) fn short_path(p: &Path) -> String {
     let s = p.display().to_string();
-    if s.len() > 42 {
-        format!("…{}", &s[s.len() - 41..])
+    let count = s.chars().count();
+    if count > 42 {
+        let tail: String = s.chars().skip(count - 41).collect();
+        format!("…{tail}")
     } else {
         s
     }
@@ -508,13 +517,21 @@ pub(crate) struct ScrupleApp {
     pub(crate) view: WalletViewState,
     pub(crate) last_reconciled_height: u64,
 
-    // Embedded RandomX solo miner
+    // Embedded RandomX solo & pool miner
     pub(crate) miner: Arc<MinerControl>,
     pub(crate) miner_handle: Option<JoinHandle<()>>,
     pub(crate) single_handle: Option<JoinHandle<()>>,
     pub(crate) max_threads: usize,
     pub(crate) miner_threads: usize,
     pub(crate) miner_full_mem: bool,
+    pub(crate) miner_pool_mode: bool,
+    pub(crate) saved_pools: Vec<SavedPoolEntry>,
+    pub(crate) selected_pool_idx: usize,
+    pub(crate) adding_pool: bool,
+    pub(crate) new_pool_name: String,
+    pub(crate) new_pool_url: String,
+    pub(crate) new_pool_worker: String,
+    pub(crate) new_pool_addr: String,
     pub(crate) hashrate_history: VecDeque<u64>,
     last_hashrate_sample: Instant,
 
@@ -581,6 +598,8 @@ impl ScrupleApp {
             error: None,
         });
 
+        let saved_pools = load_saved_pools(&data_dir);
+
         Self {
             ctx,
             network,
@@ -605,6 +624,14 @@ impl ScrupleApp {
             max_threads,
             miner_threads: default_threads,
             miner_full_mem: false,
+            miner_pool_mode: !saved_pools.is_empty(),
+            saved_pools,
+            selected_pool_idx: 0,
+            adding_pool: false,
+            new_pool_name: String::new(),
+            new_pool_url: String::new(),
+            new_pool_worker: "desktop".into(),
+            new_pool_addr: String::new(),
             hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
             last_hashrate_sample: Instant::now(),
             multisig: MultisigState::default(),
@@ -701,9 +728,14 @@ impl ScrupleApp {
     }
 
     pub(crate) fn stop_background_miner(&mut self) {
+        let was_pool = self.miner.pool_active.load(Ordering::Relaxed);
         self.miner.running.store(false, Ordering::SeqCst);
         self.miner.single_cancel.store(true, Ordering::SeqCst);
-        self.set_ok("Stopping RandomX CPU solo miner…");
+        self.set_ok(if was_pool {
+            "Stopping RandomX CPU pool miner…"
+        } else {
+            "Stopping RandomX CPU solo miner…"
+        });
     }
 
     fn zeroize_all_secrets(&mut self) {
@@ -1026,6 +1058,149 @@ impl ScrupleApp {
         self.set_ok(format!(
             "Mining 1 RandomX block ({threads} threads, {}; payout rotates on accept)…",
             if full_mem { "Full-Memory" } else { "Light" }
+        ));
+    }
+
+    pub(crate) fn add_saved_pool(&mut self) {
+        let name = self.new_pool_name.trim().to_string();
+        let url = match scruple::pool::validate_pool_url(&self.new_pool_url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.set_err(e);
+                return;
+            }
+        };
+        let label = if name.is_empty() {
+            "Custom Pool".to_string()
+        } else {
+            name
+        };
+        let worker = {
+            let t = self.new_pool_worker.trim();
+            if t.is_empty() {
+                "desktop".to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let custom_addr = self.new_pool_addr.trim().to_string();
+        if !custom_addr.is_empty() {
+            if let Err(e) = scruple::crypto::parse_address_for_network(&custom_addr, self.network) {
+                self.set_err(format!(
+                    "Invalid payout address for {:?}: {e}",
+                    self.network
+                ));
+                return;
+            }
+        }
+        self.saved_pools.push(SavedPoolEntry {
+            name: label.clone(),
+            url,
+            worker,
+            custom_address: custom_addr,
+        });
+        self.selected_pool_idx = self.saved_pools.len() - 1;
+        if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
+            self.set_err(e);
+            return;
+        }
+        self.adding_pool = false;
+        self.new_pool_name.clear();
+        self.new_pool_url.clear();
+        self.new_pool_addr.clear();
+        self.set_ok(format!("Saved pool profile `{label}`."));
+    }
+
+    pub(crate) fn remove_selected_pool(&mut self) {
+        if self.selected_pool_idx < self.saved_pools.len() {
+            let removed = self.saved_pools.remove(self.selected_pool_idx);
+            if self.selected_pool_idx >= self.saved_pools.len() && !self.saved_pools.is_empty() {
+                self.selected_pool_idx = self.saved_pools.len() - 1;
+            } else if self.saved_pools.is_empty() {
+                self.selected_pool_idx = 0;
+            }
+            if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
+                self.set_err(e);
+                return;
+            }
+            self.set_ok(format!("Removed pool profile `{}`.", removed.name));
+        }
+    }
+
+    pub(crate) fn start_pool_miner(&mut self) {
+        if self.miner.single_running.load(Ordering::SeqCst) {
+            self.set_err("A single-block mine is currently running.");
+            return;
+        }
+        let Some(entry) = self.saved_pools.get(self.selected_pool_idx).cloned() else {
+            self.set_err("Add or select a mining pool before starting Pool Mining.");
+            return;
+        };
+        let reward_address = if !entry.custom_address.trim().is_empty() {
+            entry.custom_address.trim().to_string()
+        } else {
+            let net = self.network;
+            let found_addr = {
+                let guard = self.active_wallet.lock().unwrap();
+                guard.as_ref().and_then(|aw| {
+                    let k = aw
+                        .wallet
+                        .keys
+                        .iter()
+                        .find(|k| !k.is_change())
+                        .or_else(|| aw.wallet.keys.first())?;
+                    k.addr_hash()
+                        .ok()
+                        .map(|h| format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &h))
+                })
+            };
+            match found_addr {
+                Some(addr) => addr,
+                None => {
+                    self.set_err(
+                        "Open a wallet or set a custom payout address on the pool profile.",
+                    );
+                    return;
+                }
+            }
+        };
+        if let Err(e) = scruple::crypto::parse_address_for_network(&reward_address, self.network) {
+            self.set_err(format!(
+                "Invalid payout address for {:?}: {e}",
+                self.network
+            ));
+            return;
+        }
+        if self.miner.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(h) = self.miner_handle.take() {
+            let _ = h.join();
+        }
+        let threads = self.miner_threads.clamp(1, self.max_threads);
+        let full_mem = self.miner_full_mem;
+        let worker = if entry.worker.trim().is_empty() {
+            "desktop".to_string()
+        } else {
+            entry.worker.trim().to_string()
+        };
+        self.miner_handle = Some(spawn_gui_pool_miner(
+            entry.url.clone(),
+            reward_address,
+            worker,
+            self.network,
+            Arc::clone(&self.miner),
+            threads,
+            full_mem,
+        ));
+        let mode_label = if full_mem {
+            "Full-Memory 2 GB"
+        } else {
+            "Light 256 MB"
+        };
+        self.set_ok(format!(
+            "Pool miner started -> {} ({threads} threads, {mode_label}).",
+            entry.name
         ));
     }
 
@@ -1901,6 +2076,7 @@ mod tests {
     #[test]
     fn gui_parse_scruples_and_launch_guards() {
         assert_eq!(parse_scruples("0.1").unwrap(), 10_000_000);
+        assert_eq!(short("wss://pöol.example/åäö/path", 6), "wss://…ö/path");
         assert_eq!(parse_scruples("0.00000001").unwrap(), 1);
         assert_eq!(parse_scruples("℈0.00005").unwrap(), DUST_FLOOR);
         assert_eq!(parse_scruples("℈ 0.00005").unwrap(), DUST_FLOOR);
