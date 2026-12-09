@@ -16,6 +16,7 @@ use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
     GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
+use scruple::pool::{run_pool_miner, validate_pool_url, PoolMineConfig};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
     call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner_with_payout, start_rpc,
@@ -184,14 +185,20 @@ enum Commands {
         #[arg(long)]
         passphrase: Option<String>,
         /// Explicit reward address (Bech32m xsl1.../txsl1.../dxsl1... or legacy xsl1:/xsl2:) (overrides --wallet)
-        #[arg(long)]
+        #[arg(long, visible_alias = "address")]
         to: Option<String>,
         /// Number of blocks to mine (defaults to 1 in RPC mode; unlimited in --continuous mode unless set)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "pool")]
         blocks: Option<u64>,
         /// Run a continuous local multi-threaded RandomX solo miner (get_block_template + submit_block RPC, 2s tip watcher, Ctrl-C clean shutdown)
         #[arg(long, default_value_t = false)]
         continuous: bool,
+        /// Connect to an external `scruple-pool-v1` mining pool WebSocket URL (`ws://` or `wss://`) instead of local node RPC
+        #[arg(long)]
+        pool: Option<String>,
+        /// Worker name reported to the mining pool when `--pool` is enabled
+        #[arg(long, default_value = "default")]
+        worker: String,
         /// Number of CPU worker threads for RandomX mining
         #[arg(long, default_value_t = 1)]
         threads: usize,
@@ -2035,9 +2042,98 @@ fn run() -> Result<(), String> {
             to,
             blocks,
             continuous,
+            pool,
+            worker,
             threads,
             full_mem,
         } => {
+            if let Some(pool_url) = pool {
+                if rpc.is_some() || cookie.is_some() {
+                    eprintln!(
+                        "[warn] --rpc and --cookie are ignored in --pool mode (pool supplies block templates over WebSocket)"
+                    );
+                }
+                let pool_url = validate_pool_url(&pool_url)?;
+                let net = network.unwrap_or(Network::Mainnet);
+                let reward_address = if let Some(addr) = to {
+                    parse_recipient_checked(&addr, Some(net))?;
+                    addr
+                } else {
+                    let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
+                    let wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
+                    let addr = if !path.exists() {
+                        let save_pass = new_wallet_passphrase(passphrase, false)?;
+                        let (w, mnemonic) = Wallet::create_new();
+                        let mnemonic = Zeroizing::new(mnemonic);
+                        let hash = w
+                            .keys
+                            .first()
+                            .ok_or("empty wallet")?
+                            .addr_hash()
+                            .map_err(|e| e.to_string())?;
+                        let addr = format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &hash);
+                        w.save_with_passphrase(&path, pass_str(&save_pass))
+                            .map_err(|e| e.to_string())?;
+                        if save_pass.is_none() {
+                            eprintln!(
+                                "[warn] auto-created UNENCRYPTED mining wallet at {} (mode 0600); for encrypted storage create one first with `scruple wallet new --wallet {} --encrypt` or set ${PASSPHRASE_ENV}",
+                                path.display(),
+                                path.display()
+                            );
+                        }
+                        println!("Created new HD mining wallet in {}:", path.display());
+                        print_mnemonic_backup(&mnemonic);
+                        addr
+                    } else {
+                        let (w, _, _) = load_existing_wallet(&path, passphrase)?;
+                        let k = w
+                            .keys
+                            .iter()
+                            .find(|k| !k.is_change())
+                            .or_else(|| w.keys.first())
+                            .ok_or("wallet has no addresses")?;
+                        let hash = k.addr_hash().map_err(|e| e.to_string())?;
+                        format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &hash)
+                    };
+                    drop(wallet_lock);
+                    addr
+                };
+                println!("Pool mining -> {pool_url} (payout: {reward_address}, worker: {worker})");
+                signals::install_stop_handlers();
+                let stop = Arc::new(AtomicBool::new(false));
+                let bridge_done = Arc::new(AtomicBool::new(false));
+                let stop_bridge = {
+                    let stop_b = Arc::clone(&stop);
+                    let done_b = Arc::clone(&bridge_done);
+                    thread::spawn(move || {
+                        while !done_b.load(Ordering::Relaxed) {
+                            if signals::stop_requested() {
+                                stop_b.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    })
+                };
+                let cfg =
+                    PoolMineConfig::new(pool_url, reward_address, worker, threads.max(1), full_mem)
+                        .with_network(net);
+                let res = run_pool_miner(&cfg, stop);
+                bridge_done.store(true, Ordering::SeqCst);
+                let _ = stop_bridge.join();
+                let stats = res?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total_hashes": stats.total_hashes,
+                        "accepted_shares": stats.accepted_shares,
+                        "rejected_shares": stats.rejected_shares,
+                        "blocks_found": stats.blocks_found,
+                    }))
+                    .unwrap()
+                );
+                return Ok(());
+            }
             let rpc = resolve_client_rpc_addr(rpc, network);
             struct ActiveMiningWallet {
                 path: PathBuf,
@@ -2851,6 +2947,44 @@ mod tests {
             }
             _ => panic!("expected Mine"),
         }
+
+        let cli_pool = Cli::try_parse_from([
+            "scruple",
+            "mine",
+            "--pool",
+            "wss://pool.example.com/ws",
+            "--address",
+            "xsl1testaddr",
+            "--worker",
+            "office-rig",
+            "--threads",
+            "8",
+        ])
+        .unwrap();
+        match cli_pool.command {
+            Commands::Mine {
+                pool,
+                to,
+                worker,
+                threads,
+                ..
+            } => {
+                assert_eq!(pool.as_deref(), Some("wss://pool.example.com/ws"));
+                assert_eq!(to.as_deref(), Some("xsl1testaddr"));
+                assert_eq!(worker, "office-rig");
+                assert_eq!(threads, 8);
+            }
+            _ => panic!("expected Mine"),
+        }
+        assert!(Cli::try_parse_from([
+            "scruple",
+            "mine",
+            "--pool",
+            "wss://pool.example.com/ws",
+            "--blocks",
+            "5",
+        ])
+        .is_err());
 
         assert!(Cli::try_parse_from(["scruple", "node", "--nostr-anchor", "00"]).is_err());
         assert!(Cli::try_parse_from(["scruple", "node", "--genesis-time", "1800000000"]).is_err());

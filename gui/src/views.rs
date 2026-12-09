@@ -858,37 +858,81 @@ impl ScrupleApp {
                     });
                 }
 
-                // 2. SOLO MINER STUDIO CARD
+                // 2. SOLO & POOL MINER STUDIO CARD
                 card(ui, p, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                    let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
+                    let display_pool_mode = if is_mining {
+                        pool_active
+                    } else if is_single {
+                        false
+                    } else {
+                        self.miner_pool_mode
+                    };
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                         let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         paint_icon(
                             ui.painter(),
                             ic_r,
                             Icon::Cpu,
-                            if is_mining || is_single { p.success } else { p.accent },
+                            if is_mining || is_single {
+                                p.success
+                            } else {
+                                p.accent
+                            },
                         );
                         ui.label(
-                            RichText::new("RandomX CPU Solo Miner")
-                                .font(FontId::new(15.0, font_bold()))
-                                .color(p.text_primary),
+                            RichText::new(if display_pool_mode {
+                                "RandomX CPU Pool Miner"
+                            } else {
+                                "RandomX CPU Solo Miner"
+                            })
+                            .font(FontId::new(15.0, font_bold()))
+                            .color(p.text_primary),
                         );
-                        pill_badge(ui, p, "Rotating Payout", p.accent);
+                        pill_badge(
+                            ui,
+                            p,
+                            if display_pool_mode {
+                                scruple::pool::PROTOCOL_VERSION
+                            } else {
+                                "Rotating Payout"
+                            },
+                            p.accent,
+                        );
+
+                        ui.add_enabled_ui(!is_mining && !is_single, |ui| {
+                            let mut pm = self.miner_pool_mode;
+                            if segmented_control(
+                                ui,
+                                p,
+                                &mut pm,
+                                &[(false, "Solo Node"), (true, "Pool Mining")],
+                            ) {
+                                self.miner_pool_mode = pm;
+                            }
+                        });
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            pill_badge(
-                                ui,
-                                p,
-                                &format!("Found: {found}"),
-                                if found > 0 { p.success } else { p.text_muted },
-                            );
+                            if !display_pool_mode {
+                                pill_badge(
+                                    ui,
+                                    p,
+                                    &format!("Found: {found}"),
+                                    if found > 0 { p.success } else { p.text_muted },
+                                );
+                            }
                             status_pill(
                                 ui,
                                 p,
                                 &format!("{hps} H/s"),
-                                if is_mining || is_single { p.success } else { p.text_muted },
+                                if is_mining || is_single {
+                                    p.success
+                                } else {
+                                    p.text_muted
+                                },
                                 is_mining || is_single,
                             );
                         });
@@ -902,11 +946,152 @@ impl ScrupleApp {
                         ui,
                         p,
                         &samples,
-                        if is_mining || is_single { p.success } else { p.accent },
+                        if is_mining || is_single {
+                            p.success
+                        } else {
+                            p.accent
+                        },
                         66.0,
                     );
 
                     ui.add_space(12.0);
+
+                    if display_pool_mode {
+                        inset_well(ui, p, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                ui.label(
+                                    RichText::new("POOL")
+                                        .font(FontId::new(10.5, font_semibold()))
+                                        .color(p.text_muted),
+                                );
+                                ui.add_enabled_ui(!is_mining && !is_single, |ui| {
+                                    let selected_label = self
+                                        .saved_pools
+                                        .get(self.selected_pool_idx)
+                                        .map(|e| format!("{} ({})", e.name, short(&e.url, 16)))
+                                        .unwrap_or_else(|| "No pools saved yet".to_string());
+                                    egui::ComboBox::from_id_salt("pool_selector_combo")
+                                        .selected_text(selected_label)
+                                        .width(240.0)
+                                        .show_ui(ui, |ui| {
+                                            for (idx, entry) in self.saved_pools.iter().enumerate() {
+                                                let lbl = format!(
+                                                    "{} — {}",
+                                                    entry.name,
+                                                    short(&entry.url, 18)
+                                                );
+                                                ui.selectable_value(
+                                                    &mut self.selected_pool_idx,
+                                                    idx,
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                    if small_pill_button(
+                                        ui,
+                                        p,
+                                        if self.adding_pool {
+                                            "Cancel"
+                                        } else {
+                                            "+ Add Pool"
+                                        },
+                                        None,
+                                        Some(p.accent),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.adding_pool = !self.adding_pool;
+                                    }
+                                    if !self.saved_pools.is_empty()
+                                        && small_pill_button(
+                                            ui,
+                                            p,
+                                            "Remove",
+                                            Some(Icon::Close),
+                                            Some(p.danger),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.remove_selected_pool();
+                                    }
+                                });
+                            });
+
+                            if (self.adding_pool || self.saved_pools.is_empty())
+                                && !is_mining
+                                && !is_single
+                            {
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.new_pool_name)
+                                            .desired_width(130.0)
+                                            .hint_text("Pool label"),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.new_pool_url)
+                                            .desired_width(250.0)
+                                            .font(FontId::new(12.0, FontFamily::Monospace))
+                                            .hint_text("wss://pool.example/ws"),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.new_pool_worker)
+                                            .desired_width(95.0)
+                                            .hint_text("worker"),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.new_pool_addr)
+                                            .desired_width(180.0)
+                                            .font(FontId::new(11.5, FontFamily::Monospace))
+                                            .hint_text("Payout xsl1... (optional = wallet)"),
+                                    );
+                                    if action_button(
+                                        ui,
+                                        p,
+                                        "Save Pool",
+                                        Some(Icon::Check),
+                                        ButtonTone::Primary,
+                                        !self.new_pool_url.trim().is_empty(),
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.add_saved_pool();
+                                    }
+                                });
+                            } else if let Some(entry) =
+                                self.saved_pools.get(self.selected_pool_idx)
+                            {
+                                ui.add_space(4.0);
+                                let addr_note = if entry.custom_address.trim().is_empty() {
+                                    "wallet default Bech32m receive address".to_string()
+                                } else {
+                                    short(entry.custom_address.trim(), 14)
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · worker `{}` · payout to {addr_note}",
+                                        entry.url, entry.worker
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(p.text_muted),
+                                );
+                                if scruple::pool::is_unencrypted_remote_pool_url(&entry.url) {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Warning: unencrypted ws:// to a remote host — templates and payout addresses can be MITM'd; prefer wss://.",
+                                        )
+                                        .font(FontId::new(11.5, FontFamily::Proportional))
+                                        .color(p.warning),
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
 
                     // Controls row 1: Threads + Memory mode
                     ui.horizontal_wrapped(|ui| {
@@ -943,62 +1128,96 @@ impl ScrupleApp {
                     ui.add_space(10.0);
 
                     // Controls row 2: Action buttons
+                    let selected_pool_ref = self.saved_pools.get(self.selected_pool_idx);
+                    let has_selected_pool = selected_pool_ref.is_some();
+                    let can_start_pool = selected_pool_ref
+                        .is_some_and(|e| wallet_open || !e.custom_address.trim().is_empty());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                        if is_mining {
-                            if action_button(
+                        if display_pool_mode {
+                            if is_mining {
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Stop Pool Mining",
+                                    Some(Icon::Close),
+                                    ButtonTone::Danger,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.stop_background_miner();
+                                }
+                            } else if action_button(
                                 ui,
                                 p,
-                                "Stop Mining",
-                                Some(Icon::Close),
-                                ButtonTone::Danger,
-                                true,
+                                "Start Pool Mining",
+                                Some(Icon::Cpu),
+                                ButtonTone::Primary,
+                                can_start_pool && !is_single,
                                 false,
                             )
                             .clicked()
                             {
-                                self.stop_background_miner();
+                                self.start_pool_miner();
                             }
-                        } else if action_button(
-                            ui,
-                            p,
-                            "Start Solo Mining",
-                            Some(Icon::Cpu),
-                            ButtonTone::Primary,
-                            wallet_open && !is_single,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.start_background_miner(&snap.used_addr_hashes);
-                        }
+                        } else {
+                            if is_mining {
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Stop Mining",
+                                    Some(Icon::Close),
+                                    ButtonTone::Danger,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.stop_background_miner();
+                                }
+                            } else if action_button(
+                                ui,
+                                p,
+                                "Start Solo Mining",
+                                Some(Icon::Cpu),
+                                ButtonTone::Primary,
+                                wallet_open && !is_single,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.start_background_miner(&snap.used_addr_hashes);
+                            }
 
-                        if is_single {
-                            if action_button(
+                            if is_single {
+                                if action_button(
+                                    ui,
+                                    p,
+                                    "Cancel 1-Block Mine",
+                                    Some(Icon::Close),
+                                    ButtonTone::Danger,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.stop_background_miner();
+                                }
+                            } else if action_button(
                                 ui,
                                 p,
-                                "Cancel 1-Block Mine",
-                                Some(Icon::Close),
-                                ButtonTone::Danger,
-                                true,
+                                "Mine 1 Block",
+                                Some(Icon::Cpu),
+                                ButtonTone::Secondary,
+                                wallet_open && !is_mining && !is_single,
                                 false,
                             )
                             .clicked()
                             {
-                                self.stop_background_miner();
+                                self.mine_single_block(&snap.used_addr_hashes);
                             }
-                        } else if action_button(
-                            ui,
-                            p,
-                            "Mine 1 Block",
-                            Some(Icon::Cpu),
-                            ButtonTone::Secondary,
-                            wallet_open && !is_mining && !is_single,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.mine_single_block(&snap.used_addr_hashes);
                         }
                     });
 
@@ -1013,81 +1232,198 @@ impl ScrupleApp {
 
                     ui.add_space(10.0);
 
-                    // Rotating payout address well
-                    let display_payout = self
-                        .miner
-                        .active_payout()
-                        .map(|pay| (pay.hd_index, pay.address))
-                        .or_else(|| {
-                            self.next_unused_receive_preview(snap)
-                                .map(|(idx, addr, _)| (idx, addr))
-                        });
-
-                    inset_well(ui, p, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-                            ui.label(
-                                RichText::new("PAYOUT ADDRESS")
-                                    .font(FontId::new(10.5, font_semibold()))
-                                    .color(p.text_muted),
-                            );
-                            match display_payout {
-                                Some((idx, addr)) => {
-                                    let idx_str = idx
-                                        .map(|i| format!("#{i}"))
-                                        .unwrap_or_else(|| "legacy".into());
-                                    pill_badge(ui, p, &idx_str, p.accent);
-                                    let addr_url = explorer::address_url(&addr);
-                                    let addr_tip = explorer::explorer_tooltip(
-                                        "payout address",
-                                        &addr_url,
-                                        self.network,
-                                    );
-                                    if explorer_link(
-                                        ui,
-                                        p,
-                                        &short(&addr, 18),
-                                        FontId::new(12.0, FontFamily::Monospace),
-                                        p.text_primary,
-                                        &addr_tip,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.open_explorer_url(&addr_url);
+                    if display_pool_mode {
+                        let pool_snap = self.miner.pool_snapshot();
+                        let active_pay = self.miner.active_payout();
+                        inset_well(ui, p, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                ui.label(
+                                    RichText::new("POOL STATUS")
+                                        .font(FontId::new(10.5, font_semibold()))
+                                        .color(p.text_muted),
+                                );
+                                match pool_snap {
+                                    Some(ref ps) if is_mining && ps.connected => {
+                                        pill_badge(ui, p, "Connected", p.success);
+                                        pill_badge(
+                                            ui,
+                                            p,
+                                            &format!(
+                                                "Shares: {} ok / {} rej",
+                                                ps.accepted_shares, ps.rejected_shares
+                                            ),
+                                            p.accent,
+                                        );
+                                        pill_badge(
+                                            ui,
+                                            p,
+                                            &format!("Diff: {}", ps.share_difficulty.max(1)),
+                                            p.info,
+                                        );
+                                        if ps.best_difficulty > 0 {
+                                            pill_badge(
+                                                ui,
+                                                p,
+                                                &format!("Best Roll: {}", ps.best_difficulty),
+                                                p.text_secondary,
+                                            );
+                                        }
+                                        if ps.blocks_found > 0 {
+                                            pill_badge(
+                                                ui,
+                                                p,
+                                                &format!("Pool Blocks: {}", ps.blocks_found),
+                                                p.success,
+                                            );
+                                        }
+                                        pill_badge(
+                                            ui,
+                                            p,
+                                            &format!(
+                                                "Pending: {} {TICKER}",
+                                                fmt_xsl(ps.pending_grains)
+                                            ),
+                                            p.warning,
+                                        );
                                     }
-                                    let is_copied = self.was_just_copied(&addr);
-                                    if small_pill_button(
-                                        ui,
-                                        p,
-                                        if is_copied { "Copied" } else { "Copy" },
-                                        Some(if is_copied { Icon::Check } else { Icon::Copy }),
-                                        if is_copied { Some(p.success) } else { None },
-                                    )
-                                    .clicked()
-                                    {
-                                        ui.ctx().copy_text(addr.clone());
-                                        self.mark_copied(&addr);
-                                        self.set_ok("Active mining payout address copied.");
+                                    Some(ref ps) if is_mining => {
+                                        pill_badge(ui, p, "Connecting…", p.warning);
+                                        if let Some(ref err) = ps.last_error {
+                                            ui.label(
+                                                RichText::new(err)
+                                                    .font(FontId::new(
+                                                        11.5,
+                                                        FontFamily::Proportional,
+                                                    ))
+                                                    .color(p.danger),
+                                            );
+                                        }
                                     }
-                                }
-                                None => {
-                                    ui.label(
-                                        RichText::new("Open or create a wallet to enable solo mining.")
+                                    _ => {
+                                        ui.label(
+                                            RichText::new(if has_selected_pool {
+                                                "Ready — click Start Pool Mining to connect via WebSocket."
+                                            } else {
+                                                "Click + Add Pool above to save a pool endpoint (wss:// or ws://)."
+                                            })
                                             .font(FontId::new(12.0, FontFamily::Proportional))
                                             .color(p.text_muted),
+                                        );
+                                    }
+                                }
+                            });
+                            if let Some(ref ps) = pool_snap {
+                                if is_mining && ps.connected && ps.min_payout_grains > 0 {
+                                    ui.add_space(3.0);
+                                    let pct = ((ps.pending_grains as f64
+                                        / ps.min_payout_grains as f64)
+                                        * 100.0)
+                                        .clamp(0.0, 100.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Minimum pool payout threshold: {} / {} {TICKER} ({pct:.0}%)",
+                                            fmt_xsl(ps.pending_grains),
+                                            fmt_xsl(ps.min_payout_grains)
+                                        ))
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(if ps.pending_grains >= ps.min_payout_grains {
+                                            p.success
+                                        } else {
+                                            p.text_muted
+                                        }),
                                     );
                                 }
                             }
+                            if let Some(pay) = active_pay {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Active payout target: {}",
+                                        short(&pay.address, 18)
+                                    ))
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(p.text_muted),
+                                );
+                            }
                         });
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(
-                                "Each accepted block auto-labels its coinbase UTXO and rotates to the next unused even HD receive address.",
-                            )
-                            .font(FontId::new(11.5, FontFamily::Proportional))
-                            .color(p.text_muted),
-                        );
-                    });
+                    } else {
+                        // Rotating payout address well
+                        let display_payout = self
+                            .miner
+                            .active_payout()
+                            .map(|pay| (pay.hd_index, pay.address))
+                            .or_else(|| {
+                                self.next_unused_receive_preview(snap)
+                                    .map(|(idx, addr, _)| (idx, addr))
+                            });
+
+                        inset_well(ui, p, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                ui.label(
+                                    RichText::new("PAYOUT ADDRESS")
+                                        .font(FontId::new(10.5, font_semibold()))
+                                        .color(p.text_muted),
+                                );
+                                match display_payout {
+                                    Some((idx, addr)) => {
+                                        let idx_str = idx
+                                            .map(|i| format!("#{i}"))
+                                            .unwrap_or_else(|| "legacy".into());
+                                        pill_badge(ui, p, &idx_str, p.accent);
+                                        let addr_url = explorer::address_url(&addr);
+                                        let addr_tip = explorer::explorer_tooltip(
+                                            "payout address",
+                                            &addr_url,
+                                            self.network,
+                                        );
+                                        if explorer_link(
+                                            ui,
+                                            p,
+                                            &short(&addr, 18),
+                                            FontId::new(12.0, FontFamily::Monospace),
+                                            p.text_primary,
+                                            &addr_tip,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.open_explorer_url(&addr_url);
+                                        }
+                                        let is_copied = self.was_just_copied(&addr);
+                                        if small_pill_button(
+                                            ui,
+                                            p,
+                                            if is_copied { "Copied" } else { "Copy" },
+                                            Some(if is_copied { Icon::Check } else { Icon::Copy }),
+                                            if is_copied { Some(p.success) } else { None },
+                                        )
+                                        .clicked()
+                                        {
+                                            ui.ctx().copy_text(addr.clone());
+                                            self.mark_copied(&addr);
+                                            self.set_ok("Active mining payout address copied.");
+                                        }
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("Open or create a wallet to enable solo mining.")
+                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "Each accepted block auto-labels its coinbase UTXO and rotates to the next unused even HD receive address.",
+                                )
+                                .font(FontId::new(11.5, FontFamily::Proportional))
+                                .color(p.text_muted),
+                            );
+                        });
+                    }
                 });
 
                 // 3. BOTTOM TWO-COLUMN SPLIT: RECENT ACTIVITY + NODE SNAPSHOT
