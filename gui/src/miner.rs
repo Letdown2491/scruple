@@ -296,6 +296,10 @@ pub fn spawn_continuous_miner(
                 })
             };
 
+            // Randomize the 64-bit starting nonce per template so LAN miners sharing this node
+            // never duplicate work with the GUI miner.
+            block.header.nonce = scruple::pow::random_start_nonce();
+
             let solved = rx_miner.mine_header(
                 seed,
                 block.header.clone(),
@@ -445,6 +449,8 @@ pub fn spawn_single_block_miner(
                     }
                 })
             };
+
+            block.header.nonce = scruple::pow::random_start_nonce();
 
             let solved = rx.mine_header(
                 seed,

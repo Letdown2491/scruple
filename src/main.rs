@@ -19,8 +19,10 @@ use scruple::params::{
 use scruple::pool::{run_pool_miner, validate_pool_url, PoolMineConfig};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    call_rpc, call_rpc_with_timeout, read_rpc_cookie, run_continuous_miner_with_payout, start_rpc,
-    ChainInfo, ContinuousMineConfig, SpendableUtxo, MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME,
+    call_rpc, call_rpc_with_timeout, read_rpc_cookie_file, resolve_rpc_client_auth,
+    resolve_static_rpc_token, run_continuous_miner_with_payout, start_rpc_with_token,
+    write_rpc_cookie_file, ChainInfo, ContinuousMineConfig, ResolvedRpcAuth, SpendableUtxo,
+    MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
 };
 use scruple::types::{OutPoint, Transaction};
 use scruple::wallet::{
@@ -145,6 +147,9 @@ enum Commands {
         /// Optional extra path to write the generated RPC .cookie file (mode 0600); <data-dir>/.cookie is always written
         #[arg(long)]
         rpc_cookie: Option<PathBuf>,
+        /// Optional persistent RPC auth token (or path to a 0600 token file) instead of rotating `.cookie` on every restart; must be >= 32 non-whitespace ASCII chars (prefer a file path or $SCRUPLE_RPC_TOKEN over passing the secret inline)
+        #[arg(long)]
+        rpc_token: Option<String>,
     },
     /// Inspect the deterministic Genesis block & RandomX Epoch-0 seed for a network
     Genesis {
@@ -677,73 +682,18 @@ fn parse_outpoint_arg(input: &str) -> Result<OutPoint, String> {
     })
 }
 
+fn resolve_rpc_auth(cookie_arg: Option<&str>, data_dir: &Path) -> Result<ResolvedRpcAuth, String> {
+    let env_token = std::env::var(RPC_TOKEN_ENV).ok();
+    resolve_rpc_client_auth(cookie_arg, env_token.as_deref(), data_dir)
+}
+
 fn resolve_rpc_cookie(cookie_arg: Option<&str>, data_dir: &Path) -> Result<String, String> {
-    if let Some(raw) = cookie_arg {
-        let trimmed = raw.trim();
-        let candidate_path = Path::new(trimmed);
-        if candidate_path.is_file() {
-            let content = fs::read_to_string(candidate_path).map_err(|e| {
-                format!(
-                    "failed to read RPC cookie file {}: {e}",
-                    candidate_path.display()
-                )
-            })?;
-            let token = content.trim().to_string();
-            if token.is_empty() {
-                return Err(format!(
-                    "RPC cookie file {} is empty",
-                    candidate_path.display()
-                ));
-            }
-            return Ok(token);
-        }
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    read_rpc_cookie(data_dir)
+    Ok(resolve_rpc_auth(cookie_arg, data_dir)?.token)
 }
 
 fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-        }
-    }
-    // Remove any pre-existing file (which may have looser permissions or be a symlink) and create
-    // a fresh one with O_EXCL so the token is never written into a world-readable inode.
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "failed to replace RPC cookie {}: {e}",
-                path.display()
-            ))
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))?;
-    f.write_all(cookie.as_bytes())
-        .and_then(|()| f.write_all(b"\n"))
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to flush RPC cookie {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod RPC cookie {}: {e}", path.display()))?;
-    }
-    Ok(())
+    write_rpc_cookie_file(path, cookie)
+        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))
 }
 
 fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams, no_listen: bool) -> String {
@@ -1880,9 +1830,19 @@ fn run() -> Result<(), String> {
             prune,
             txindex,
             rpc_cookie,
+            rpc_token,
         } => {
             let params = NetworkParams::for_network(network);
             check_storage_flags(prune, txindex)?;
+            let env_rpc_token = std::env::var(RPC_TOKEN_ENV).ok();
+            let resolved_rpc_token =
+                resolve_static_rpc_token(rpc_token.as_deref(), env_rpc_token.as_deref())?;
+            if let Some((_, true)) = resolved_rpc_token {
+                eprintln!(
+                    "[warn] passing --rpc-token inline exposes the secret in `ps`/shell history; prefer passing a 0600 file path or setting ${RPC_TOKEN_ENV}"
+                );
+            }
+            let static_rpc_token = resolved_rpc_token.map(|(tok, _)| tok);
             let p2p = resolve_p2p_addr(p2p, &params, no_listen);
             let rpc = resolve_rpc_addr(rpc, &params);
             let mut pow = RandomXEngine::new();
@@ -1939,7 +1899,12 @@ fn run() -> Result<(), String> {
                 },
             );
             start_p2p(ctx.clone()).map_err(|e| e.to_string())?;
-            let cookie = match start_rpc(ctx.clone(), rpc, &data_dir) {
+            let cookie = match start_rpc_with_token(
+                ctx.clone(),
+                rpc,
+                &data_dir,
+                static_rpc_token.as_deref(),
+            ) {
                 Ok(c) => c,
                 Err(e) => {
                     ctx.shutdown();
@@ -2142,27 +2107,27 @@ fn run() -> Result<(), String> {
                 lock: Option<WalletFileLock>,
             }
 
-            let (rpc_cookie, mut current_address, mut mining_wallet): (
-                String,
+            let (rpc_auth, mut current_address, mut mining_wallet): (
+                ResolvedRpcAuth,
                 String,
                 Option<ActiveMiningWallet>,
             ) = if let Some(addr) = to {
-                let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
-                let detected_net = network.or_else(|| rpc_detect_network(&rpc, &rpc_cookie));
+                let rpc_auth = resolve_rpc_auth(cookie.as_deref(), &data_dir)?;
+                let detected_net = network.or_else(|| rpc_detect_network(&rpc, &rpc_auth.token));
                 parse_recipient_checked(&addr, detected_net)?;
-                (rpc_cookie, addr, None)
+                (rpc_auth, addr, None)
             } else {
                 let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
                 // Acquire exclusive wallet lock BEFORE reading the RPC cookie so concurrent
                 // access is always reported cleanly even if the node cookie is absent.
                 let wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
-                let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
+                let rpc_auth = resolve_rpc_auth(cookie.as_deref(), &data_dir)?;
                 if !path.exists() {
                     let save_pass = new_wallet_passphrase(passphrase, false)?;
                     let (mut w, mnemonic) = Wallet::create_new();
                     let mnemonic = Zeroizing::new(mnemonic);
                     let (addr, _derived) =
-                        resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_cookie)?;
+                        resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_auth.token)?;
                     w.save_with_passphrase(&path, pass_str(&save_pass))
                         .map_err(|e| e.to_string())?;
                     if save_pass.is_none() {
@@ -2176,7 +2141,7 @@ fn run() -> Result<(), String> {
                     print_mnemonic_backup(&mnemonic);
                     println!("Mining to fresh receive address: {addr}");
                     (
-                        rpc_cookie,
+                        rpc_auth,
                         addr,
                         Some(ActiveMiningWallet {
                             path,
@@ -2189,14 +2154,14 @@ fn run() -> Result<(), String> {
                     let (mut w, _was_encrypted, save_pass) =
                         load_existing_wallet(&path, passphrase)?;
                     let (addr, derived) =
-                        resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_cookie)?;
+                        resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_auth.token)?;
                     if derived {
                         w.save_with_passphrase(&path, pass_str(&save_pass))
                             .map_err(|e| e.to_string())?;
                     }
                     println!("Mining to fresh receive address (rotates per block): {addr}");
                     (
-                        rpc_cookie,
+                        rpc_auth,
                         addr,
                         Some(ActiveMiningWallet {
                             path,
@@ -2207,6 +2172,8 @@ fn run() -> Result<(), String> {
                     )
                 }
             };
+            let rpc_cookie = rpc_auth.token;
+            let rpc_cookie_path = rpc_auth.cookie_path;
             let thread_count = threads.max(1);
             if continuous {
                 // Release the wallet file lock while hashing so concurrent `scruple send` /
@@ -2233,9 +2200,11 @@ fn run() -> Result<(), String> {
                 };
                 let rpc_cb = rpc.clone();
                 let cookie_cb = rpc_cookie.clone();
+                let cookie_path_cb = rpc_cookie_path.clone();
                 let cfg = ContinuousMineConfig {
                     rpc_addr: rpc,
                     cookie: Some(rpc_cookie),
+                    cookie_path: rpc_cookie_path,
                     reward_address: current_address,
                     threads: thread_count,
                     full_mem,
@@ -2253,12 +2222,17 @@ fn run() -> Result<(), String> {
                     if let Ok(fresh) = Wallet::load(&mw.path, pass_str(&mw.save_pass)) {
                         mw.wallet = fresh;
                     }
+                    // Use the latest cookie from disk if the node rotated `.cookie` during the run.
+                    let latest_cookie = cookie_path_cb
+                        .as_deref()
+                        .and_then(|p| read_rpc_cookie_file(p).ok())
+                        .unwrap_or_else(|| cookie_cb.clone());
                     let next_addr = rotate_mining_address_after_block_rpc(
                         &mut mw.wallet,
                         used_addr,
                         accepted_h,
                         &rpc_cb,
-                        &cookie_cb,
+                        &latest_cookie,
                     )?;
                     mw.wallet
                         .save_with_passphrase(&mw.path, pass_str(&mw.save_pass))
@@ -3547,6 +3521,90 @@ mod tests {
         );
 
         ctx.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_token_cli_flag_and_auth_resolution() {
+        let cli_default = Cli::try_parse_from(["scruple", "node"]).unwrap();
+        match cli_default.command {
+            Commands::Node { rpc_token, .. } => assert!(rpc_token.is_none()),
+            _ => panic!("expected Node"),
+        }
+
+        let cli_tok =
+            Cli::try_parse_from(["scruple", "node", "--rpc-token", "./lan.token"]).unwrap();
+        match cli_tok.command {
+            Commands::Node { rpc_token, .. } => {
+                assert_eq!(rpc_token.as_deref(), Some("./lan.token"));
+            }
+            _ => panic!("expected Node"),
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_cli_auth_res_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let default_cookie_path = dir.join(RPC_COOKIE_FILENAME);
+        let custom_cookie_path = dir.join("shared.token");
+        let default_tok = "1".repeat(64);
+        let custom_tok = "2".repeat(64);
+        let env_tok = "3".repeat(64);
+        fs::write(&default_cookie_path, format!("{default_tok}\n")).unwrap();
+        fs::write(&custom_cookie_path, format!("{custom_tok}\n")).unwrap();
+
+        // 1. Explicit --cookie file path takes precedence over env and records cookie_path.
+        let a1 = resolve_rpc_client_auth(
+            Some(custom_cookie_path.to_str().unwrap()),
+            Some(&env_tok),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(a1.token, custom_tok);
+        assert_eq!(
+            a1.cookie_path.as_deref(),
+            Some(custom_cookie_path.as_path())
+        );
+
+        // 2. Explicit --cookie literal token takes precedence over env with cookie_path = None.
+        let a2 = resolve_rpc_client_auth(Some(&custom_tok), Some(&env_tok), &dir).unwrap();
+        assert_eq!(a2.token, custom_tok);
+        assert!(a2.cookie_path.is_none());
+
+        // 3. Mistyped missing --cookie file path fails loudly.
+        assert!(resolve_rpc_client_auth(Some("./does-not-exist.cookie"), None, &dir).is_err());
+
+        // 4. Env var literal token works without needing <data-dir>/.cookie.
+        let missing_dir = dir.join("no-local-node-data");
+        let a4 = resolve_rpc_client_auth(None, Some(&env_tok), &missing_dir).unwrap();
+        assert_eq!(a4.token, env_tok);
+        assert!(a4.cookie_path.is_none());
+
+        // 5. Env var file path records cookie_path for reload.
+        let a5 = resolve_rpc_client_auth(
+            None,
+            Some(custom_cookie_path.to_str().unwrap()),
+            &missing_dir,
+        )
+        .unwrap();
+        assert_eq!(a5.token, custom_tok);
+        assert_eq!(
+            a5.cookie_path.as_deref(),
+            Some(custom_cookie_path.as_path())
+        );
+
+        // 6. Fallback to <data-dir>/.cookie records cookie_path for auto-reload on node restart.
+        let a6 = resolve_rpc_client_auth(None, None, &dir).unwrap();
+        assert_eq!(a6.token, default_tok);
+        assert_eq!(
+            a6.cookie_path.as_deref(),
+            Some(default_cookie_path.as_path())
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

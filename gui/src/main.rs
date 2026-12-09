@@ -21,8 +21,9 @@ mod webcam_qr;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal, Write};
+#[cfg(test)]
+use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +42,10 @@ use scruple::params::{
     MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
-use scruple::rpc::{start_rpc, RPC_COOKIE_FILENAME};
+use scruple::rpc::{
+    resolve_static_rpc_token, start_rpc_with_token, write_rpc_cookie_file, RPC_COOKIE_FILENAME,
+    RPC_TOKEN_ENV,
+};
 use scruple::types::{OutPoint, Utxo};
 use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
 
@@ -124,6 +128,9 @@ struct Args {
     /// Optional extra path to mirror the generated RPC .cookie file (mode 0600); <data-dir>/.cookie is always written
     #[arg(long)]
     rpc_cookie: Option<PathBuf>,
+    /// Optional persistent RPC auth token (or path to a 0600 token file) instead of rotating `.cookie` on restart; must be >= 32 non-whitespace ASCII chars (prefer a file path or $SCRUPLE_RPC_TOKEN)
+    #[arg(long)]
+    rpc_token: Option<String>,
 }
 
 // ---------------------------------------------------------------- formatting & helpers
@@ -245,43 +252,8 @@ pub(crate) fn fmt_time(secs: u64) -> String {
 }
 
 fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-        }
-    }
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "failed to replace RPC cookie {}: {e}",
-                path.display()
-            ))
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))?;
-    f.write_all(cookie.as_bytes())
-        .and_then(|()| f.write_all(b"\n"))
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to flush RPC cookie {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod RPC cookie {}: {e}", path.display()))?;
-    }
-    Ok(())
+    write_rpc_cookie_file(path, cookie)
+        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))
 }
 
 pub(crate) trait AddrHashLookup {
@@ -1857,6 +1829,16 @@ fn run_gui() -> Result<(), String> {
         }
     }
 
+    let env_rpc_token = std::env::var(RPC_TOKEN_ENV).ok();
+    let resolved_rpc_token =
+        resolve_static_rpc_token(args.rpc_token.as_deref(), env_rpc_token.as_deref())?;
+    if let Some((_, true)) = resolved_rpc_token {
+        eprintln!(
+            "[warn] passing --rpc-token inline exposes the secret in `ps`/shell history; prefer passing a 0600 file path or setting ${RPC_TOKEN_ENV}"
+        );
+    }
+    let static_rpc_token = resolved_rpc_token.map(|(tok, _)| tok);
+
     let mut pow = RandomXEngine::new();
     let chain = ChainState::open_with_config(
         params,
@@ -1913,7 +1895,12 @@ fn run_gui() -> Result<(), String> {
         ctx.shutdown();
         return Err(format!("failed to start P2P listener: {e}"));
     }
-    let cookie = match start_rpc(ctx.clone(), rpc_addr.clone(), &data_dir) {
+    let cookie = match start_rpc_with_token(
+        ctx.clone(),
+        rpc_addr.clone(),
+        &data_dir,
+        static_rpc_token.as_deref(),
+    ) {
         Ok(c) => c,
         Err(e) => {
             ctx.shutdown();
@@ -2103,6 +2090,7 @@ mod tests {
         assert!(args.wallets.is_none());
         assert!(args.open.is_none());
         assert!(args.rpc_cookie.is_none());
+        assert!(args.rpc_token.is_none());
         let params = NetworkParams::for_network(args.network);
         assert!(!args.no_listen);
         assert_eq!(
@@ -2135,6 +2123,8 @@ mod tests {
             "./home1.json",
             "--rpc-cookie",
             "./extra.cookie",
+            "--rpc-token",
+            "./lan.token",
             "--external-addr",
             "203.0.113.10:28333",
             "--no-dns-seeds",
@@ -2147,6 +2137,7 @@ mod tests {
         assert_eq!(args_multi.open.as_deref(), Some("alice"));
         assert_eq!(args_multi.wallet, Some(PathBuf::from("./home1.json")));
         assert_eq!(args_multi.rpc_cookie, Some(PathBuf::from("./extra.cookie")));
+        assert_eq!(args_multi.rpc_token.as_deref(), Some("./lan.token"));
         assert!(args_multi.txindex);
         assert!(args_multi.no_dns_seeds);
         let test_params = NetworkParams::for_network(args_multi.network);
