@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.6] - 2026-12-09
+
+Pool mining (`scruple-pool-v1`), seamless multi-rig LAN solo mining (randomized template starting nonces, persistent RPC tokens, and automatic `.cookie` reload), P2P pre-HELLO backoff hardening, and zero-fork SQIsign mempool/P2P security hardening (no consensus changes).
+
+### Added
+- **Open Pool Mining (`scruple-pool-v1`) in CLI & GUI (`src/pool.rs`, `src/pow.rs`, `src/main.rs`, `gui/src/{miner.rs,main.rs,views.rs}`, `docs/pool-protocol.md`, #15):**
+  - Added a vendor-neutral `scruple-pool-v1` JSON-over-WebSocket client (`ws://` / `wss://` via `tungstenite` + `rustls`/`ring` + `rustls-native-certs`) with documented normative wire specification (`docs/pool-protocol.md`), strict URL & `Welcome` protocol/network verification, pre-`Welcome` frame filtering, normative `share_difficulty` enforcement, `SetDifficulty` live VarDiff updates, bounded priority share queuing, strict connect/read/write timeouts, 256 KiB frame cap, and jittered reconnect backoff.
+  - Added disjoint 40-bit worker nonce-range helpers (`mine_pool_range` / `mine_pool_range_dynamic`, `effective_share_target`, `PoolShareHit`) reusing persistent RandomX caches/datasets across jobs.
+  - Added `--pool <ws://|wss://>`, `--worker <name>`, and `--address` alias to `scruple mine`, plus a **Solo Node | Pool Mining** toggle on the `scruple-gui` Overview Miner card with persistent user-configured pool profiles (`<data-dir>/pools.json`, zero hardcoded pool URLs), live status/shares/difficulty pills, and plaintext remote `ws://` warnings.
+- **Multi-Rig LAN Solo Mining: Randomized Starting Nonces, Persistent RPC Tokens & Auto-Cookie Reload (`src/pow.rs`, `src/rpc.rs`, `src/main.rs`, `gui/src/{main.rs,miner.rs}`, `README.md`, #32):**
+  - Randomized the 64-bit starting nonce per block template (`pow::random_start_nonce()`) in `get_block_template` RPC, `scruple mine`, and `scruple-gui` so multiple LAN rigs mining against one node (even to the same payout address) never duplicate PoW work.
+  - Added `--rpc-token <TOKEN_OR_FILE>` and `$SCRUPLE_RPC_TOKEN` support to `scruple node`, `scruple-gui`, and RPC client commands (`mine`, `info`, `balance`, `send`, `bump-fee`, `wallet rescan`, `multisig propose/finalize`) with strict 32–512 ASCII validation, mode-`0600` `.cookie` mirroring, permissive token-file warnings, and step-by-step LAN setup docs in `README.md`.
+  - Added automatic `.cookie` reload on HTTP 401 `unauthorized` responses in continuous mining (`get_block_template`, tip-watcher `info`, and `submit_block`) so remote/local miners survive node restarts seamlessly.
+
+### Fixed
+- **P2P Pre-HELLO Disconnect Backoff & Redial-Storm Prevention (`src/p2p.rs`, #28):**
+  - Deferred `record_dial_success()` until a valid `MSG_HELLO` is received instead of on bare TCP connect, and applied exponential backoff (`30s..480s`) via `record_handshake_rejection()` when outbound sessions close or time out before `MSG_HELLO` (e.g., remote `MAX_INBOUND` / `MAX_INBOUND_PER_IP` rejection), preventing 5-second redial storms without evicting the peer from `known_addrs`.
+  - Added a `SEED_MODE_PEER_TTL` (`45s`) reconnect cooldown when a connected outbound DNS seed disconnects cleanly (e.g., `--seed-mode` rotation).
+
+### Security
+- **Zero-Fork SQIsign P2P/Mempool Hardening & HD Keygen Pinning (`src/chain.rs`, `src/crypto.rs`, `src/p2p.rs`, `src/wallet.rs`, `Cargo.toml`, `docs/THREAT_MODEL.md`, #27):**
+  - Moved P2P SQIsign signature verification and multisig curve checks off `ctx.chain.lock()` via read-only preflight + off-lock verify + preverified commit paths for `MSG_TX_STEM`, `MSG_TX_FLUFF`, `MSG_TX_BUMP`, and `MSG_DSPROOF`.
+  - Added per-entry `verified_alt_wtxids` caching (`MAX_ALT_AUTH_RECHECKS_PER_TX = 2`) to prevent non-SUF-CMA malleated-auth CPU DoS, closed zero-ban-score forged-signature conflict paths in mempool/RBF double-spend checks, and added O(1) `check_signature_hints_fast` pre-checks ahead of mempool/RBF/DSProof verification (leaving consensus block validation untouched).
+  - Pinned exact `sqisign-rs = "=0.6.1"` and `sqisign-verify = "=0.6.1"` versions with golden HD derivation test vectors to protect BIP-39 recovery stability, preserved `Zeroizing<Vec<u8>>` secret-key returns, and added bounded `sign_message` retry (`MAX_SIGN_ATTEMPTS = 4`).
+- **CI & Supply-Chain Hardening (`.github/dependabot.yml`, `.github/workflows/{ci,release}.yml`, #30, #31):**
+  - Tightened Dependabot update policy, scheduled weekly `cargo-deny` audits, and updated GitHub Actions dependencies (`checkout` v7, `attest-build-provenance` v4, `upload-artifact` v7, `download-artifact` v8).
+
 ## [0.0.5] - 2026-12-07
 
 Major Shared Vault (M-of-N SQIsign multisig) release featuring privacy-first rotating HD vault addresses, vault activity history, disaster-resilient dual recovery, zero-firewall Wi-Fi pairing with Scruple Android, and built-in webcam QR scanning (no consensus changes).
@@ -118,7 +145,8 @@ Initial Mainnet launch release (Mainnet Genesis: `2026-12-04 22:00:00 UTC` / `20
   - GitHub Actions CI, supply-chain audits (`cargo-audit` / `cargo-deny`), and draft release workflow with SHA-256 checksums and build provenance attestations.
   - Comprehensive unit, integration, fuzz, and adversarial test suites covering consensus, mempool, P2P, RPC, wallet cryptography, multisig, and reorgs.
 
-[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.5...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple/compare/v0.0.6...HEAD
+[0.0.6]: https://github.com/scruple-money/scruple/compare/v0.0.5...v0.0.6
 [0.0.5]: https://github.com/scruple-money/scruple/compare/v0.0.4...v0.0.5
 [0.0.4]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.4
 [0.0.3]: https://github.com/scruple-money/scruple/compare/v0.0.2...v0.0.3
