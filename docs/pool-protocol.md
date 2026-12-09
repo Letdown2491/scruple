@@ -23,8 +23,10 @@
   - `effective_share_target(share_difficulty, header.target_bits) = max(difficulty_to_target(share_difficulty), net_target)`.
   - Clamping against `net_target` ensures any hash meeting network difficulty is always accepted as a valid share.
 - **Single source of truth for targets**:
-  - `share_difficulty` is normative.
-  - `Job.network_target_bits` (optional) and `Job.share_target_hex` (optional, 32-byte lowercase big-endian hex) are informational/advisory. If a client verifies an explicit non-empty `share_target_hex`, `initial_share_diff` matches `Job.share_difficulty` until superseded by `SetDifficulty`, `ShareAck.share_difficulty`, or a newer `Job`. If `Job.network_target_bits` is present, it MUST equal `header.target_bits`.
+  - `share_difficulty` is the sole normative share target input across `Job`, `SetDifficulty`, and `ShareAck` (`effective_share_target(share_difficulty, header.target_bits)`).
+  - `Job.share_target_hex` (optional, 32-byte lowercase big-endian hex) is informational/advisory only; when present and non-empty, its clamped target (`max(share_target, net_target)`) MUST equal `effective_share_target(share_difficulty, header.target_bits)` or the job is rejected.
+  - `Job.network_target_bits` (optional) MUST equal `header.target_bits` when present.
+  - Clients MUST ignore `Job`, `SetDifficulty`, `ShareAck`, and `Pong` frames received before a validated `Welcome` handshake.
 - **Header & Nonce encoding**:
   - `Job.header_hex` encodes the exact `85`-byte binary `BlockHeader` in lowercase hex (`BlockHeader::BYTE_LEN == 85`).
   - `nonce` is a little-endian `u64` at byte slice `77..85` (`BlockHeader::NONCE_OFFSET..BlockHeader::BYTE_LEN`).

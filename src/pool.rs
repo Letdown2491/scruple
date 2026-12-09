@@ -433,13 +433,21 @@ fn parse_job(msg: &PoolServerMsg) -> Result<WorkerJob, String> {
 
             let normative_target = effective_share_target(*share_difficulty, header.target_bits)
                 .map_err(|e| e.to_string())?;
-            let share_target = if share_target_hex.trim().is_empty() {
-                normative_target
-            } else {
+            if !share_target_hex.trim().is_empty() {
                 let raw_t = decode_hex_array::<32>(share_target_hex, "share_target_hex")?;
-                // Never ask the miner for a target harder than the network block target itself.
-                U256::from_be_bytes(&raw_t).max(net_target)
-            };
+                // `share_difficulty` is the single normative source of truth; an explicit
+                // `share_target_hex` is advisory and must agree after clamping to `net_target`.
+                let declared = U256::from_be_bytes(&raw_t).max(net_target);
+                if declared != normative_target {
+                    return Err(format!(
+                        "job share_target_hex ({}) mismatches effective_share_target(share_difficulty={}, target_bits=0x{:08x}) ({})",
+                        hex::encode(declared.to_be_bytes()),
+                        share_difficulty,
+                        header.target_bits,
+                        hex::encode(normative_target.to_be_bytes()),
+                    ));
+                }
+            }
 
             Ok(WorkerJob {
                 job_id: job_id.clone(),
@@ -447,7 +455,7 @@ fn parse_job(msg: &PoolServerMsg) -> Result<WorkerJob, String> {
                 header,
                 seed,
                 net_target,
-                share_target,
+                share_target: normative_target,
                 share_difficulty: *share_difficulty,
                 nonce_start: *nonce_start,
                 nonce_end: *nonce_end,
@@ -735,7 +743,7 @@ pub fn run_pool_miner_with_telemetry(
                             }
                             q.push_back(ev);
                         } else {
-                            // Never block workers on a saturated share queue; oldest excess shares yield.
+                            // Never block workers on a saturated share queue; drop excess non-block shares.
                             let _ = share_out_c.try_send(ev);
                         }
                     },
@@ -920,6 +928,12 @@ pub fn run_pool_miner_with_telemetry(
                                 });
                             }
                             Ok(msg @ PoolServerMsg::Job { .. }) => {
+                                if !welcomed {
+                                    eprintln!(
+                                        "[pool-miner] ignoring Job received before Welcome handshake"
+                                    );
+                                    continue;
+                                }
                                 let clean = matches!(
                                     msg,
                                     PoolServerMsg::Job {
@@ -976,6 +990,9 @@ pub fn run_pool_miner_with_telemetry(
                                 }
                             }
                             Ok(PoolServerMsg::SetDifficulty { share_difficulty }) => {
+                                if !welcomed {
+                                    continue;
+                                }
                                 if share_difficulty > 0 {
                                     live_share_diff.store(share_difficulty, Ordering::Relaxed);
                                     telemetry.update(|s| s.share_difficulty = share_difficulty);
@@ -992,6 +1009,9 @@ pub fn run_pool_miner_with_telemetry(
                                 reason,
                                 ..
                             }) => {
+                                if !welcomed {
+                                    continue;
+                                }
                                 if let Some(sd) = share_difficulty.filter(|&d| d > 0) {
                                     live_share_diff.store(sd, Ordering::Relaxed);
                                 }
@@ -1044,6 +1064,9 @@ pub fn run_pool_miner_with_telemetry(
                                 pending_grains,
                                 ..
                             }) => {
+                                if !welcomed {
+                                    continue;
+                                }
                                 telemetry.update(|s| {
                                     if let Some(hps) = pool_hps {
                                         s.pool_hps = hps;
@@ -1322,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_job_validates_target_consistency_and_preserves_explicit_share_target() {
+    fn parse_job_enforces_normative_share_difficulty_and_target_consistency() {
         let params = NetworkParams::for_network(Network::Devnet);
         let seed = genesis_randomx_seed(&params);
         let hdr = BlockHeader {
@@ -1336,7 +1359,7 @@ mod tests {
         let hdr_hex = hex::encode(hdr.to_bytes());
         let seed_hex = hex::encode(seed);
 
-        let mismatched = PoolServerMsg::Job {
+        let mismatched_bits = PoolServerMsg::Job {
             job_id: "j1".into(),
             height: 1,
             header_hex: hdr_hex.clone(),
@@ -1348,7 +1371,7 @@ mod tests {
             nonce_end: 20,
             clean_jobs: true,
         };
-        assert!(parse_job(&mismatched).is_err());
+        assert!(parse_job(&mismatched_bits).is_err());
 
         let bad_range = PoolServerMsg::Job {
             job_id: "j1".into(),
@@ -1364,24 +1387,56 @@ mod tests {
         };
         assert!(parse_job(&bad_range).is_err());
 
-        // Custom explicit share target (harder than diff=1, easier than net_target) must be
-        // preserved on the first hash when `initial_share_diff == job.share_difficulty`.
-        let explicit_target = effective_share_target(16, hdr.target_bits).unwrap();
-        let explicit_msg = PoolServerMsg::Job {
+        // Advisory `share_target_hex` disagreeing with normative `share_difficulty` must fail.
+        let wrong_target = effective_share_target(16, hdr.target_bits).unwrap();
+        let mismatched_target = PoolServerMsg::Job {
             job_id: "j2".into(),
             height: 1,
-            header_hex: hdr_hex,
-            seed_hash: seed_hex,
+            header_hex: hdr_hex.clone(),
+            seed_hash: seed_hex.clone(),
             network_target_bits: Some(hdr.target_bits),
-            share_target_hex: hex::encode(explicit_target.to_be_bytes()),
+            share_target_hex: hex::encode(wrong_target.to_be_bytes()),
             share_difficulty: 1,
             nonce_start: 1u64 << 40,
             nonce_end: (1u64 << 40) + 15,
             clean_jobs: true,
         };
-        let parsed = parse_job(&explicit_msg).unwrap();
-        assert_eq!(parsed.share_target, explicit_target);
-        assert_eq!(parsed.share_difficulty, 1);
+        assert!(parse_job(&mismatched_target).is_err());
+
+        // Consistent advisory `share_target_hex` and omitted `share_target_hex` both resolve to
+        // `effective_share_target(share_difficulty, header.target_bits)`.
+        let expected_target = effective_share_target(16, hdr.target_bits).unwrap();
+        let consistent_msg = PoolServerMsg::Job {
+            job_id: "j3".into(),
+            height: 1,
+            header_hex: hdr_hex.clone(),
+            seed_hash: seed_hex.clone(),
+            network_target_bits: Some(hdr.target_bits),
+            share_target_hex: hex::encode(expected_target.to_be_bytes()),
+            share_difficulty: 16,
+            nonce_start: 1u64 << 40,
+            nonce_end: (1u64 << 40) + 15,
+            clean_jobs: true,
+        };
+        let parsed = parse_job(&consistent_msg).unwrap();
+        assert_eq!(parsed.share_target, expected_target);
+        assert_eq!(parsed.share_difficulty, 16);
+
+        let omitted_hex_msg = PoolServerMsg::Job {
+            job_id: "j4".into(),
+            height: 1,
+            header_hex: hdr_hex,
+            seed_hash: seed_hex,
+            network_target_bits: None,
+            share_target_hex: String::new(),
+            share_difficulty: 16,
+            nonce_start: 1u64 << 40,
+            nonce_end: (1u64 << 40) + 15,
+            clean_jobs: true,
+        };
+        let parsed_omitted = parse_job(&omitted_hex_msg).unwrap();
+        assert_eq!(parsed_omitted.share_target, expected_target);
+        assert_eq!(parsed_omitted.share_difficulty, 16);
     }
 
     #[test]
@@ -1535,14 +1590,12 @@ mod tests {
             nonce: 0,
         };
         let hdr_hex = hex::encode(hdr.to_bytes());
-        let valid_addr = "dxsl1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqlf72h7";
         let (dx_v, dx_h, _) = parse_address_for_network(
             "xsl1:0101010101010101010101010101010101010101010101010101010101010101",
             Network::Devnet,
         )
         .unwrap();
         let test_addr = crate::crypto::format_address_bech32m(Network::Devnet, dx_v, &dx_h);
-        let _ = valid_addr;
 
         let submitted_jobs = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
         let submitted_c = Arc::clone(&submitted_jobs);
@@ -1786,5 +1839,90 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let err = run_pool_miner(&cfg, stop).unwrap_err();
         assert!(err.contains("network mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn job_sent_before_welcome_is_ignored_until_handshake_validates() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/ws");
+        let params = NetworkParams::for_network(Network::Devnet);
+        let seed_hex = hex::encode(genesis_randomx_seed(&params));
+        let hdr = BlockHeader {
+            version: 1,
+            prev_hash: [0x77; 32],
+            merkle_root: [0x88; 32],
+            timestamp: 1_796_256_300,
+            target_bits: params.initial_target_bits,
+            nonce: 0,
+        };
+        let hdr_hex = hex::encode(hdr.to_bytes());
+        let (dx_v, dx_h, _) = parse_address_for_network(
+            "xsl1:0101010101010101010101010101010101010101010101010101010101010101",
+            Network::Devnet,
+        )
+        .unwrap();
+        let devnet_addr = crate::crypto::format_address_bech32m(Network::Devnet, dx_v, &dx_h);
+
+        let leaked_submit = Arc::new(AtomicBool::new(false));
+        let leaked_c = Arc::clone(&leaked_submit);
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let _ = ws.read(); // Hello
+
+            // Send a Job BEFORE Welcome — client must ignore it and not hash/submit.
+            ws.send(Message::Text(
+                serde_json::to_string(&PoolServerMsg::Job {
+                    job_id: "pre-welcome".into(),
+                    height: 1,
+                    header_hex: hdr_hex,
+                    seed_hash: seed_hex,
+                    network_target_bits: Some(params.initial_target_bits),
+                    share_target_hex: String::new(),
+                    share_difficulty: 1,
+                    nonce_start: 1,
+                    nonce_end: 100_000,
+                    clean_jobs: true,
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+
+            if let Ok(Message::Text(txt)) = ws.read() {
+                if matches!(serde_json::from_str(&txt), Ok(PoolClientMsg::Submit { .. })) {
+                    leaked_c.store(true, Ordering::SeqCst);
+                }
+            }
+
+            // Now send a mismatched Welcome so the miner terminates cleanly.
+            let _ = ws.send(Message::Text(
+                serde_json::to_string(&PoolServerMsg::Welcome {
+                    protocol: PROTOCOL_VERSION.into(),
+                    pool_name: "Wrong Net Pool".into(),
+                    network: "mainnet".into(),
+                    fee_bps: 0,
+                    maturity: 24,
+                    min_payout_grains: 0,
+                    worker_id: "w-1".into(),
+                    share_difficulty: 1,
+                })
+                .unwrap(),
+            ));
+        });
+
+        let mut cfg =
+            PoolMineConfig::new(ws_url, devnet_addr, "rig", 1, false).with_network(Network::Devnet);
+        cfg.reconnect_delay = Duration::from_millis(50);
+        let stop = Arc::new(AtomicBool::new(false));
+        let err = run_pool_miner(&cfg, stop).unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("network mismatch"), "unexpected error: {err}");
+        assert!(
+            !leaked_submit.load(Ordering::SeqCst),
+            "client must not submit shares for a Job received before Welcome"
+        );
     }
 }
