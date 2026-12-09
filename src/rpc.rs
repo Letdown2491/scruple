@@ -147,6 +147,26 @@ pub struct AddressHistoryEntry {
 // Cookie authentication helpers
 // ---------------------------------------------------------------------------
 
+/// Resolved client-side RPC authentication token and optional backing file path for auto-reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRpcAuth {
+    pub token: String,
+    pub cookie_path: Option<PathBuf>,
+}
+
+fn validate_rpc_cookie_chars(raw: &str, label: &str) -> Result<String, String> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err(format!("{label} is empty"));
+    }
+    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!(
+            "{label} must contain only printable non-whitespace ASCII characters"
+        ));
+    }
+    Ok(token.to_string())
+}
+
 /// Validate a user-supplied static RPC auth token (e.g. from `--rpc-token` or `$SCRUPLE_RPC_TOKEN`).
 ///
 /// Requires `32..=512` printable non-whitespace ASCII characters (`0x21..=0x7e`) so weak LAN
@@ -165,19 +185,83 @@ pub fn validate_static_rpc_token(raw: &str) -> Result<String, String> {
             token.len()
         ));
     }
-    if !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(
-            "static RPC token must contain only printable non-whitespace ASCII characters"
-                .to_string(),
-        );
-    }
-    Ok(token.to_string())
+    validate_rpc_cookie_chars(token, "static RPC token")
 }
 
-/// Heuristic to catch mistyped file paths (e.g. `/etc/scruple/missing.token` or `./rpc.token`)
-/// instead of silently treating a missing file path string as a literal RPC secret.
+fn is_base64_chars(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+/// Heuristic to catch mistyped file paths (e.g. `./lan.token`, `/etc/scruple/rpc.token`,
+/// `dir/lan.token`, `C:\scruple\lan.token`) instead of silently treating a missing path string as
+/// a literal RPC secret, while still permitting base64 tokens (e.g. `openssl rand -base64 32`)
+/// containing `/`.
 pub fn looks_like_file_path(raw: &str) -> bool {
-    raw.contains('/') || raw.contains('\\') || raw.starts_with('.') || raw.starts_with('~')
+    if raw.starts_with("./")
+        || raw.starts_with("../")
+        || raw.starts_with("~/")
+        || raw.starts_with(".\\")
+        || raw.starts_with("..\\")
+        || raw == "~"
+        || raw.contains('\\')
+        || raw.ends_with('/')
+    {
+        return true;
+    }
+    if raw.contains('/') && (raw.len() < MIN_STATIC_RPC_TOKEN_LEN || !is_base64_chars(raw)) {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn warn_if_cookie_file_permissive(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            eprintln!(
+                "[warn] RPC token/cookie file {} has permissive mode {:04o}; recommend `chmod 600 {}`",
+                path.display(),
+                mode,
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_cookie_file_permissive(_path: &Path) {}
+
+/// Shared file-or-literal resolver for RPC credentials.
+///
+/// Returns `(token, Some(path))` if `raw` points to an existing file, or `(raw, None)` if it is a
+/// literal token. Rejects values that look like missing file paths or contain whitespace/control
+/// bytes.
+fn resolve_file_or_literal_credential(
+    raw: &str,
+    source_label: &str,
+) -> Result<(String, Option<PathBuf>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{source_label} cannot be empty"));
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_file() {
+        warn_if_cookie_file_permissive(candidate);
+        let token = read_rpc_cookie_file(candidate)?;
+        return Ok((token, Some(candidate.to_path_buf())));
+    }
+    if looks_like_file_path(trimmed) {
+        return Err(format!(
+            "RPC token/cookie file {} (from {source_label}) does not exist",
+            trimmed
+        ));
+    }
+    let token = validate_rpc_cookie_chars(trimmed, source_label)?;
+    Ok((token, None))
 }
 
 /// Resolve an optional node-side static RPC token from `--rpc-token` (highest priority) or
@@ -191,56 +275,68 @@ pub fn resolve_static_rpc_token(
     env_val: Option<&str>,
 ) -> Result<Option<(String, bool)>, String> {
     if let Some(raw) = cli_arg {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("--rpc-token cannot be empty".to_string());
-        }
-        let candidate = Path::new(trimmed);
-        if candidate.is_file() {
-            let content = read_rpc_cookie_file(candidate)?;
-            let tok = validate_static_rpc_token(&content)?;
-            return Ok(Some((tok, false)));
-        }
-        if looks_like_file_path(trimmed) {
-            return Err(format!("RPC token file {} does not exist", trimmed));
-        }
-        let tok = validate_static_rpc_token(trimmed)?;
-        return Ok(Some((tok, true)));
+        let (cred, from_path) = resolve_file_or_literal_credential(raw, "--rpc-token")?;
+        let tok = validate_static_rpc_token(&cred)?;
+        return Ok(Some((tok, from_path.is_none())));
     }
 
     if let Some(raw) = env_val {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             return Ok(None);
         }
-        let candidate = Path::new(trimmed);
-        if candidate.is_file() {
-            let content = read_rpc_cookie_file(candidate)?;
-            let tok = validate_static_rpc_token(&content)?;
-            return Ok(Some((tok, false)));
-        }
-        if looks_like_file_path(trimmed) {
-            return Err(format!(
-                "RPC token file {} (from ${RPC_TOKEN_ENV}) does not exist",
-                trimmed
-            ));
-        }
-        let tok = validate_static_rpc_token(trimmed)?;
+        let (cred, _from_path) =
+            resolve_file_or_literal_credential(raw, &format!("${RPC_TOKEN_ENV}"))?;
+        let tok = validate_static_rpc_token(&cred)?;
         return Ok(Some((tok, false)));
     }
 
     Ok(None)
 }
 
-/// Atomically write an RPC cookie/token to `<data_dir>/.cookie` (Unix mode 0600)
-/// via a private temp file + rename so permissions are never wider than 0600.
-pub fn write_rpc_cookie(data_dir: &Path, cookie: &str) -> std::io::Result<()> {
-    fs::create_dir_all(data_dir)?;
+/// Resolve client-side RPC authentication in priority order:
+/// 1. Explicit `--cookie` (file path or literal token)
+/// 2. `$SCRUPLE_RPC_TOKEN` (`env_val`, file path or literal token)
+/// 3. `<data_dir>/.cookie`
+pub fn resolve_rpc_client_auth(
+    cookie_arg: Option<&str>,
+    env_val: Option<&str>,
+    data_dir: &Path,
+) -> Result<ResolvedRpcAuth, String> {
+    if let Some(raw) = cookie_arg {
+        let (token, cookie_path) = resolve_file_or_literal_credential(raw, "--cookie")?;
+        return Ok(ResolvedRpcAuth { token, cookie_path });
+    }
+    if let Some(raw) = env_val {
+        if !raw.trim().is_empty() {
+            let (token, cookie_path) =
+                resolve_file_or_literal_credential(raw, &format!("${RPC_TOKEN_ENV}"))?;
+            return Ok(ResolvedRpcAuth { token, cookie_path });
+        }
+    }
     let path = data_dir.join(RPC_COOKIE_FILENAME);
+    warn_if_cookie_file_permissive(&path);
+    let token = read_rpc_cookie_file(&path)?;
+    Ok(ResolvedRpcAuth {
+        token,
+        cookie_path: Some(path),
+    })
+}
+
+/// Atomically write an RPC cookie/token to `path` (Unix mode 0600) via a private temp file +
+/// rename in the same parent directory so permissions are never wider than 0600 and readers never
+/// observe a missing or partially written file.
+pub fn write_rpc_cookie_file(path: &Path, cookie: &str) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
 
     let mut suffix = [0u8; 8];
     OsRng.fill_bytes(&mut suffix);
-    let tmp_path = data_dir.join(format!(".cookie.tmp.{}", hex::encode(suffix)));
+    let tmp_path = parent.join(format!(".cookie.tmp.{}", hex::encode(suffix)));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -262,11 +358,25 @@ pub fn write_rpc_cookie(data_dir: &Path, cookie: &str) -> std::io::Result<()> {
         return Err(e);
     }
     drop(file);
-    if let Err(e) = fs::rename(&tmp_path, &path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
     Ok(())
+}
+
+/// Atomically write an RPC cookie/token to `<data_dir>/.cookie` (Unix mode 0600)
+/// via a private temp file + rename so permissions are never wider than 0600.
+pub fn write_rpc_cookie(data_dir: &Path, cookie: &str) -> std::io::Result<()> {
+    write_rpc_cookie_file(&data_dir.join(RPC_COOKIE_FILENAME), cookie)
 }
 
 /// Generate a fresh random 32-byte hex `.cookie` file in `data_dir` (Unix mode 0600)
@@ -279,15 +389,11 @@ pub fn generate_rpc_cookie(data_dir: &Path) -> std::io::Result<String> {
     Ok(cookie)
 }
 
-/// Read a trimmed non-empty RPC cookie/token from an explicit file path.
+/// Read and validate a trimmed non-empty RPC cookie/token from an explicit file path.
 pub fn read_rpc_cookie_file(path: &Path) -> Result<String, String> {
     let raw = fs::read_to_string(path)
         .map_err(|e| format!("failed to read RPC cookie {}: {e}", path.display()))?;
-    let trimmed = raw.trim().to_string();
-    if trimmed.is_empty() {
-        return Err(format!("RPC cookie file {} is empty", path.display()));
-    }
-    Ok(trimmed)
+    validate_rpc_cookie_chars(&raw, &format!("RPC cookie file {}", path.display()))
 }
 
 /// Read the hex RPC cookie token from `<data_dir>/.cookie`.
@@ -3246,14 +3352,40 @@ mod tests {
             Some((tok_env.clone(), false))
         );
 
-        // Missing file path fails loudly instead of being treated as a literal secret.
-        assert!(resolve_static_rpc_token(Some("./nonexistent-rpc-token-file.txt"), None).is_err());
-        assert!(resolve_static_rpc_token(None, Some("/nonexistent/scruple/rpc.token")).is_err());
+        // Base64 tokens (e.g. `openssl rand -base64 32`) containing `/` are accepted as literals.
+        let b64_tok = "Ab3/9xK+2mN4pQ7/rS8tU1vW5yZ0aB3cD6eF9gH2iJ4=";
+        assert!(!looks_like_file_path(b64_tok));
+        assert_eq!(
+            resolve_static_rpc_token(Some(b64_tok), None).unwrap(),
+            Some((b64_tok.to_string(), true))
+        );
+        assert_eq!(
+            resolve_static_rpc_token(None, Some(b64_tok)).unwrap(),
+            Some((b64_tok.to_string(), false))
+        );
 
-        // Existing token file is loaded cleanly and marks passed_inline = false.
+        // Missing file paths fail loudly instead of being treated as literal secrets.
+        assert!(resolve_static_rpc_token(Some("./nonexistent-rpc-token-file.txt"), None).is_err());
+        assert!(resolve_static_rpc_token(Some("~/nonexistent-rpc-token"), None).is_err());
+        assert!(resolve_static_rpc_token(None, Some("/nonexistent/scruple/rpc.token")).is_err());
+        assert!(resolve_static_rpc_token(
+            Some("/etc/scruple/very-long-missing-lan-rpc-token"),
+            None
+        )
+        .is_err());
+        assert!(resolve_static_rpc_token(Some(r"C:\scruple\missing.token"), None).is_err());
+
+        // Existing token file is loaded cleanly and marks passed_inline = false;
+        // files with internal whitespace/newlines are rejected.
         let dir = temp_dir("static_token_file");
         let tok_path = dir.join("lan.token");
-        fs::write(&tok_path, format!("{tok_env}\n")).unwrap();
+        write_rpc_cookie_file(&tok_path, &tok_env).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         assert_eq!(
             resolve_static_rpc_token(Some(tok_path.to_str().unwrap()), None).unwrap(),
             Some((tok_env.clone(), false))
@@ -3261,6 +3393,18 @@ mod tests {
         assert_eq!(
             resolve_static_rpc_token(None, Some(tok_path.to_str().unwrap())).unwrap(),
             Some((tok_env, false))
+        );
+
+        let bad_file = dir.join("bad.token");
+        fs::write(&bad_file, "abc\r\nX-Injected: 1\n").unwrap();
+        assert!(read_rpc_cookie_file(&bad_file).is_err());
+        assert!(resolve_rpc_client_auth(Some("abc\r\nX-Injected: 1"), None, &dir).is_err());
+        assert_eq!(
+            resolve_rpc_client_auth(Some(b64_tok), None, &dir).unwrap(),
+            ResolvedRpcAuth {
+                token: b64_tok.to_string(),
+                cookie_path: None,
+            }
         );
         let _ = fs::remove_dir_all(&dir);
     }

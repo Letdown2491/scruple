@@ -21,8 +21,9 @@ mod webcam_qr;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal, Write};
+#[cfg(test)]
+use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,7 +42,8 @@ use scruple::params::{
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    resolve_static_rpc_token, start_rpc_with_token, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
+    resolve_static_rpc_token, start_rpc_with_token, write_rpc_cookie_file, RPC_COOKIE_FILENAME,
+    RPC_TOKEN_ENV,
 };
 use scruple::types::{OutPoint, Utxo};
 use scruple::wallet::{KeyRecord, TxBuildPreview, Wallet, DEFAULT_GAP_LIMIT};
@@ -241,43 +243,8 @@ pub(crate) fn fmt_time(secs: u64) -> String {
 }
 
 fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-        }
-    }
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "failed to replace RPC cookie {}: {e}",
-                path.display()
-            ))
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))?;
-    f.write_all(cookie.as_bytes())
-        .and_then(|()| f.write_all(b"\n"))
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to flush RPC cookie {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod RPC cookie {}: {e}", path.display()))?;
-    }
-    Ok(())
+    write_rpc_cookie_file(path, cookie)
+        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))
 }
 
 pub(crate) trait AddrHashLookup {

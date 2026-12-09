@@ -18,9 +18,10 @@ use scruple::params::{
 };
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    call_rpc, call_rpc_with_timeout, looks_like_file_path, read_rpc_cookie, read_rpc_cookie_file,
-    resolve_static_rpc_token, run_continuous_miner_with_payout, start_rpc_with_token, ChainInfo,
-    ContinuousMineConfig, SpendableUtxo, MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
+    call_rpc, call_rpc_with_timeout, read_rpc_cookie_file, resolve_rpc_client_auth,
+    resolve_static_rpc_token, run_continuous_miner_with_payout, start_rpc_with_token,
+    write_rpc_cookie_file, ChainInfo, ContinuousMineConfig, ResolvedRpcAuth, SpendableUtxo,
+    MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
 };
 use scruple::types::{OutPoint, Transaction};
 use scruple::wallet::{
@@ -674,71 +675,9 @@ fn parse_outpoint_arg(input: &str) -> Result<OutPoint, String> {
     })
 }
 
-#[derive(Debug, Clone)]
-struct ResolvedRpcAuth {
-    token: String,
-    cookie_path: Option<PathBuf>,
-}
-
-fn resolve_rpc_auth_with_env(
-    cookie_arg: Option<&str>,
-    env_token: Option<&str>,
-    data_dir: &Path,
-) -> Result<ResolvedRpcAuth, String> {
-    if let Some(raw) = cookie_arg {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("--cookie cannot be empty".to_string());
-        }
-        let candidate_path = Path::new(trimmed);
-        if candidate_path.is_file() {
-            let token = read_rpc_cookie_file(candidate_path)?;
-            return Ok(ResolvedRpcAuth {
-                token,
-                cookie_path: Some(candidate_path.to_path_buf()),
-            });
-        }
-        if looks_like_file_path(trimmed) {
-            return Err(format!("RPC cookie file {} does not exist", trimmed));
-        }
-        return Ok(ResolvedRpcAuth {
-            token: trimmed.to_string(),
-            cookie_path: None,
-        });
-    }
-    if let Some(raw) = env_token {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate_path = Path::new(trimmed);
-            if candidate_path.is_file() {
-                let token = read_rpc_cookie_file(candidate_path)?;
-                return Ok(ResolvedRpcAuth {
-                    token,
-                    cookie_path: Some(candidate_path.to_path_buf()),
-                });
-            }
-            if looks_like_file_path(trimmed) {
-                return Err(format!(
-                    "RPC cookie/token file {} (from ${RPC_TOKEN_ENV}) does not exist",
-                    trimmed
-                ));
-            }
-            return Ok(ResolvedRpcAuth {
-                token: trimmed.to_string(),
-                cookie_path: None,
-            });
-        }
-    }
-    let token = read_rpc_cookie(data_dir)?;
-    Ok(ResolvedRpcAuth {
-        token,
-        cookie_path: Some(data_dir.join(RPC_COOKIE_FILENAME)),
-    })
-}
-
 fn resolve_rpc_auth(cookie_arg: Option<&str>, data_dir: &Path) -> Result<ResolvedRpcAuth, String> {
     let env_token = std::env::var(RPC_TOKEN_ENV).ok();
-    resolve_rpc_auth_with_env(cookie_arg, env_token.as_deref(), data_dir)
+    resolve_rpc_client_auth(cookie_arg, env_token.as_deref(), data_dir)
 }
 
 fn resolve_rpc_cookie(cookie_arg: Option<&str>, data_dir: &Path) -> Result<String, String> {
@@ -746,45 +685,8 @@ fn resolve_rpc_cookie(cookie_arg: Option<&str>, data_dir: &Path) -> Result<Strin
 }
 
 fn write_cookie_file_0600(path: &Path, cookie: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-        }
-    }
-    // Remove any pre-existing file (which may have looser permissions or be a symlink) and create
-    // a fresh one with O_EXCL so the token is never written into a world-readable inode.
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(format!(
-                "failed to replace RPC cookie {}: {e}",
-                path.display()
-            ))
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))?;
-    f.write_all(cookie.as_bytes())
-        .and_then(|()| f.write_all(b"\n"))
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("failed to flush RPC cookie {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod RPC cookie {}: {e}", path.display()))?;
-    }
-    Ok(())
+    write_rpc_cookie_file(path, cookie)
+        .map_err(|e| format!("failed to write RPC cookie {}: {e}", path.display()))
 }
 
 fn resolve_p2p_addr(arg: Option<String>, params: &NetworkParams, no_listen: bool) -> String {
@@ -3522,7 +3424,7 @@ mod tests {
         fs::write(&custom_cookie_path, format!("{custom_tok}\n")).unwrap();
 
         // 1. Explicit --cookie file path takes precedence over env and records cookie_path.
-        let a1 = resolve_rpc_auth_with_env(
+        let a1 = resolve_rpc_client_auth(
             Some(custom_cookie_path.to_str().unwrap()),
             Some(&env_tok),
             &dir,
@@ -3535,21 +3437,21 @@ mod tests {
         );
 
         // 2. Explicit --cookie literal token takes precedence over env with cookie_path = None.
-        let a2 = resolve_rpc_auth_with_env(Some(&custom_tok), Some(&env_tok), &dir).unwrap();
+        let a2 = resolve_rpc_client_auth(Some(&custom_tok), Some(&env_tok), &dir).unwrap();
         assert_eq!(a2.token, custom_tok);
         assert!(a2.cookie_path.is_none());
 
         // 3. Mistyped missing --cookie file path fails loudly.
-        assert!(resolve_rpc_auth_with_env(Some("./does-not-exist.cookie"), None, &dir).is_err());
+        assert!(resolve_rpc_client_auth(Some("./does-not-exist.cookie"), None, &dir).is_err());
 
         // 4. Env var literal token works without needing <data-dir>/.cookie.
         let missing_dir = dir.join("no-local-node-data");
-        let a4 = resolve_rpc_auth_with_env(None, Some(&env_tok), &missing_dir).unwrap();
+        let a4 = resolve_rpc_client_auth(None, Some(&env_tok), &missing_dir).unwrap();
         assert_eq!(a4.token, env_tok);
         assert!(a4.cookie_path.is_none());
 
         // 5. Env var file path records cookie_path for reload.
-        let a5 = resolve_rpc_auth_with_env(
+        let a5 = resolve_rpc_client_auth(
             None,
             Some(custom_cookie_path.to_str().unwrap()),
             &missing_dir,
@@ -3562,7 +3464,7 @@ mod tests {
         );
 
         // 6. Fallback to <data-dir>/.cookie records cookie_path for auto-reload on node restart.
-        let a6 = resolve_rpc_auth_with_env(None, None, &dir).unwrap();
+        let a6 = resolve_rpc_client_auth(None, None, &dir).unwrap();
         assert_eq!(a6.token, default_tok);
         assert_eq!(
             a6.cookie_path.as_deref(),
