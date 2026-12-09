@@ -5,6 +5,10 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  schedule:
+    # Weekly RustSec / supply-chain audit via cargo-deny even without pushes
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,6 +24,7 @@ env:
 jobs:
   lint:
     name: Check, Clippy & Format
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -57,6 +62,7 @@ jobs:
 
   test:
     name: Workspace Test Suite (Release)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -101,6 +107,7 @@ jobs:
 
   macos:
     name: macOS Check, Clippy & GUI Tests
+    if: github.event_name != 'schedule'
     runs-on: macos-15
     steps:
       - name: Checkout repository
