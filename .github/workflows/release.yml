@@ -292,15 +292,8 @@ jobs:
       - name: Smoke-test the sandboxed binaries
         run: |
           set -euo pipefail
-          # Check the printed version rather than the exit status, which
-          # `flatpak-builder --run` does not always pass through.
           for bin in scruple scruple-gui; do
-            out="$(flatpak-builder --run build-dir packaging/flatpak/money.scruple.wallet.yml "$bin" --version || true)"
-            echo "$out"
-            case "$out" in
-              "$bin "[0-9]*) ;;
-              *) echo "::error::$bin --version failed inside the Flatpak sandbox"; exit 1 ;;
-            esac
+            flatpak build build-dir "$bin" --version
           done
 
       - name: Collect Flatpak bundle
