@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use scruple::chain::{genesis_block, genesis_commitment, ChainConfig, ChainState};
 use scruple::crypto::{format_address_bech32m, parse_address, parse_address_for_network, Hash32};
@@ -16,6 +17,7 @@ use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
     GRAINS_PER_SCRUPLE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
+use scruple::paths::{default_data_dir, flatpak_default_wallet, running_in_flatpak};
 use scruple::pool::{run_pool_miner, validate_pool_url, PoolMineConfig};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
@@ -1185,8 +1187,118 @@ fn main() {
     }
 }
 
+/// Where a subcommand keeps its `--wallet` path, for [`apply_sandbox_defaults`].
+enum WalletSlot<'a> {
+    None,
+    Required(&'a mut PathBuf),
+    Optional(&'a mut Option<PathBuf>),
+}
+
+/// The network, `--data-dir` and `--wallet` fields of a parsed subcommand.
+fn path_slots(cmd: &mut Commands) -> (Option<Network>, Option<&mut PathBuf>, WalletSlot<'_>) {
+    use WalletSlot as W;
+    match cmd {
+        Commands::Wallet { action } => match action {
+            WalletAction::New { wallet, .. }
+            | WalletAction::Recover { wallet, .. }
+            | WalletAction::ClearPending { wallet, .. }
+            | WalletAction::Pubkey { wallet, .. } => (None, None, W::Required(wallet)),
+            WalletAction::Rescan {
+                network,
+                data_dir,
+                wallet,
+                ..
+            } => (*network, Some(data_dir), W::Required(wallet)),
+            WalletAction::List {
+                network, wallet, ..
+            } => (*network, None, W::Required(wallet)),
+        },
+        Commands::Multisig { action } => match action {
+            MultisigAction::Address { .. } => (None, None, W::None),
+            MultisigAction::Propose {
+                network, data_dir, ..
+            }
+            | MultisigAction::Finalize {
+                network, data_dir, ..
+            } => (*network, Some(data_dir), W::None),
+            MultisigAction::Sign { wallet, .. } => (None, None, W::Required(wallet)),
+        },
+        Commands::Node {
+            network, data_dir, ..
+        } => (Some(*network), Some(data_dir), W::None),
+        Commands::Genesis { .. } => (None, None, W::None),
+        Commands::Info {
+            network, data_dir, ..
+        } => (*network, Some(data_dir), W::None),
+        Commands::Mine {
+            network,
+            data_dir,
+            wallet,
+            ..
+        } => (*network, Some(data_dir), W::Optional(wallet)),
+        Commands::Balance {
+            network,
+            data_dir,
+            wallet,
+            ..
+        }
+        | Commands::Send {
+            network,
+            data_dir,
+            wallet,
+            ..
+        }
+        | Commands::BumpFee {
+            network,
+            data_dir,
+            wallet,
+            ..
+        } => (*network, Some(data_dir), W::Required(wallet)),
+    }
+}
+
+/// Inside a Flatpak sandbox the working directory does not persist, so the CLI's `./data` and
+/// `./wallet.json` defaults would silently lose chain data and wallets. Point every
+/// `--data-dir` and `--wallet` the user left out at the GUI's locations instead: the data
+/// directory from `data_dir_for(network)`, and a wallet in its `wallets/` folder. Paths given
+/// on the command line are kept as they are.
+fn apply_sandbox_defaults(
+    cmd: &mut Commands,
+    matches: &ArgMatches,
+    data_dir_for: impl Fn(Network) -> PathBuf,
+) {
+    let mut leaf = matches;
+    while let Some((_, sub)) = leaf.subcommand() {
+        leaf = sub;
+    }
+    let omitted = |id: &str| leaf.value_source(id) != Some(ValueSource::CommandLine);
+
+    let (network, data_dir, wallet) = path_slots(cmd);
+    let default_dir = data_dir_for(network.unwrap_or(Network::Mainnet));
+    let wallet_dir = match data_dir {
+        Some(dir) if omitted("data_dir") => {
+            *dir = default_dir.clone();
+            default_dir
+        }
+        // An explicit `--data-dir` also holds the wallets, as it does for `scruple-gui`.
+        Some(dir) => dir.clone(),
+        None => default_dir,
+    };
+    if omitted("wallet") {
+        match wallet {
+            WalletSlot::Required(path) => *path = flatpak_default_wallet(&wallet_dir),
+            WalletSlot::Optional(path) => *path = Some(flatpak_default_wallet(&wallet_dir)),
+            WalletSlot::None => {}
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if running_in_flatpak() {
+        apply_sandbox_defaults(&mut cli.command, &matches, default_data_dir);
+    }
     match cli.command {
         Commands::Wallet { action } => match action {
             WalletAction::New {
@@ -2809,6 +2921,115 @@ mod tests {
             "184467440737.09551616",
         ] {
             assert!(parse_scruples(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    fn parse_in_sandbox(args: &[&str]) -> Commands {
+        let matches = Cli::command().try_get_matches_from(args).unwrap();
+        let mut cli = Cli::from_arg_matches(&matches).unwrap();
+        apply_sandbox_defaults(&mut cli.command, &matches, |network| {
+            scruple::paths::default_data_dir_from_env(
+                network,
+                "linux",
+                Some("/home/u"),
+                Some("/xdg"),
+                None,
+                None,
+            )
+        });
+        cli.command
+    }
+
+    #[test]
+    fn sandbox_defaults_follow_gui_locations() {
+        match parse_in_sandbox(&["scruple", "wallet", "new"]) {
+            Commands::Wallet {
+                action: WalletAction::New { wallet, .. },
+            } => assert_eq!(wallet, PathBuf::from("/xdg/scruple/wallets/wallet.json")),
+            _ => panic!("expected wallet new"),
+        }
+
+        match parse_in_sandbox(&["scruple", "node", "--network", "testnet"]) {
+            Commands::Node { data_dir, .. } => {
+                assert_eq!(data_dir, PathBuf::from("/xdg/scruple/testnet"))
+            }
+            _ => panic!("expected node"),
+        }
+
+        match parse_in_sandbox(&["scruple", "balance", "--network", "devnet"]) {
+            Commands::Balance {
+                data_dir, wallet, ..
+            } => {
+                assert_eq!(data_dir, PathBuf::from("/xdg/scruple/devnet"));
+                assert_eq!(
+                    wallet,
+                    PathBuf::from("/xdg/scruple/devnet/wallets/wallet.json")
+                );
+            }
+            _ => panic!("expected balance"),
+        }
+
+        match parse_in_sandbox(&["scruple", "mine", "--continuous"]) {
+            Commands::Mine {
+                data_dir, wallet, ..
+            } => {
+                assert_eq!(data_dir, PathBuf::from("/xdg/scruple"));
+                assert_eq!(
+                    wallet,
+                    Some(PathBuf::from("/xdg/scruple/wallets/wallet.json"))
+                );
+            }
+            _ => panic!("expected mine"),
+        }
+
+        match parse_in_sandbox(&["scruple", "info"]) {
+            Commands::Info { data_dir, .. } => assert_eq!(data_dir, PathBuf::from("/xdg/scruple")),
+            _ => panic!("expected info"),
+        }
+    }
+
+    #[test]
+    fn sandbox_defaults_keep_explicit_paths() {
+        match parse_in_sandbox(&[
+            "scruple",
+            "send",
+            "--data-dir",
+            "./data",
+            "--wallet",
+            "./wallet.json",
+            "--to",
+            "x",
+        ]) {
+            Commands::Send {
+                data_dir, wallet, ..
+            } => {
+                assert_eq!(data_dir, PathBuf::from("./data"));
+                assert_eq!(wallet, PathBuf::from("./wallet.json"));
+            }
+            _ => panic!("expected send"),
+        }
+
+        // An explicit data directory also holds the default wallet, as in `scruple-gui`.
+        match parse_in_sandbox(&["scruple", "wallet", "rescan", "--data-dir", "/d"]) {
+            Commands::Wallet {
+                action:
+                    WalletAction::Rescan {
+                        data_dir, wallet, ..
+                    },
+            } => {
+                assert_eq!(data_dir, PathBuf::from("/d"));
+                assert_eq!(wallet, PathBuf::from("/d/wallets/wallet.json"));
+            }
+            _ => panic!("expected wallet rescan"),
+        }
+
+        match parse_in_sandbox(&[
+            "scruple", "multisig", "sign", "--in", "p.json", "--wallet", "/w",
+        ]) {
+            Commands::Multisig {
+                action: MultisigAction::Sign { wallet, .. },
+            } => assert_eq!(wallet, PathBuf::from("/w")),
+            _ => panic!("expected multisig sign"),
         }
     }
 

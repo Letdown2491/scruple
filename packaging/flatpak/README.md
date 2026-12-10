@@ -28,6 +28,19 @@ The command-line node is in the same package:
 flatpak run --command=scruple money.scruple.wallet --help
 ```
 
+## Command-line paths
+
+Inside the sandbox the working directory does not persist, so the CLI's usual `./data` and `./wallet.json` defaults would lose chain data and wallets when the command exits. The Flatpak build detects the sandbox and uses the app's own folders instead whenever you leave out `--data-dir` or `--wallet`:
+
+| | Default in the Flatpak |
+|---|---|
+| `--data-dir` | `~/.var/app/money.scruple.wallet/data/scruple`, or its `testnet/` or `devnet/` subfolder when `--network` says so |
+| `--wallet` | `wallets/wallet.json` inside that data directory |
+
+These are the same folders the desktop wallet uses. `scruple info` and the other RPC commands find the running GUI node's `.cookie`, and a wallet made with `scruple wallet new` shows up in the GUI's wallet list.
+
+Commands without a `--network` flag, such as `wallet new` and `multisig sign`, use the mainnet folder. Paths you pass yourself are used as given, so they must point inside `~/.var/app/money.scruple.wallet/`, the only place the sandbox can write.
+
 ## Sandbox
 
 The app gets the display (Wayland, with X11 as a fallback), GPU access for rendering, and the network for the node and miner. It gets no access to your files or devices.

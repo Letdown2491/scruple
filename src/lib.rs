@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod multisig_qr;
 pub mod p2p;
 pub mod params;
+pub mod paths;
 pub mod pool;
 pub mod pow;
 pub mod rpc;

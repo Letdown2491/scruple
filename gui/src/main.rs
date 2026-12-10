@@ -41,6 +41,7 @@ use scruple::params::{
     Network, NetworkParams, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, GRAINS_PER_SCRUPLE,
     MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
+use scruple::paths::default_data_dir;
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
     resolve_static_rpc_token, start_rpc_with_token, write_rpc_cookie_file, RPC_COOKIE_FILENAME,
@@ -1625,58 +1626,6 @@ fn parse_tab(tab_str: &str) -> Tab {
     }
 }
 
-fn default_data_dir_from_env(
-    network: Network,
-    target_os: &str,
-    home: Option<&str>,
-    xdg_data_home: Option<&str>,
-    appdata: Option<&str>,
-    userprofile: Option<&str>,
-) -> PathBuf {
-    let base = match target_os {
-        "macos" => home
-            .filter(|s| !s.is_empty())
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Scruple")
-            })
-            .unwrap_or_else(|| PathBuf::from("./data")),
-        "windows" => appdata
-            .filter(|s| !s.is_empty())
-            .map(|d| PathBuf::from(d).join("Scruple"))
-            .or_else(|| {
-                userprofile.filter(|s| !s.is_empty()).map(|u| {
-                    PathBuf::from(u)
-                        .join("AppData")
-                        .join("Roaming")
-                        .join("Scruple")
-                })
-            })
-            .unwrap_or_else(|| PathBuf::from("./data")),
-        _ => xdg_data_home
-            .filter(|s| s.starts_with('/'))
-            .map(PathBuf::from)
-            .map(|p| p.join("scruple"))
-            .or_else(|| {
-                home.filter(|s| !s.is_empty()).map(|h| {
-                    PathBuf::from(h)
-                        .join(".local")
-                        .join("share")
-                        .join("scruple")
-                })
-            })
-            .unwrap_or_else(|| PathBuf::from("./data")),
-    };
-
-    match network {
-        Network::Mainnet => base,
-        Network::Testnet => base.join("testnet"),
-        Network::Devnet => base.join("devnet"),
-    }
-}
-
 fn dir_has_existing_scruple_data(dir: &Path) -> bool {
     dir.join("wallets").is_dir() || dir.join("chain.redb").is_file()
 }
@@ -1718,18 +1667,7 @@ fn resolve_data_dir(explicit: Option<PathBuf>, network: Network) -> PathBuf {
     if let Some(dir) = explicit {
         return dir;
     }
-    let home = std::env::var("HOME").ok();
-    let xdg = std::env::var("XDG_DATA_HOME").ok();
-    let appdata = std::env::var("APPDATA").ok();
-    let userprofile = std::env::var("USERPROFILE").ok();
-    let os_default = default_data_dir_from_env(
-        network,
-        std::env::consts::OS,
-        home.as_deref(),
-        xdg.as_deref(),
-        appdata.as_deref(),
-        userprofile.as_deref(),
-    );
+    let os_default = default_data_dir(network);
     let cwd = std::env::current_dir().ok();
     choose_data_dir(None, os_default, cwd.as_deref(), network)
 }
@@ -2056,6 +1994,7 @@ mod tests {
     use super::*;
     use crate::multisig::format_output_addr;
     use scruple::params::{ADDR_VERSION_MULTISIG_SQISIGN_L1, BLOCK_REWARD};
+    use scruple::paths::default_data_dir_from_env;
     use scruple::rpc::SpendableUtxo;
     use scruple::types::Output;
     use scruple::wallet::WalletFileLock;

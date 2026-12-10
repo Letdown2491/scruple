@@ -18,7 +18,7 @@
       <li>A solo and pool miner for the CPU</li>
       <li>A block explorer and charts for the chain it follows</li>
     </ul>
-    <p>The scruple command-line node is included and runs with: flatpak run --command=scruple money.scruple.wallet</p>
+    <p>The scruple command-line node is included and runs with: flatpak run --command=scruple money.scruple.wallet. It shares the desktop wallet's chain data and wallets unless given other paths.</p>
   </description>
 
   <launchable type="desktop-id">money.scruple.wallet.desktop</launchable>
