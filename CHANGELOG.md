@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Linux Release glibc Compatibility (`.github/workflows/release.yml`):**
+  - Built Linux x86_64 release binaries (`.tar.gz`, `.deb`, `.AppImage`) inside an `ubuntu:22.04` (glibc 2.35) container instead of directly on `ubuntu-latest` (Ubuntu 26.04 / glibc 2.43), eliminating the `GLIBC_2.43` (`atan2f@GLIBC_2.43`) incompatibility on Debian 12/13, Ubuntu 22.04/24.04, and other stable distributions.
+  - Added an automated `readelf` glibc `<= 2.35` ceiling gate and a Debian 12 (`debian:bookworm`) `ldd` + `--version` smoke test to `release.yml`.
+
 ## [0.0.6] - 2026-12-09
 
 Pool mining (`scruple-pool-v1`), seamless multi-rig LAN solo mining (randomized template starting nonces, persistent RPC tokens, and automatic `.cookie` reload), P2P pre-HELLO backoff hardening, and zero-fork SQIsign mempool/P2P security hardening (no consensus changes).
