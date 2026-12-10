@@ -33,7 +33,8 @@ jobs:
     name: Build Flatpak (x86_64)
     runs-on: ubuntu-latest
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      # Pinned by digest so every build uses the same SDK image. Update the tag and digest together.
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08@sha256:8847f8c477db83c5015a7e9215adcd130e269c2b8964683ffe1becd928ccff9f
       options: --privileged
     steps:
       - name: Checkout repository
@@ -46,6 +47,9 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.14"
+          enable-cache: false
 
       - name: Generate offline crate sources from Cargo.lock
         run: packaging/flatpak/generate-cargo-sources.sh
@@ -59,3 +63,17 @@ jobs:
           build-dir: build-dir
           cache-key: flatpak-builder-${{ hashFiles('Cargo.lock') }}
           upload-artifact: false
+
+      - name: Smoke-test the sandboxed binaries
+        run: |
+          set -euo pipefail
+          # Check the printed version rather than the exit status, which
+          # `flatpak-builder --run` does not always pass through.
+          for bin in scruple scruple-gui; do
+            out="$(flatpak-builder --run build-dir packaging/flatpak/money.scruple.wallet.yml "$bin" --version || true)"
+            echo "$out"
+            case "$out" in
+              "$bin "[0-9]*) ;;
+              *) echo "::error::$bin --version failed inside the Flatpak sandbox"; exit 1 ;;
+            esac
+          done

@@ -53,11 +53,19 @@ modules:
     sources:
       - type: dir
         path: ../..
+        # Exact paths from the repository root: flatpak-builder does not expand globs here.
+        # `data` and `wallet.json` are the CLI's defaults, so a checkout used to run a node
+        # or hold a wallet never copies chain data or keys into the build.
         skip:
           - .git
           - .flatpak-builder
           - target
           - build-dir
           - repo
+          - dist
+          - staging
+          - data
+          - wallet.json
+          - wallet.json.lock
           - packaging/flatpak/cargo-sources.json
       - cargo-sources.json
