@@ -1,31 +1,308 @@
 //! Live mining & blockchain visualizer tab for `scruple-gui`:
-//! - Solo Miner Poisson Odds Radar & Live Hashrate Telemetry
-//! - Network Hashrate & LWMA Block Cadence charts (60-block window)
+//! - This Machine / Pool Aggregate / Both Poisson Odds Radar & Live Hashrate Telemetry
+//! - Network Difficulty & 60-Block LWMA Retarget Chart + Implied Hashrate & Block Cadence
+//! - Pool Workers, Pending/Paid Account Balances, RandomX Epoch Countdown
 //! - On-Chain Rich List, Supply Concentration bar & 100-Block Miner Dominance
 //! - Live Block Pulse, Peer Activity & Coinbase Maturity countdowns
 
-use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Pos2, Rect,
-    RichText, Sense, Stroke, Ui, Vec2,
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense,
+    Stroke, Ui, Vec2,
 };
 
-use scruple::params::{NetworkParams, TICKER};
+use scruple::params::{NetworkParams, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH, TICKER};
+use scruple::pool::{fetch_pool_rest_overview, PoolRestOverview, PoolStatusSnapshot};
 use scruple::rpc::SpendableUtxo;
 
+use crate::ledger_ui::{
+    render_ledger_viewport, render_locked_header, render_locked_row, resolve_tracks,
+    tabular_xsl_label, ColSpec, LEDGER_COL_GAP, LEDGER_PAD_X,
+};
 use crate::snapshot::{
     target_expected_hashes, BlockAnalyticsPoint, ChainAnalytics, RichListEntry, UiSnapshot,
 };
 use crate::theme::{font_bold, font_semibold, Palette};
 use crate::ui_kit::{
-    card, card_eyebrow, hairline, inset_well, metric_tile_grid, pill_badge, progress_bar,
-    sparkline_chart, status_dot, status_pill, MetricTile,
+    card, card_eyebrow, hairline, metric_tile_grid, pill_badge, progress_bar, sparkline_chart,
+    status_dot, status_pill, toolbar_row, MetricTile,
 };
+use crate::views::fit_str_middle;
 use crate::{fmt_xsl, short, ScrupleApp};
 
-fn fmt_compact_num(n: f64) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VisualizerView {
+    NetworkPow,
+    Supply,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PoolPollerShared {
+    pub target_url: Option<String>,
+    pub target_payout_addr: Option<String>,
+    pub latest: Option<PoolRestOverview>,
+    pub last_error: Option<String>,
+    pub last_updated_unix: u64,
+}
+
+pub(crate) fn spawn_pool_visualizer_poller(
+    network: scruple::params::Network,
+    shared: Arc<Mutex<PoolPollerShared>>,
+    visualizer_active: Arc<AtomicBool>,
+    wake: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last_poll: Option<Instant> = None;
+        while !stop.load(Ordering::Relaxed) {
+            let active = visualizer_active.load(Ordering::Acquire);
+            let forced = wake.swap(false, Ordering::AcqRel);
+            let due = active
+                && (forced || last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(6)));
+
+            if due {
+                let (url_opt, addr_opt) = {
+                    let g = shared.lock().unwrap();
+                    (g.target_url.clone(), g.target_payout_addr.clone())
+                };
+                if let Some(url) = url_opt {
+                    let res = fetch_pool_rest_overview(&url, addr_opt.as_deref(), network);
+                    let mut g = shared.lock().unwrap();
+                    // Only commit results if user hasn't switched pools mid-request.
+                    if g.target_url.as_deref() == Some(url.as_str()) {
+                        match res {
+                            Ok(overview) => {
+                                g.latest = Some(overview);
+                                g.last_error = None;
+                                g.last_updated_unix = now_unix_secs();
+                            }
+                            Err(e) => {
+                                g.last_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                last_poll = Some(Instant::now());
+            }
+
+            thread::sleep(Duration::from_millis(250));
+        }
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MergedPoolTelemetry {
+    pub pool_name: String,
+    pub configured: bool,
+    pub connected_ws: bool,
+    pub rest_ok: bool,
+    pub fee_bps: u16,
+    pub min_payout_grains: u64,
+    pub pool_hps: u64,
+    #[allow(dead_code)]
+    pub pool_hps_1h: u64,
+    #[allow(dead_code)]
+    pub active_workers: usize,
+    pub unique_miners: usize,
+    pub round_shares: u64,
+    #[allow(dead_code)]
+    pub blocks_found: usize,
+    #[allow(dead_code)]
+    pub blocks_confirmed: usize,
+    pub total_paid_grains: u64,
+    pub pending_grains: u64,
+    pub paid_grains: u64,
+    pub accepted_shares: u64,
+    pub rejected_shares: u64,
+    pub best_difficulty: u64,
+    pub estimated_pplns_share_pct: f64,
+    pub estimated_next_block_grains: u64,
+    pub last_error: Option<String>,
+}
+
+pub(crate) fn merge_pool_telemetry(
+    ws: Option<&PoolStatusSnapshot>,
+    rest: Option<&PoolRestOverview>,
+    fallback_name: Option<&str>,
+    fallback_url: Option<&str>,
+    rest_err: Option<&str>,
+) -> MergedPoolTelemetry {
+    let pool_url = ws
+        .map(|s| s.pool_url.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_url.map(str::to_owned))
+        .unwrap_or_default();
+    let configured = !pool_url.trim().is_empty();
+    let pool_name = ws
+        .map(|s| s.pool_name.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| rest.map(|r| r.pool_name.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| fallback_name.map(str::to_owned))
+        .unwrap_or_else(|| "Mining Pool".into());
+
+    let acct = rest.and_then(|r| r.miner_account.as_ref());
+    let pending_grains = ws
+        .map(|s| s.pending_grains)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.pending_grains))
+        .unwrap_or(0);
+    let paid_grains = ws
+        .map(|s| s.paid_grains)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.paid_grains))
+        .unwrap_or(0);
+    let accepted_shares = ws
+        .map(|s| s.accepted_shares)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.accepted_shares))
+        .unwrap_or(0);
+    let rejected_shares = ws
+        .map(|s| s.rejected_shares)
+        .filter(|&v| v > 0)
+        .or_else(|| acct.map(|a| a.rejected_shares))
+        .unwrap_or(0);
+    let best_difficulty = ws
+        .map(|s| s.best_difficulty)
+        .unwrap_or(0)
+        .max(acct.map(|a| a.best_difficulty).unwrap_or(0));
+    let pool_hps = ws
+        .map(|s| s.pool_hps)
+        .filter(|&v| v > 0)
+        .or_else(|| rest.map(|r| r.pool_hashrate_hps))
+        .unwrap_or(0);
+    let active_workers = rest
+        .map(|r| r.active_workers)
+        .filter(|&v| v > 0)
+        .or_else(|| ws.map(|s| s.pool_workers))
+        .unwrap_or(0);
+    let fee_bps = ws
+        .map(|s| s.fee_bps)
+        .filter(|&v| v > 0)
+        .or_else(|| rest.map(|r| r.fee_bps))
+        .unwrap_or(0);
+    let blocks_found = rest
+        .map(|r| r.blocks_found)
+        .unwrap_or_else(|| ws.map(|s| s.blocks_found as usize).unwrap_or(0));
+
+    let min_payout_grains = ws
+        .map(|s| s.min_payout_grains)
+        .filter(|&v| v > 0)
+        .or_else(|| rest.map(|r| r.min_payout_grains))
+        .unwrap_or(0);
+
+    MergedPoolTelemetry {
+        pool_name,
+        configured,
+        connected_ws: ws.is_some_and(|s| s.connected),
+        rest_ok: rest.is_some(),
+        fee_bps,
+        min_payout_grains,
+        pool_hps,
+        pool_hps_1h: rest.map(|r| r.pool_hashrate_1h_hps).unwrap_or(0),
+        active_workers,
+        unique_miners: rest.map(|r| r.unique_miners_connected).unwrap_or(0),
+        round_shares: rest
+            .map(|r| {
+                if r.pool_round_shares > 0 {
+                    r.pool_round_shares
+                } else {
+                    r.round_shares
+                }
+            })
+            .unwrap_or(0),
+        blocks_found,
+        blocks_confirmed: rest.map(|r| r.blocks_confirmed).unwrap_or(0),
+        total_paid_grains: rest.map(|r| r.total_paid_grains).unwrap_or(0),
+        pending_grains,
+        paid_grains,
+        accepted_shares,
+        rejected_shares,
+        best_difficulty,
+        estimated_pplns_share_pct: rest.map(|r| r.estimated_pplns_share_pct).unwrap_or(0.0),
+        estimated_next_block_grains: rest.map(|r| r.estimated_next_block_grains).unwrap_or(0),
+        last_error: rest_err
+            .map(str::to_owned)
+            .or_else(|| ws.and_then(|s| s.last_error.clone())),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RandomXEpochInfo {
+    pub epoch_index: u64,
+    pub blocks_into_epoch: u64,
+    pub blocks_until_rotation: u64,
+    pub epoch_span: u64,
+    pub fraction: f32,
+}
+
+pub(crate) fn compute_randomx_epoch_info(height: u64) -> RandomXEpochInfo {
+    let first_rot = RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+    if height < first_rot {
+        RandomXEpochInfo {
+            epoch_index: 0,
+            blocks_into_epoch: height,
+            blocks_until_rotation: first_rot - height,
+            epoch_span: first_rot,
+            fraction: (height as f32 / first_rot as f32).clamp(0.0, 1.0),
+        }
+    } else {
+        let epoch_index = (height - RANDOMX_EPOCH_LAG) / RANDOMX_EPOCH_LENGTH;
+        let epoch_start = epoch_index * RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+        let next_rot = (epoch_index + 1) * RANDOMX_EPOCH_LENGTH + RANDOMX_EPOCH_LAG;
+        let into = height.saturating_sub(epoch_start);
+        let until = next_rot.saturating_sub(height);
+        RandomXEpochInfo {
+            epoch_index,
+            blocks_into_epoch: into,
+            blocks_until_rotation: until,
+            epoch_span: RANDOMX_EPOCH_LENGTH,
+            fraction: (into as f32 / RANDOMX_EPOCH_LENGTH as f32).clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NetworkDifficultySummary {
+    pub next_bits: u32,
+    pub next_expected_hashes: f64,
+    pub tip_expected_hashes: f64,
+    pub genesis_expected_hashes: f64,
+    pub genesis_multiple: f64,
+    pub step_delta_pct: f64,
+}
+
+pub(crate) fn compute_network_difficulty_summary(
+    network: scruple::params::Network,
+    next_target_bits: u32,
+    series: &[BlockAnalyticsPoint],
+) -> NetworkDifficultySummary {
+    let genesis_bits = NetworkParams::for_network(network).initial_target_bits;
+    let genesis_expected_hashes = target_expected_hashes(genesis_bits).max(1.0);
+    let next_expected_hashes = target_expected_hashes(next_target_bits).max(1.0);
+    let tip_expected_hashes = series
+        .last()
+        .map(|b| b.expected_hashes.max(1.0))
+        .unwrap_or(next_expected_hashes);
+    let step_delta_pct = if tip_expected_hashes > 0.0 {
+        ((next_expected_hashes - tip_expected_hashes) / tip_expected_hashes) * 100.0
+    } else {
+        0.0
+    };
+    NetworkDifficultySummary {
+        next_bits: next_target_bits,
+        next_expected_hashes,
+        tip_expected_hashes,
+        genesis_expected_hashes,
+        genesis_multiple: next_expected_hashes / genesis_expected_hashes,
+        step_delta_pct,
+    }
+}
+
+pub(crate) fn fmt_compact_num(n: f64) -> String {
     if n >= 1_000_000_000.0 {
         format!("{:.2}B", n / 1_000_000_000.0)
     } else if n >= 1_000_000.0 {
@@ -37,7 +314,7 @@ fn fmt_compact_num(n: f64) -> String {
     }
 }
 
-fn fmt_hashrate(hps: f64) -> String {
+pub(crate) fn fmt_hashrate(hps: f64) -> String {
     if hps >= 1_000_000.0 {
         format!("{:.2} MH/s", hps / 1_000_000.0)
     } else if hps >= 1_000.0 {
@@ -47,7 +324,7 @@ fn fmt_hashrate(hps: f64) -> String {
     }
 }
 
-fn fmt_duration_short(secs: u64) -> String {
+pub(crate) fn fmt_duration_short(secs: u64) -> String {
     if secs >= 86_400 {
         format!("{:.1}d", secs as f64 / 86_400.0)
     } else if secs >= 3_600 {
@@ -59,7 +336,7 @@ fn fmt_duration_short(secs: u64) -> String {
     }
 }
 
-fn now_unix_secs() -> u64 {
+pub(crate) fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -183,19 +460,14 @@ fn segment_color(idx: usize, p: &Palette) -> Color32 {
 
 impl ScrupleApp {
     pub(crate) fn tab_visualizer(&mut self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
-        let is_mining = self.miner.running.load(Ordering::Relaxed)
-            || self.miner.single_running.load(Ordering::Relaxed);
-        let hps = self.miner.hashrate.load(Ordering::Relaxed);
-        let total_hashes = self.miner.total_hashes.load(Ordering::Relaxed);
-
-        let expected_hashes = target_expected_hashes(snap.target_bits).max(1.0);
+        let diff_summary = compute_network_difficulty_summary(
+            self.network,
+            snap.target_bits,
+            &snap.analytics.block_series,
+        );
+        let expected_hashes = diff_summary.next_expected_hashes;
         let net_hps = snap.analytics.current_implied_hashrate;
-        let expected_secs = if hps > 0 {
-            Some(expected_hashes / (hps as f64))
-        } else {
-            None
-        };
-        let avg_cadence = snap.analytics.avg_block_interval_secs.round() as u64;
+        let epoch = compute_randomx_epoch_info(snap.height);
 
         egui::ScrollArea::vertical()
             .id_salt("visualizer_scroll")
@@ -206,104 +478,91 @@ impl ScrupleApp {
                 let avail_w = (ui.available_width() - 6.0).max(320.0);
                 ui.set_max_width(avail_w);
 
-                // -------------------------------------------------------- TOP KPI STRIP
-                let miner_val = if is_mining {
-                    fmt_hashrate(hps as f64)
-                } else {
-                    "Idle".to_string()
-                };
-                let miner_sub = format!(
-                    "{} · {}t",
-                    if self.miner_full_mem {
-                        "Full-Mem"
-                    } else {
-                        "Light"
-                    },
-                    self.miner_threads,
+                // TOP 4-TILE NETWORK SUMMARY STRIP DIRECTLY ON CANVAS
+                let tip_val = format!("#{}", snap.height);
+                let tip_sub = format!(
+                    "{} peers · {} mempool",
+                    snap.peer_infos.len(),
+                    snap.mempool_len
                 );
                 let net_val = fmt_hashrate(net_hps);
-                let net_sub = format!("~{} hashes / block", fmt_compact_num(expected_hashes));
-                let eta_val = expected_secs
-                    .map(|s| fmt_duration_short(s as u64))
-                    .unwrap_or_else(|| "—".into());
-                let share_pct = if net_hps > 0.0 && hps > 0 {
-                    format!("{:.2}% of network", (hps as f64 / net_hps) * 100.0)
-                } else {
-                    "Start miner on Overview".into()
-                };
                 let target_block_time =
                     NetworkParams::for_network(self.network).target_block_time_secs;
-                let cad_val = fmt_duration_short(avg_cadence);
-                let cad_sub = format!(
-                    "Target {} · {} blocks",
-                    fmt_duration_short(target_block_time),
-                    snap.analytics.block_series.len()
+                let net_sub = format!(
+                    "Avg {} / {} target",
+                    fmt_duration_short(snap.analytics.avg_block_interval_secs.round() as u64),
+                    fmt_target_compact(target_block_time),
                 );
-                let cad_col = if avg_cadence <= target_block_time + 30 {
-                    p.success
+                let diff_val = fmt_compact_num(expected_hashes);
+                let delta_sign = if diff_summary.step_delta_pct >= 0.0 {
+                    "+"
                 } else {
-                    p.warning
+                    ""
                 };
+                let diff_sub = format!(
+                    "0x{:08x} · {:.2}× gen · {delta_sign}{:.1}%",
+                    diff_summary.next_bits,
+                    diff_summary.genesis_multiple,
+                    diff_summary.step_delta_pct,
+                );
+                let epoch_val = format!("Epoch #{}", epoch.epoch_index);
+                let epoch_sub = format!(
+                    "{}/{} blk · rotates in {}",
+                    epoch.blocks_into_epoch, epoch.epoch_span, epoch.blocks_until_rotation
+                );
 
                 metric_tile_grid(
                     ui,
                     p,
                     &[
                         MetricTile {
-                            title: "Your Hashrate",
-                            value: &miner_val,
-                            subtitle: Some(&miner_sub),
-                            accent: if is_mining { p.success } else { p.text_muted },
+                            title: "Chain Tip",
+                            value: &tip_val,
+                            subtitle: Some(&tip_sub),
+                            accent: p.info,
                         },
                         MetricTile {
-                            title: "Network Hashrate",
+                            title: "Implied Hashrate",
                             value: &net_val,
                             subtitle: Some(&net_sub),
                             accent: p.accent,
                         },
                         MetricTile {
-                            title: "Expected Time / Block",
-                            value: &eta_val,
-                            subtitle: Some(&share_pct),
-                            accent: p.info,
+                            title: "Network Difficulty",
+                            value: &diff_val,
+                            subtitle: Some(&diff_sub),
+                            accent: if diff_summary.step_delta_pct >= 0.0 {
+                                p.warning
+                            } else {
+                                p.success
+                            },
                         },
                         MetricTile {
-                            title: "Avg Block Cadence",
-                            value: &cad_val,
-                            subtitle: Some(&cad_sub),
-                            accent: cad_col,
+                            title: "RandomX Epoch",
+                            value: &epoch_val,
+                            subtitle: Some(&epoch_sub),
+                            accent: p.info,
                         },
                     ],
-                    175.0,
+                    155.0,
                 );
 
-                // -------------------------------------------------------- #5 BLOCK PULSE & MATURITY
-                self.render_block_pulse_card(ui, snap, p);
-
-                // -------------------------------------------------------- #2 SOLO MINER ODDS RADAR
-                self.render_odds_radar_card(ui, p, is_mining, hps, total_hashes, expected_hashes);
-
-                // -------------------------------------------------------- #3 HASHRATE & CADENCE CHARTS
-                if avail_w >= 820.0 {
-                    ui.columns(2, |cols| {
-                        self.render_network_hashrate_card(
-                            &mut cols[0],
+                match self.visualizer_view {
+                    VisualizerView::NetworkPow => {
+                        self.render_network_pow_card(
+                            ui,
+                            snap.height,
+                            snap.target_bits,
+                            &diff_summary,
                             &snap.analytics.block_series,
                             p,
                         );
-                        self.render_block_cadence_card(
-                            &mut cols[1],
-                            &snap.analytics.block_series,
-                            p,
-                        );
-                    });
-                } else {
-                    self.render_network_hashrate_card(ui, &snap.analytics.block_series, p);
-                    self.render_block_cadence_card(ui, &snap.analytics.block_series, p);
+                        self.render_block_cadence_card(ui, &snap.analytics.block_series, p);
+                    }
+                    VisualizerView::Supply => {
+                        self.render_rich_list_and_dominance(ui, snap, p);
+                    }
                 }
-
-                // -------------------------------------------------------- #4 RICH LIST & MINER DOMINANCE
-                self.render_rich_list_and_dominance(ui, snap, p);
 
                 ui.add_space(8.0);
             });
@@ -311,7 +570,7 @@ impl ScrupleApp {
 
     // ---------------------------------------------------------------- #5 Block Pulse & Maturity
 
-    fn render_block_pulse_card(&self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
+    pub(crate) fn render_block_pulse_card(&self, ui: &mut Ui, snap: &UiSnapshot, p: &Palette) {
         let now = now_unix_secs();
         let last_block = snap.analytics.block_series.last();
         let age_secs = last_block
@@ -332,11 +591,15 @@ impl ScrupleApp {
         let immature_coins = collect_immature_coinbases(&snap.utxos, snap.height, maturity);
 
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                status_dot(ui, pulse_col, true);
-                card_eyebrow(ui, p, "Live Block Pulse & Network Health");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            toolbar_row(
+                ui,
+                24.0,
+                250.0,
+                |ui| {
+                    status_dot(ui, pulse_col, true);
+                    card_eyebrow(ui, p, "Live Block Pulse & Network Health");
+                },
+                |ui| {
                     pill_badge(
                         ui,
                         p,
@@ -364,41 +627,64 @@ impl ScrupleApp {
                         pulse_col,
                         pulse_fresh,
                     );
-                });
-            });
+                },
+            );
 
             ui.add_space(10.0);
 
             if let Some(b) = last_block {
-                inset_well(ui, p, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        ui.label(
-                            RichText::new(format!("Last block #{}", b.height))
-                                .font(FontId::new(13.0, font_bold()))
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} ago", fmt_duration_short(age_secs)))
-                                .font(FontId::new(12.5, font_semibold()))
-                                .color(pulse_col),
-                        );
-                        ui.label(
-                            RichText::new(format!("{} tx · {} B", b.tx_count, b.bytes))
-                                .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(p.text_secondary),
-                        );
-                        ui.label(
-                            RichText::new(format!("Winner: {}", short(&b.miner_address, 12)))
-                                .font(FontId::new(11.5, FontFamily::Monospace))
-                                .color(p.text_muted),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    let target_frac = (age_secs as f32 / target_block_time.max(1) as f32).min(1.0);
-                    progress_bar(ui, p, target_frac, pulse_col, 6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.label(
+                        RichText::new(format!("Last block #{}", b.height))
+                            .font(FontId::new(13.0, font_bold()))
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} ago", fmt_duration_short(age_secs)))
+                            .font(FontId::new(12.5, font_semibold()))
+                            .color(pulse_col),
+                    );
+                    ui.label(
+                        RichText::new(format!("{} tx · {} B", b.tx_count, b.bytes))
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(format!("Winner: {}", short(&b.miner_address, 12)))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(p.text_muted),
+                    );
                 });
+                ui.add_space(6.0);
+                let target_frac = (age_secs as f32 / target_block_time.max(1) as f32).min(1.0);
+                progress_bar(ui, p, target_frac, pulse_col, 6.0);
             }
+
+            let epoch = compute_randomx_epoch_info(snap.height);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "RandomX Epoch #{} ({}/{} blocks)",
+                        epoch.epoch_index, epoch.blocks_into_epoch, epoch.epoch_span
+                    ))
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(p.text_secondary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Seed rotates in {} blk",
+                            epoch.blocks_until_rotation
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            progress_bar(ui, p, epoch.fraction, p.info, 5.0);
 
             if !immature_coins.is_empty() {
                 ui.add_space(8.0);
@@ -453,16 +739,17 @@ impl ScrupleApp {
         });
     }
 
-    // ---------------------------------------------------------------- #2 Solo Miner Odds Radar
+    // ---------------------------------------------------------------- #2 Odds Radar (Machine / Pool / Both)
 
     #[allow(clippy::too_many_arguments)]
-    fn render_odds_radar_card(
+    pub(crate) fn render_odds_radar_card(
         &self,
         ui: &mut Ui,
         p: &Palette,
         is_mining: bool,
         hps: u64,
         total_hashes: u64,
+        local_best_diff: u64,
         expected_hashes: f64,
     ) {
         let session_prob = if total_hashes > 0 {
@@ -473,10 +760,14 @@ impl ScrupleApp {
         let session_pct = session_prob * 100.0;
 
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "Solo Miner Poisson Odds Radar");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            toolbar_row(
+                ui,
+                24.0,
+                310.0,
+                |ui| {
+                    card_eyebrow(ui, p, "Solo Machine Poisson Odds Radar");
+                },
+                |ui| {
                     pill_badge(
                         ui,
                         p,
@@ -493,58 +784,63 @@ impl ScrupleApp {
                         &format!("Session: {} hashes", fmt_compact_num(total_hashes as f64)),
                         p.info,
                     );
-                });
-            });
+                    if local_best_diff > 0 {
+                        pill_badge(
+                            ui,
+                            p,
+                            &format!("Best Roll 1-in-{}", fmt_compact_num(local_best_diff as f64)),
+                            p.accent,
+                        );
+                    }
+                },
+            );
 
             ui.add_space(10.0);
 
-            // Cumulative Session Odds Meter
-            inset_well(ui, p, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Cumulative Session Block Odds:")
-                            .font(FontId::new(12.5, font_semibold()))
-                            .color(p.text_secondary),
-                    );
-                    let session_txt = if total_hashes > 0 {
-                        format!(
-                            "{:.2}% across {} hashes ({:.1}% of 1 expected block)",
-                            session_pct,
-                            fmt_compact_num(total_hashes as f64),
-                            (total_hashes as f64 / expected_hashes) * 100.0
-                        )
-                    } else {
-                        "No hashes yet — start mining on Overview".into()
-                    };
-                    ui.label(
-                        RichText::new(session_txt)
-                            .font(FontId::new(12.5, font_bold()))
-                            .color(if session_pct >= 50.0 {
-                                p.success
-                            } else if total_hashes > 0 {
-                                p.accent
-                            } else {
-                                p.text_muted
-                            }),
-                    );
-                });
-                ui.add_space(6.0);
-                progress_bar(
-                    ui,
-                    p,
-                    session_prob as f32,
-                    if session_pct >= 50.0 {
-                        p.success
-                    } else {
-                        p.accent
-                    },
-                    10.0,
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Cumulative Session Block Odds:")
+                        .font(FontId::new(12.5, font_semibold()))
+                        .color(p.text_secondary),
+                );
+                let session_txt = if total_hashes > 0 {
+                    format!(
+                        "{:.2}% across {} hashes ({:.1}% of 1 expected block)",
+                        session_pct,
+                        fmt_compact_num(total_hashes as f64),
+                        (total_hashes as f64 / expected_hashes) * 100.0
+                    )
+                } else {
+                    "No local solo hashes yet — click Start Solo Mining above".into()
+                };
+                ui.label(
+                    RichText::new(session_txt)
+                        .font(FontId::new(12.5, font_bold()))
+                        .color(if session_pct >= 50.0 {
+                            p.success
+                        } else if total_hashes > 0 {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        }),
                 );
             });
+            ui.add_space(6.0);
+            progress_bar(
+                ui,
+                p,
+                session_prob as f32,
+                if session_pct >= 50.0 {
+                    p.success
+                } else {
+                    p.accent
+                },
+                10.0,
+            );
 
             ui.add_space(10.0);
+            hairline(ui, p);
 
-            // Poisson Win Probabilities + Live H/s Sparkline (responsive 2-col or stacked)
             let render_odds = |ui: &mut Ui| {
                 ui.label(
                     RichText::new("Chance of Finding >= 1 Block")
@@ -561,8 +857,7 @@ impl ScrupleApp {
                 ];
                 for (label, secs) in windows {
                     let prob = if hps > 0 {
-                        let lambda = (hps as f64 * secs) / expected_hashes;
-                        (1.0 - (-lambda).exp()).clamp(0.0, 1.0)
+                        (1.0 - (-(hps as f64 * secs) / expected_hashes).exp()).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
@@ -605,7 +900,7 @@ impl ScrupleApp {
             let render_spark = |ui: &mut Ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Live Hashrate Telemetry")
+                        RichText::new("This Machine Hashrate")
                             .font(FontId::new(12.0, font_semibold()))
                             .color(p.text_secondary),
                     );
@@ -625,13 +920,13 @@ impl ScrupleApp {
                         );
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 let samples: Vec<u64> = self.hashrate_history.iter().copied().collect();
                 sparkline_chart(
                     ui,
                     p,
                     &samples,
-                    if is_mining { p.success } else { p.accent },
+                    if is_mining { p.success } else { p.info },
                     86.0,
                 );
             };
@@ -649,39 +944,113 @@ impl ScrupleApp {
         });
     }
 
-    // ---------------------------------------------------------------- #3 Network Hashrate Chart
+    // ---------------------------------------------------------------- #2 Consolidated LWMA PoW Card
 
-    fn render_network_hashrate_card(
+    fn render_network_pow_card(
         &self,
         ui: &mut Ui,
+        tip_height: u64,
+        next_target_bits: u32,
+        diff_summary: &NetworkDifficultySummary,
         series: &[BlockAnalyticsPoint],
         p: &Palette,
     ) {
+        let delta_sign = if diff_summary.step_delta_pct >= 0.0 {
+            "+"
+        } else {
+            ""
+        };
+        let delta_col = if diff_summary.step_delta_pct > 0.5 {
+            p.warning
+        } else if diff_summary.step_delta_pct < -0.5 {
+            p.success
+        } else {
+            p.info
+        };
+        let last_hps = series.last().map(|b| b.implied_hashrate).unwrap_or(0.0);
+
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "Implied Network Hashrate (60-Block LWMA)");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if let Some(last) = series.last() {
-                        pill_badge(ui, p, &fmt_hashrate(last.implied_hashrate), p.accent);
+            toolbar_row(
+                ui,
+                26.0,
+                340.0,
+                |ui| {
+                    card_eyebrow(
+                        ui,
+                        p,
+                        "Network Difficulty & Implied Hashrate (60-Block LWMA)",
+                    );
+                },
+                |ui| {
+                    pill_badge(
+                        ui,
+                        p,
+                        &format!("{delta_sign}{:.1}% next", diff_summary.step_delta_pct),
+                        delta_col,
+                    );
+                    pill_badge(
+                        ui,
+                        p,
+                        &format!("{:.2}× genesis", diff_summary.genesis_multiple),
+                        p.text_secondary,
+                    );
+                    if last_hps > 0.0 {
+                        pill_badge(ui, p, &fmt_hashrate(last_hps), p.accent);
                     }
-                });
+                    pill_badge(
+                        ui,
+                        p,
+                        &format!(
+                            "Next #{} · {} (0x{:08x})",
+                            tip_height.saturating_add(1),
+                            fmt_compact_num(diff_summary.next_expected_hashes),
+                            next_target_bits
+                        ),
+                        p.info,
+                    );
+                },
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
+                for (dot_col, lbl) in [
+                    (p.info, "Difficulty (expected hashes)".to_owned()),
+                    (
+                        p.accent,
+                        format!(
+                            "Implied Network Hashrate ({})",
+                            if last_hps > 0.0 {
+                                fmt_hashrate(last_hps)
+                            } else {
+                                "—".to_owned()
+                            }
+                        ),
+                    ),
+                    (
+                        delta_col,
+                        format!("LWMA Projected Next #{}", tip_height.saturating_add(1)),
+                    ),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(dr.center(), 3.5, dot_col);
+                        ui.label(
+                            RichText::new(lbl)
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(p.text_secondary),
+                        );
+                    });
+                }
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             let width = ui.available_width().max(200.0);
-            let height = 160.0;
+            let height = 175.0;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
             let painter = ui.painter();
 
-            painter.rect(
-                rect,
-                CornerRadius::same(8),
-                p.bg_inset,
-                Stroke::new(1.0, p.border_subtle),
-                egui::StrokeKind::Inside,
-            );
-
-            if series.len() < 2 {
+            if series.is_empty() {
                 painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
@@ -689,90 +1058,211 @@ impl ScrupleApp {
                     FontId::new(12.0, FontFamily::Proportional),
                     p.text_muted,
                 );
-                return;
-            }
+            } else {
+                let inner = rect.shrink2(Vec2::new(4.0, 16.0));
+                let mut min_d = diff_summary.next_expected_hashes;
+                let mut max_d = diff_summary.next_expected_hashes;
+                let mut min_h = f64::MAX;
+                let mut max_h = 0.0_f64;
+                for pt in series {
+                    let d = pt.expected_hashes.max(1.0);
+                    min_d = min_d.min(d);
+                    max_d = max_d.max(d);
+                    min_h = min_h.min(pt.implied_hashrate);
+                    max_h = max_h.max(pt.implied_hashrate);
+                }
+                let lo_d = (min_d * 0.90).max(0.0);
+                let hi_d = (max_d * 1.08).max(lo_d + 1.0);
+                let span_d = hi_d - lo_d;
 
-            let pad = Vec2::new(10.0, 14.0);
-            let inner = rect.shrink2(pad);
-            let mut min_v = f64::MAX;
-            let mut max_v = 0.0_f64;
-            for pt in series {
-                min_v = min_v.min(pt.implied_hashrate);
-                max_v = max_v.max(pt.implied_hashrate);
-            }
-            let lo = (min_v * 0.90).max(0.0);
-            let hi = (max_v * 1.08).max(lo + 1.0);
-            let span = hi - lo;
+                let lo_h = (min_h * 0.90).max(0.0);
+                let hi_h = (max_h * 1.08).max(lo_h + 1.0);
+                let span_h = hi_h - lo_h;
 
-            // Horizontal reference lines
-            for frac in [0.25_f32, 0.5, 0.75] {
-                let y = inner.max.y - inner.height() * frac;
-                painter.line_segment(
-                    [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
-                    Stroke::new(1.0, p.border_subtle),
-                );
-            }
-
-            let step_x = inner.width() / (series.len() - 1) as f32;
-            let mut pts: Vec<Pos2> = Vec::with_capacity(series.len());
-            for (i, b) in series.iter().enumerate() {
-                let x = inner.min.x + i as f32 * step_x;
-                let norm = ((b.implied_hashrate - lo) / span).clamp(0.0, 1.0) as f32;
-                let y = inner.max.y - norm * inner.height();
-                pts.push(Pos2::new(x, y));
-            }
-
-            // Subtle area fill under curve
-            let fill_col =
-                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 36);
-            for w in pts.windows(2) {
-                let quad = vec![
-                    w[0],
-                    w[1],
-                    Pos2::new(w[1].x, inner.max.y),
-                    Pos2::new(w[0].x, inner.max.y),
-                ];
-                painter.add(egui::Shape::convex_polygon(quad, fill_col, Stroke::NONE));
-            }
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, p.accent)));
-
-            // Min / Max corner labels
-            painter.text(
-                Pos2::new(inner.min.x + 2.0, inner.min.y - 2.0),
-                egui::Align2::LEFT_TOP,
-                format!("Peak {}", fmt_hashrate(max_v)),
-                FontId::new(10.0, FontFamily::Monospace),
-                p.text_muted,
-            );
-            painter.text(
-                Pos2::new(inner.min.x + 2.0, inner.max.y + 1.0),
-                egui::Align2::LEFT_BOTTOM,
-                format!("Low {}", fmt_hashrate(min_v)),
-                FontId::new(10.0, FontFamily::Monospace),
-                p.text_muted,
-            );
-
-            // Hover crosshair & tooltip
-            if let Some(pos) = resp.hover_pos() {
-                let rel = ((pos.x - inner.min.x) / step_x).round() as isize;
-                if rel >= 0 && (rel as usize) < series.len() {
-                    let idx = rel as usize;
-                    let b = &series[idx];
-                    let pt = pts[idx];
+                for frac in [0.0_f32, 0.25, 0.5, 0.75] {
+                    let y = inner.max.y - inner.height() * frac;
                     painter.line_segment(
-                        [Pos2::new(pt.x, inner.min.y), Pos2::new(pt.x, inner.max.y)],
-                        Stroke::new(1.0, p.border_default),
+                        [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
+                        Stroke::new(1.0, p.border_subtle),
                     );
-                    painter.circle_filled(pt, 4.0, p.accent);
-                    resp.on_hover_text(format!(
-                        "Block #{}\nImplied Hashrate: {}\nDifficulty: ~{} hashes\nTarget Bits: 0x{:08x}",
-                        b.height,
-                        fmt_hashrate(b.implied_hashrate),
-                        fmt_compact_num(b.expected_hashes),
-                        b.target_bits
+                }
+
+                let total_pts = series.len() + 1; // +1 for projected Next Block #{tip_height + 1}
+                let step_x = inner.width() / (total_pts.saturating_sub(1).max(1)) as f32;
+                let mut diff_pts: Vec<Pos2> = Vec::with_capacity(series.len());
+                let mut hps_pts: Vec<Pos2> = Vec::with_capacity(series.len());
+                for (i, b) in series.iter().enumerate() {
+                    let x = inner.min.x + i as f32 * step_x;
+                    let norm_d =
+                        ((b.expected_hashes.max(1.0) - lo_d) / span_d).clamp(0.0, 1.0) as f32;
+                    let norm_h = ((b.implied_hashrate - lo_h) / span_h).clamp(0.0, 1.0) as f32;
+                    diff_pts.push(Pos2::new(x, inner.max.y - norm_d * inner.height()));
+                    hps_pts.push(Pos2::new(x, inner.max.y - norm_h * inner.height()));
+                }
+                let next_norm =
+                    ((diff_summary.next_expected_hashes - lo_d) / span_d).clamp(0.0, 1.0) as f32;
+                let next_pt = Pos2::new(
+                    inner.min.x + series.len() as f32 * step_x,
+                    inner.max.y - next_norm * inner.height(),
+                );
+
+                let diff_fill =
+                    Color32::from_rgba_unmultiplied(p.info.r(), p.info.g(), p.info.b(), 28);
+                for w in diff_pts.windows(2) {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            w[0],
+                            w[1],
+                            Pos2::new(w[1].x, inner.max.y),
+                            Pos2::new(w[0].x, inner.max.y),
+                        ],
+                        diff_fill,
+                        Stroke::NONE,
                     ));
                 }
+                if let Some(&last_hist) = diff_pts.last() {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            last_hist,
+                            next_pt,
+                            Pos2::new(next_pt.x, inner.max.y),
+                            Pos2::new(last_hist.x, inner.max.y),
+                        ],
+                        Color32::from_rgba_unmultiplied(
+                            delta_col.r(),
+                            delta_col.g(),
+                            delta_col.b(),
+                            24,
+                        ),
+                        Stroke::NONE,
+                    ));
+                    painter.line_segment([last_hist, next_pt], Stroke::new(2.0, delta_col));
+                }
+                if diff_pts.len() >= 2 {
+                    painter.add(egui::Shape::line(
+                        diff_pts.clone(),
+                        Stroke::new(2.0, p.info),
+                    ));
+                }
+                if hps_pts.len() >= 2 {
+                    painter.add(egui::Shape::line(
+                        hps_pts.clone(),
+                        Stroke::new(2.0, p.accent),
+                    ));
+                }
+                painter.circle_filled(next_pt, 4.0, delta_col);
+
+                painter.text(
+                    Pos2::new(inner.min.x + 2.0, inner.min.y - 3.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("Peak {} hashes", fmt_compact_num(max_d)),
+                    FontId::new(10.0, FontFamily::Monospace),
+                    p.info,
+                );
+                painter.text(
+                    Pos2::new(inner.min.x + 2.0, inner.max.y + 2.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("Low {} hashes", fmt_compact_num(min_d)),
+                    FontId::new(10.0, FontFamily::Monospace),
+                    p.text_muted,
+                );
+                if max_h > 0.0 {
+                    painter.text(
+                        Pos2::new(inner.max.x - 2.0, inner.min.y - 3.0),
+                        egui::Align2::RIGHT_TOP,
+                        format!("Peak {}", fmt_hashrate(max_h)),
+                        FontId::new(10.0, FontFamily::Monospace),
+                        p.accent,
+                    );
+                    painter.text(
+                        Pos2::new(inner.max.x - 2.0, inner.max.y + 2.0),
+                        egui::Align2::RIGHT_BOTTOM,
+                        format!("Low {}", fmt_hashrate(min_h)),
+                        FontId::new(10.0, FontFamily::Monospace),
+                        p.text_muted,
+                    );
+                }
+
+                if let Some(pos) = resp.hover_pos() {
+                    let rel = ((pos.x - inner.min.x) / step_x).round() as isize;
+                    if rel >= 0 && (rel as usize) < series.len() {
+                        let idx = rel as usize;
+                        let b = &series[idx];
+                        let pt_d = diff_pts[idx];
+                        let pt_h = hps_pts[idx];
+                        let prev_hashes = if idx > 0 {
+                            series[idx - 1].expected_hashes.max(1.0)
+                        } else {
+                            b.expected_hashes.max(1.0)
+                        };
+                        let step_pct = ((b.expected_hashes - prev_hashes) / prev_hashes) * 100.0;
+                        let gen_mult =
+                            b.expected_hashes / diff_summary.genesis_expected_hashes.max(1.0);
+                        painter.line_segment(
+                            [
+                                Pos2::new(pt_d.x, inner.min.y),
+                                Pos2::new(pt_d.x, inner.max.y),
+                            ],
+                            Stroke::new(1.0, p.border_default),
+                        );
+                        painter.circle_filled(pt_d, 4.0, p.info);
+                        painter.circle_filled(pt_h, 4.0, p.accent);
+                        resp.on_hover_text(format!(
+                            "Block #{}\nDifficulty: ~{} hashes ({:.2}× genesis)\nImplied Hashrate: {}\nStep Delta: {:+.2}%\nTarget Bits: 0x{:08x}\nInterval: {}",
+                            b.height,
+                            fmt_compact_num(b.expected_hashes),
+                            gen_mult,
+                            fmt_hashrate(b.implied_hashrate),
+                            step_pct,
+                            b.target_bits,
+                            b.interval_secs
+                                .map(fmt_duration_short)
+                                .unwrap_or_else(|| "—".into())
+                        ));
+                    } else if rel as usize == series.len() {
+                        painter.line_segment(
+                            [
+                                Pos2::new(next_pt.x, inner.min.y),
+                                Pos2::new(next_pt.x, inner.max.y),
+                            ],
+                            Stroke::new(1.0, p.border_default),
+                        );
+                        resp.on_hover_text(format!(
+                            "Projected Next Block #{}\nLWMA Difficulty: ~{} hashes ({:.2}× genesis)\nRetarget vs Tip: {:+.2}%\nTarget Bits: 0x{:08x}",
+                            tip_height.saturating_add(1),
+                            fmt_compact_num(diff_summary.next_expected_hashes),
+                            diff_summary.genesis_multiple,
+                            diff_summary.step_delta_pct,
+                            next_target_bits
+                        ));
+                    }
+                }
             }
+
+            let epoch = compute_randomx_epoch_info(tip_height);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "RandomX Epoch #{} ({}/{} blocks)",
+                        epoch.epoch_index, epoch.blocks_into_epoch, epoch.epoch_span
+                    ))
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(p.text_secondary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Seed rotates in {} blk",
+                            epoch.blocks_until_rotation
+                        ))
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            progress_bar(ui, p, epoch.fraction, p.info, 5.0);
         });
     }
 
@@ -786,30 +1276,27 @@ impl ScrupleApp {
         let target_short = fmt_duration_short(target_secs);
 
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                card_eyebrow(
-                    ui,
-                    p,
-                    &format!("Block Interval Cadence vs {target_compact} Target"),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            toolbar_row(
+                ui,
+                24.0,
+                110.0,
+                |ui| {
+                    card_eyebrow(
+                        ui,
+                        p,
+                        &format!("Block Interval Cadence vs {target_compact} Target"),
+                    );
+                },
+                |ui| {
                     pill_badge(ui, p, &format!("Target {target_short}"), p.success);
-                });
-            });
+                },
+            );
             ui.add_space(10.0);
 
             let width = ui.available_width().max(200.0);
             let height = 160.0;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
             let painter = ui.painter();
-
-            painter.rect(
-                rect,
-                CornerRadius::same(8),
-                p.bg_inset,
-                Stroke::new(1.0, p.border_subtle),
-                egui::StrokeKind::Inside,
-            );
 
             let bars: Vec<(&BlockAnalyticsPoint, u64)> = series
                 .iter()
@@ -826,7 +1313,14 @@ impl ScrupleApp {
                 return;
             }
 
-            let inner = rect.shrink2(Vec2::new(10.0, 14.0));
+            let inner = rect.shrink2(Vec2::new(4.0, 14.0));
+            painter.line_segment(
+                [
+                    Pos2::new(inner.min.x, inner.max.y),
+                    Pos2::new(inner.max.x, inner.max.y),
+                ],
+                Stroke::new(1.0, p.border_subtle),
+            );
             let max_cap = target_secs.saturating_mul(6).max(60);
             let max_secs = bars
                 .iter()
@@ -900,10 +1394,14 @@ impl ScrupleApp {
 
         // 1. Supply Concentration Stacked Bar + Recent Dominance
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "Supply Concentration & Recent Miner Dominance");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            toolbar_row(
+                ui,
+                24.0,
+                250.0,
+                |ui| {
+                    card_eyebrow(ui, p, "Supply Concentration & Recent Miner Dominance");
+                },
+                |ui| {
                     pill_badge(
                         ui,
                         p,
@@ -916,8 +1414,8 @@ impl ScrupleApp {
                         &format!("{} solo-block addrs", a.single_coin_addresses),
                         p.success,
                     );
-                });
-            });
+                },
+            );
 
             ui.add_space(10.0);
 
@@ -1030,16 +1528,21 @@ impl ScrupleApp {
 
         // 2. Top 15 Address Rich List Table
         card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                card_eyebrow(ui, p, "On-Chain Address Rich List (Top 15)");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            toolbar_row(
+                ui,
+                24.0,
+                135.0,
+                |ui| {
+                    card_eyebrow(ui, p, "On-Chain Address Rich List (Top 15)");
+                },
+                |ui| {
                     ui.label(
                         RichText::new("Click any address to copy")
                             .font(FontId::new(11.0, FontFamily::Proportional))
                             .color(p.text_muted),
                     );
-                });
-            });
+                },
+            );
             ui.add_space(8.0);
 
             if a.rich_list.is_empty() {
@@ -1057,158 +1560,113 @@ impl ScrupleApp {
             }
 
             let mut copy_addr: Option<String> = None;
-            let table_w = ui.available_width().max(320.0);
-            let show_utxos = table_w >= 540.0;
-            let show_pattern = table_w >= 460.0;
-
-            let col_gap = 6.0_f32;
-            let c_rank = 36.0_f32;
-            let c_bal = (table_w * 0.20).clamp(96.0, 130.0);
-            let c_share = 58.0_f32;
-            let c_utxo = if show_utxos { 46.0_f32 } else { 0.0 };
-            let c_pat = if show_pattern { 88.0_f32 } else { 0.0 };
-            let active_cols = 4 + usize::from(show_utxos) + usize::from(show_pattern);
-            let fixed = c_rank
-                + c_bal
-                + c_share
-                + c_utxo
-                + c_pat
-                + col_gap * (active_cols as f32 - 1.0)
-                + 12.0;
-            let c_addr = (table_w - fixed).max(96.0);
-            let addr_keep = if c_addr >= 240.0 {
-                13
-            } else if c_addr >= 170.0 {
-                9
+            let inner_w = (ui.available_width() - LEDGER_PAD_X * 2.0 - 2.0).max(260.0);
+            let wide = inner_w >= 640.0;
+            let specs: Vec<(ColSpec, Align)> = if wide {
+                vec![
+                    (ColSpec::Fixed(44.0), Align::LEFT),
+                    (ColSpec::Flex(1.0, 180.0), Align::LEFT),
+                    (ColSpec::Fixed(164.0), Align::RIGHT),
+                    (ColSpec::Fixed(64.0), Align::RIGHT),
+                    (ColSpec::Fixed(58.0), Align::RIGHT),
+                    (ColSpec::Fixed(100.0), Align::LEFT),
+                ]
             } else {
-                6
+                vec![
+                    (ColSpec::Fixed(40.0), Align::LEFT),
+                    (ColSpec::Flex(1.0, 125.0), Align::LEFT),
+                    (ColSpec::Fixed(140.0), Align::RIGHT),
+                    (ColSpec::Fixed(58.0), Align::RIGHT),
+                ]
             };
-
-            // Full-width table header (strict fixed cell widths)
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = col_gap;
-                        let mut hdr_cell = |lbl: &str, w: f32| {
-                            ui.add_sized(
-                                [w, 18.0],
-                                egui::Label::new(
-                                    RichText::new(lbl)
-                                        .font(FontId::new(11.0, font_semibold()))
-                                        .color(p.text_muted),
-                                )
-                                .truncate(),
-                            );
-                        };
-                        hdr_cell("Rank", c_rank);
-                        hdr_cell("Address", c_addr);
-                        hdr_cell("Balance", c_bal);
-                        hdr_cell("Share", c_share);
-                        if show_utxos {
-                            hdr_cell("UTXOs", c_utxo);
-                        }
-                        if show_pattern {
-                            hdr_cell("Pattern", c_pat);
-                        }
-                    });
-                });
-            ui.add_space(3.0);
-            hairline(ui, p);
-            ui.add_space(4.0);
-
-            for (idx, r) in a.rich_list.iter().take(15).enumerate() {
-                let pct = (r.balance as f64 / total) * 100.0;
-                let row_bg = if idx % 2 == 1 {
-                    p.bg_inset
+            let (tracks, total_w) = resolve_tracks(inner_w, LEDGER_COL_GAP, &specs);
+            render_ledger_viewport(ui, "analytics_rich_list_ledger", total_w, |ui| {
+                if wide {
+                    render_locked_header(
+                        ui,
+                        p,
+                        &tracks,
+                        &["Rank", "Address", "Balance", "Share", "UTXOs", "Pattern"],
+                        total_w,
+                    );
                 } else {
-                    Color32::TRANSPARENT
-                };
-                egui::Frame::new()
-                    .fill(row_bg)
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(6, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = col_gap;
+                    render_locked_header(
+                        ui,
+                        p,
+                        &tracks,
+                        &["Rank", "Address", "Balance", "Share"],
+                        total_w,
+                    );
+                }
 
-                            ui.add_sized(
-                                [c_rank, 20.0],
-                                egui::Label::new(
+                for (idx, r) in a.rich_list.iter().take(15).enumerate() {
+                    let pct = (r.balance as f64 / total) * 100.0;
+                    let (tag, pat_col) = match classify_rich_pattern(r) {
+                        RichPattern::SoloBlock => ("Solo Block", p.success),
+                        RichPattern::StaticMiner => ("Static Miner", p.warning),
+                        RichPattern::MinerAndWallet => ("Miner + Tx", p.accent),
+                        RichPattern::Active => ("Active", p.info),
+                    };
+
+                    let row_resp = render_locked_row(
+                        ui,
+                        p,
+                        40.0,
+                        total_w,
+                        false,
+                        true,
+                        &tracks,
+                        |col_idx, ui, cell_rect| match col_idx {
+                            0 => {
+                                ui.label(
                                     RichText::new(format!("#{}", idx + 1))
                                         .font(FontId::new(12.0, font_bold()))
                                         .color(if idx < 3 { p.accent } else { p.text_secondary }),
-                                )
-                                .truncate(),
-                            );
-
-                            let addr_resp = ui
-                                .add_sized(
-                                    [c_addr, 20.0],
-                                    egui::Label::new(
-                                        RichText::new(short(&r.address, addr_keep))
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(p.text_primary),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(&r.address);
-                            if addr_resp.clicked() {
-                                copy_addr = Some(r.address.clone());
+                                );
                             }
-
-                            ui.add_sized(
-                                [c_bal, 20.0],
-                                egui::Label::new(
-                                    RichText::new(format!("{} {TICKER}", fmt_xsl(r.balance)))
-                                        .font(FontId::new(11.5, font_semibold()))
+                            1 => {
+                                let shown = fit_str_middle(
+                                    &r.address,
+                                    (cell_rect.width() - 8.0).max(90.0),
+                                    7.0,
+                                    8,
+                                );
+                                ui.label(
+                                    RichText::new(shown)
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
                                         .color(p.text_primary),
-                                )
-                                .truncate(),
-                            );
-
-                            ui.add_sized(
-                                [c_share, 20.0],
-                                egui::Label::new(
+                                );
+                            }
+                            2 => {
+                                tabular_xsl_label(ui, p, r.balance, None, p.text_primary, 12.0);
+                            }
+                            3 => {
+                                ui.label(
                                     RichText::new(format!("{pct:.2}%"))
                                         .font(FontId::new(11.5, FontFamily::Monospace))
                                         .color(p.text_secondary),
-                                )
-                                .truncate(),
-                            );
-
-                            if show_utxos {
-                                ui.add_sized(
-                                    [c_utxo, 20.0],
-                                    egui::Label::new(
-                                        RichText::new(r.utxo_count.to_string())
-                                            .font(FontId::new(11.5, FontFamily::Monospace))
-                                            .color(p.text_secondary),
-                                    )
-                                    .truncate(),
                                 );
                             }
-
-                            if show_pattern {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(c_pat, 20.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        let (tag, col) = match classify_rich_pattern(r) {
-                                            RichPattern::SoloBlock => ("Solo Block", p.success),
-                                            RichPattern::StaticMiner => ("Static Miner", p.warning),
-                                            RichPattern::MinerAndWallet => ("Miner + Tx", p.accent),
-                                            RichPattern::Active => ("Active", p.info),
-                                        };
-                                        pill_badge(ui, p, tag, col);
-                                    },
+                            4 if wide => {
+                                ui.label(
+                                    RichText::new(r.utxo_count.to_string())
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                        .color(p.text_secondary),
                                 );
                             }
-                        });
-                    });
-            }
+                            _ => {
+                                pill_badge(ui, p, tag, pat_col);
+                            }
+                        },
+                    );
+                    if row_resp
+                        .on_hover_text(format!("Click to copy {}", r.address))
+                        .clicked()
+                    {
+                        copy_addr = Some(r.address.clone());
+                    }
+                }
+            });
 
             if let Some(addr) = copy_addr {
                 ui.ctx().copy_text(addr.clone());
@@ -1359,5 +1817,97 @@ mod tests {
         assert_eq!(fmt_target_compact(300), "5m");
         assert_eq!(fmt_target_compact(90), "1m 30s");
         assert_eq!(fmt_target_compact(45), "45s");
+    }
+
+    #[test]
+    fn randomx_epoch_and_network_difficulty_helpers() {
+        let e0 = compute_randomx_epoch_info(736);
+        assert_eq!(e0.epoch_index, 0);
+        assert_eq!(e0.blocks_into_epoch, 736);
+        assert_eq!(e0.blocks_until_rotation, 2112 - 736);
+        assert_eq!(e0.epoch_span, 2112);
+
+        let e0_last = compute_randomx_epoch_info(2111);
+        assert_eq!(e0_last.epoch_index, 0);
+        assert_eq!(e0_last.blocks_until_rotation, 1);
+
+        let e1 = compute_randomx_epoch_info(2112);
+        assert_eq!(e1.epoch_index, 1);
+        assert_eq!(e1.blocks_into_epoch, 0);
+        assert_eq!(e1.blocks_until_rotation, 2048);
+        assert_eq!(e1.epoch_span, 2048);
+
+        let main_params = NetworkParams::for_network(scruple::params::Network::Mainnet);
+        let tip_pt = BlockAnalyticsPoint {
+            height: 736,
+            timestamp: 1_796_620_000,
+            interval_secs: Some(300),
+            target_bits: main_params.initial_target_bits,
+            expected_hashes: target_expected_hashes(main_params.initial_target_bits),
+            implied_hashrate: 3_495.0,
+            tx_count: 1,
+            bytes: 200,
+            miner_address: "xsl1test".into(),
+        };
+        let ds = compute_network_difficulty_summary(
+            scruple::params::Network::Mainnet,
+            0x1e07_ffff, // half target -> 2x harder than tip & genesis
+            &[tip_pt],
+        );
+        assert!(ds.genesis_multiple > 1.9 && ds.genesis_multiple < 2.1);
+        assert!(ds.step_delta_pct > 90.0 && ds.step_delta_pct < 110.0);
+    }
+
+    #[test]
+    fn merge_pool_telemetry_combines_ws_and_rest_cleanly() {
+        let ws = PoolStatusSnapshot {
+            connected: true,
+            pool_name: "Mycelium Pool".into(),
+            pool_url: "wss://pool.mycelium.social/ws".into(),
+            fee_bps: 100,
+            pool_hps: 1950,
+            pool_workers: 2,
+            pending_grains: 500_000,
+            accepted_shares: 12,
+            best_difficulty: 9_000,
+            ..Default::default()
+        };
+        let rest = PoolRestOverview {
+            pool_name: "Mycelium Pool".into(),
+            fee_bps: 100,
+            coinbase_maturity: 24,
+            min_payout_grains: 10_000_000,
+            active_workers: 3,
+            unique_miners_connected: 2,
+            pool_hashrate_hps: 1800,
+            blocks_found: 4,
+            blocks_confirmed: 3,
+            total_paid_grains: 297_000_000,
+            miner_account: Some(scruple::pool::PoolAccountSummary {
+                paid_grains: 99_000_000,
+                best_difficulty: 12_500,
+                ..Default::default()
+            }),
+            miner_workers: vec![scruple::pool::PoolWorkerSummary {
+                worker_name: "office-pc".into(),
+                ..Default::default()
+            }],
+            pool_hashrate_1h_hps: 1750,
+            estimated_pplns_share_pct: 52.0,
+            estimated_next_block_grains: 51_480_000,
+            ..Default::default()
+        };
+        let merged = merge_pool_telemetry(Some(&ws), Some(&rest), None, None, None);
+        assert!(merged.connected_ws);
+        assert!(merged.rest_ok);
+        assert_eq!(merged.pool_hps, 1950);
+        assert_eq!(merged.pool_hps_1h, 1750);
+        assert_eq!(merged.active_workers, 3);
+        assert_eq!(merged.pending_grains, 500_000);
+        assert_eq!(merged.paid_grains, 99_000_000);
+        assert_eq!(merged.best_difficulty, 12_500);
+        assert_eq!(merged.blocks_found, 4);
+        assert_eq!(merged.min_payout_grains, 10_000_000);
+        assert_eq!(merged.estimated_next_block_grains, 51_480_000);
     }
 }

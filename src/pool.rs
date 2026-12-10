@@ -4,7 +4,7 @@
 //! interoperate over TLS `wss://` (recommended) or plain `ws://` without proprietary extensions.
 
 use std::collections::{HashSet, VecDeque};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls_pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use tungstenite::http::Uri;
 use tungstenite::protocol::WebSocketConfig;
@@ -20,7 +21,9 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Connector, Error as WsError, Message, WebSocket};
 
 use crate::codec::Decoder;
-use crate::crypto::{parse_address, parse_address_for_network, Hash32};
+use crate::crypto::{
+    format_address, format_address_bech32m, parse_address, parse_address_for_network, Hash32,
+};
 use crate::params::Network;
 use crate::pow::{
     bits_to_target, effective_share_target, hash_difficulty_approx, PoolShareHit, RandomXMiner,
@@ -289,6 +292,545 @@ fn pool_tls_client_config() -> Arc<ClientConfig> {
                 .with_no_client_auth(),
         )
     }))
+}
+
+/// Connected worker summary returned by `scruple-pool` REST `/api/v1/stats` & `/api/v1/miner/{addr}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolWorkerSummary {
+    pub worker_id: String,
+    pub address_short: String,
+    pub worker_name: String,
+    pub agent: String,
+    pub reported_hps: u64,
+    pub share_difficulty: u64,
+    pub best_difficulty: u64,
+    pub connected_secs: u64,
+}
+
+/// Client/agent fleet aggregate returned by `scruple-pool` `/api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolClientAgentSummary {
+    pub agent: String,
+    pub workers: usize,
+    pub hashrate_hps: u64,
+    pub best_difficulty: u64,
+}
+
+/// Anonymous best-roll entry returned by `scruple-pool` `/api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolHighScoreEntry {
+    pub rank: usize,
+    pub best_difficulty: u64,
+    pub agent: String,
+    pub timestamp: u64,
+}
+
+/// Rolling pool hashrate sample returned by `scruple-pool` `/api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolHashratePoint {
+    pub timestamp: u64,
+    pub hashrate_hps: u64,
+    pub active_workers: usize,
+}
+
+/// Recent pool block summary returned by `scruple-pool` `/api/v1/blocks`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolBlockSummary {
+    pub height: u64,
+    pub hash_hex: String,
+    pub reward_grains: u64,
+    pub fee_grains: u64,
+    pub timestamp: u64,
+    pub status: String,
+    pub settled: bool,
+    pub effort_pct: f64,
+}
+
+/// Recent batch payout summary returned by `scruple-pool` `/api/v1/payouts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolPayoutSummary {
+    pub id: u64,
+    pub txid_hex: String,
+    pub total_grains: u64,
+    pub fee_paid_grains: u64,
+    pub recipient_count: usize,
+    pub timestamp: u64,
+}
+
+/// Per-address ledger summary returned by `scruple-pool` REST `/api/v1/miner/{addr}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolAccountSummary {
+    pub address: String,
+    pub pending_grains: u64,
+    pub paid_grains: u64,
+    pub accepted_shares: u64,
+    pub rejected_shares: u64,
+    pub best_difficulty: u64,
+    pub blocks_found: u64,
+    pub last_seen: u64,
+}
+
+/// Combined REST telemetry snapshot fetched from a `scruple-pool` server
+/// (`/api/v1/stats`, `/api/v1/blocks`, `/api/v1/payouts`, and `/api/v1/miner/{addr}`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PoolRestOverview {
+    pub pool_name: String,
+    pub network: String,
+    pub fee_bps: u16,
+    pub coinbase_maturity: u64,
+    pub min_payout_grains: u64,
+    pub height: u64,
+    pub network_target_bits: String,
+    pub active_workers: usize,
+    pub unique_miners_connected: usize,
+    pub pool_hashrate_hps: u64,
+    pub pool_hashrate_1h_hps: u64,
+    pub uptime_secs: u64,
+    pub round_shares: u64,
+    pub pool_round_shares: u64,
+    pub pool_round_work: u64,
+    pub current_effort_pct: f64,
+    pub expected_block_eta_secs: u64,
+    pub pool_network_share_pct: f64,
+    pub blocks_found: usize,
+    pub blocks_confirmed: usize,
+    pub total_paid_grains: u64,
+    pub active_worker_list: Vec<PoolWorkerSummary>,
+    pub client_agents: Vec<PoolClientAgentSummary>,
+    pub high_scores: Vec<PoolHighScoreEntry>,
+    pub hashrate_history: Vec<PoolHashratePoint>,
+    pub miner_found: bool,
+    pub miner_account: Option<PoolAccountSummary>,
+    pub miner_workers: Vec<PoolWorkerSummary>,
+    pub estimated_pplns_share_pct: f64,
+    pub estimated_next_block_grains: u64,
+    pub recent_blocks: Vec<PoolBlockSummary>,
+    pub recent_payouts: Vec<PoolPayoutSummary>,
+}
+
+const MAX_POOL_HTTP_BYTES: usize = 256 * 1024;
+const POOL_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Parse a `ws://`, `wss://`, `http://`, or `https://` pool URL into
+/// `(use_tls, host, port, base_prefix)` suitable for `/api/v1/*` requests.
+pub fn derive_pool_http_endpoint(pool_ws_url: &str) -> Result<(bool, String, u16, String), String> {
+    let trimmed = pool_ws_url.trim();
+    let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (false, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!(
+            "unsupported pool URL scheme in {trimmed:?}: expected ws://, wss://, http://, or https://"
+        ));
+    };
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority = authority.split('?').next().unwrap_or(authority).trim();
+    if authority.is_empty() {
+        return Err("pool URL is missing host".into());
+    }
+
+    let default_port = if use_tls { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let end_bracket = bracketed
+            .find(']')
+            .ok_or_else(|| format!("malformed IPv6 host in {authority:?}"))?;
+        let h = &bracketed[..end_bracket];
+        let after = &bracketed[end_bracket + 1..];
+        let p = if after.is_empty() {
+            default_port
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            port_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in {authority:?}"))?
+        } else {
+            return Err(format!("malformed IPv6 authority {authority:?}"));
+        };
+        (h.to_string(), p)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let p = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in {authority:?}"))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err("pool URL host cannot be empty".into());
+    }
+
+    let path_no_query = raw_path
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let stripped = path_no_query
+        .strip_suffix("/ws/pool")
+        .or_else(|| path_no_query.strip_suffix("/ws"))
+        .unwrap_or(path_no_query)
+        .trim_end_matches('/');
+    let base_prefix = if stripped.is_empty() {
+        String::new()
+    } else if stripped.starts_with('/') {
+        stripped.to_string()
+    } else {
+        format!("/{stripped}")
+    };
+
+    Ok((use_tls, host, port, base_prefix))
+}
+
+fn format_http_host_header(host: &str, port: u16, use_tls: bool) -> String {
+    let default_port = if use_tls { 443 } else { 80 };
+    let host_part = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port {
+        host_part
+    } else {
+        format!("{host_part}:{port}")
+    }
+}
+
+fn pct_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < raw.len() {
+        let rel_crlf = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "truncated chunked HTTP response".to_string())?;
+        let line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .map_err(|_| "non-UTF8 HTTP chunk size".to_string())?;
+        let hex_len = line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_len, 16)
+            .map_err(|_| format!("invalid HTTP chunk size {hex_len:?}"))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if pos + chunk_len > raw.len() {
+            return Err("incomplete HTTP chunk payload".into());
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw.get(pos..pos + 2) != Some(b"\r\n") {
+            return Err("missing CRLF after HTTP chunk".into());
+        }
+        pos += 2;
+    }
+    Ok(out)
+}
+
+fn read_http_response<R: Read>(reader: &mut R) -> Result<(u16, Vec<u8>), String> {
+    let mut buf = Vec::with_capacity(8 * 1024);
+    let mut tmp = [0u8; 4096];
+    loop {
+        match reader.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > MAX_POOL_HTTP_BYTES {
+                    return Err("pool HTTP response exceeded 256 KiB cap".into());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::ConnectionReset
+                ) && !buf.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("pool HTTP read error: {e}")),
+        }
+    }
+
+    let hdr_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed pool HTTP response (no header terminator)".to_string())?;
+    let hdr_txt =
+        std::str::from_utf8(&buf[..hdr_end]).map_err(|_| "non-UTF8 HTTP headers".to_string())?;
+    let mut lines = hdr_txt.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("bad HTTP status line {status_line:?}"))?;
+    let is_chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+
+    let raw_body = &buf[hdr_end + 4..];
+    let body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, body))
+}
+
+fn http_get_json<T: serde::de::DeserializeOwned>(
+    use_tls: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+) -> Result<T, String> {
+    let connect_target = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addrs: Vec<_> = connect_target
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {connect_target}: {e}"))?
+        .collect();
+    let mut last_err = None;
+    let mut tcp_opt = None;
+    for sa in addrs {
+        match TcpStream::connect_timeout(&sa, POOL_HTTP_TIMEOUT) {
+            Ok(s) => {
+                tcp_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp_opt.ok_or_else(|| {
+        format!(
+            "connect {connect_target}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no addresses".into())
+        )
+    })?;
+    let _ = tcp.set_read_timeout(Some(POOL_HTTP_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(POOL_HTTP_TIMEOUT));
+
+    let host_hdr = format_http_host_header(host, port, use_tls);
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\nConnection: close\r\nUser-Agent: scruple-gui\r\n\r\n"
+    );
+
+    let (status, body) = if use_tls {
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("invalid TLS host {host:?}"))?;
+        let conn = ClientConnection::new(pool_tls_client_config(), server_name)
+            .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(req.as_bytes())
+            .map_err(|e| format!("TLS write failed: {e}"))?;
+        tls.flush().map_err(|e| format!("TLS flush failed: {e}"))?;
+        read_http_response(&mut tls)?
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req.as_bytes())
+            .map_err(|e| format!("HTTP write failed: {e}"))?;
+        tcp.flush().map_err(|e| format!("HTTP flush failed: {e}"))?;
+        read_http_response(&mut tcp)?
+    };
+
+    if status != 200 {
+        return Err(format!("pool HTTP {status} for {path}"));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("bad JSON from {path}: {e}"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RestStatsPayload {
+    pool_name: String,
+    network: String,
+    fee_bps: u16,
+    coinbase_maturity: u64,
+    min_payout_grains: u64,
+    height: u64,
+    network_target_bits: String,
+    active_workers: usize,
+    unique_miners_connected: usize,
+    pool_hashrate_hps: u64,
+    pool_hashrate_1h_hps: u64,
+    uptime_secs: u64,
+    round_shares: u64,
+    pool_round_shares: u64,
+    pool_round_work: u64,
+    current_effort_pct: f64,
+    expected_block_eta_secs: u64,
+    pool_network_share_pct: f64,
+    blocks_found: usize,
+    blocks_confirmed: usize,
+    total_paid_grains: u64,
+    active_worker_list: Vec<PoolWorkerSummary>,
+    client_agents: Vec<PoolClientAgentSummary>,
+    high_scores: Vec<PoolHighScoreEntry>,
+    hashrate_history: Vec<PoolHashratePoint>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RestMinerLookupPayload {
+    found: bool,
+    account: PoolAccountSummary,
+    active_workers: Vec<PoolWorkerSummary>,
+    estimated_pplns_share_pct: f64,
+    estimated_next_block_grains: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RestPayoutPayload {
+    id: u64,
+    txid_hex: String,
+    total_grains: u64,
+    fee_paid_grains: u64,
+    recipient_count: usize,
+    recipients: Vec<serde_json::Value>,
+    timestamp: u64,
+}
+
+/// Fetch live pool stats + optional miner account lookup over HTTP/HTTPS from a `scruple-pool` URL.
+pub fn fetch_pool_rest_overview(
+    pool_ws_url: &str,
+    payout_address: Option<&str>,
+    network: Network,
+) -> Result<PoolRestOverview, String> {
+    let (use_tls, host, port, base_prefix) = derive_pool_http_endpoint(pool_ws_url)?;
+    let stats_path = format!("{base_prefix}/api/v1/stats");
+    let stats: RestStatsPayload = http_get_json(use_tls, &host, port, &stats_path)?;
+
+    let mut miner_found = false;
+    let mut miner_account: Option<PoolAccountSummary> = None;
+    let mut miner_workers: Vec<PoolWorkerSummary> = Vec::new();
+    let mut estimated_pplns_share_pct = 0.0;
+    let mut estimated_next_block_grains = 0;
+    if let Some(raw_addr) = payout_address.map(str::trim).filter(|a| !a.is_empty()) {
+        let mut candidates = vec![raw_addr.to_string()];
+        if let Ok((ver, hash, _)) = parse_address_for_network(raw_addr, network) {
+            let bech = format_address_bech32m(network, ver, &hash);
+            let leg = format_address(ver, &hash);
+            if !candidates.iter().any(|c| c == &bech) {
+                candidates.push(bech);
+            }
+            if !candidates.iter().any(|c| c == &leg) {
+                candidates.push(leg);
+            }
+        }
+        for candidate in candidates {
+            let path = format!(
+                "{base_prefix}/api/v1/miner/{}",
+                pct_encode_path_segment(&candidate)
+            );
+            if let Ok(resp) = http_get_json::<RestMinerLookupPayload>(use_tls, &host, port, &path) {
+                if resp.found || !resp.active_workers.is_empty() || miner_account.is_none() {
+                    miner_found = resp.found;
+                    miner_account = Some(resp.account);
+                    miner_workers = resp.active_workers;
+                    estimated_pplns_share_pct = resp.estimated_pplns_share_pct;
+                    estimated_next_block_grains = resp.estimated_next_block_grains;
+                }
+                if resp.found {
+                    break;
+                }
+            }
+        }
+    }
+
+    let blocks_path = format!("{base_prefix}/api/v1/blocks");
+    let mut recent_blocks: Vec<PoolBlockSummary> =
+        http_get_json(use_tls, &host, port, &blocks_path).unwrap_or_default();
+    recent_blocks.truncate(15);
+
+    let payouts_path = format!("{base_prefix}/api/v1/payouts");
+    let raw_payouts: Vec<RestPayoutPayload> =
+        http_get_json(use_tls, &host, port, &payouts_path).unwrap_or_default();
+    let recent_payouts: Vec<PoolPayoutSummary> = raw_payouts
+        .into_iter()
+        .take(15)
+        .map(|p| PoolPayoutSummary {
+            id: p.id,
+            txid_hex: p.txid_hex,
+            total_grains: p.total_grains,
+            fee_paid_grains: p.fee_paid_grains,
+            recipient_count: if p.recipient_count > 0 {
+                p.recipient_count
+            } else {
+                p.recipients.len()
+            },
+            timestamp: p.timestamp,
+        })
+        .collect();
+
+    Ok(PoolRestOverview {
+        pool_name: stats.pool_name,
+        network: stats.network,
+        fee_bps: stats.fee_bps,
+        coinbase_maturity: stats.coinbase_maturity,
+        min_payout_grains: stats.min_payout_grains,
+        height: stats.height,
+        network_target_bits: stats.network_target_bits,
+        active_workers: stats.active_workers,
+        unique_miners_connected: stats.unique_miners_connected,
+        pool_hashrate_hps: stats.pool_hashrate_hps,
+        pool_hashrate_1h_hps: stats.pool_hashrate_1h_hps,
+        uptime_secs: stats.uptime_secs,
+        round_shares: stats.round_shares,
+        pool_round_shares: stats.pool_round_shares,
+        pool_round_work: stats.pool_round_work,
+        current_effort_pct: stats.current_effort_pct,
+        expected_block_eta_secs: stats.expected_block_eta_secs,
+        pool_network_share_pct: stats.pool_network_share_pct,
+        blocks_found: stats.blocks_found,
+        blocks_confirmed: stats.blocks_confirmed,
+        total_paid_grains: stats.total_paid_grains,
+        active_worker_list: stats.active_worker_list,
+        client_agents: stats.client_agents,
+        high_scores: stats.high_scores,
+        hashrate_history: stats.hashrate_history,
+        miner_found,
+        miner_account,
+        miner_workers,
+        estimated_pplns_share_pct,
+        estimated_next_block_grains,
+        recent_blocks,
+        recent_payouts,
+    })
 }
 
 /// Normalize a user-supplied pool URL, validating `ws://` or `wss://` scheme, ASCII characters,
@@ -1839,6 +2381,188 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let err = run_pool_miner(&cfg, stop).unwrap_err();
         assert!(err.contains("network mismatch"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn derive_pool_http_endpoint_handles_ws_subpaths_and_ipv6() {
+        assert_eq!(
+            derive_pool_http_endpoint("wss://pool.mycelium.social/ws").unwrap(),
+            (true, "pool.mycelium.social".into(), 443, String::new())
+        );
+        assert_eq!(
+            derive_pool_http_endpoint("ws://127.0.0.1:8334/custom/ws/pool?x=1").unwrap(),
+            (false, "127.0.0.1".into(), 8334, "/custom".into())
+        );
+        assert_eq!(
+            derive_pool_http_endpoint("wss://[::1]:9443/ws").unwrap(),
+            (true, "::1".into(), 9443, String::new())
+        );
+    }
+
+    #[test]
+    fn fetch_pool_rest_overview_parses_stats_chunked_miner_and_bech32m_fallback() {
+        use std::net::TcpListener;
+
+        let hash = [0x42u8; 32];
+        let legacy_addr = crate::crypto::format_address(1, &hash);
+        let bech32m_addr = crate::crypto::format_address_bech32m(Network::Mainnet, 1, &hash);
+        let expected_bech_seg = pct_encode_path_segment(&bech32m_addr);
+        let expected_leg_seg = pct_encode_path_segment(&legacy_addr);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = thread::spawn(move || {
+            for stream_res in listener.incoming().take(5) {
+                let mut stream = stream_res.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req_txt = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_txt
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+
+                let (body, chunked) = if path == "/api/v1/stats" {
+                    (
+                        serde_json::json!({
+                            "pool_name": "Test Pool",
+                            "network": "mainnet",
+                            "fee_bps": 100,
+                            "coinbase_maturity": 24,
+                            "min_payout_grains": 10_000_000u64,
+                            "height": 740,
+                            "network_target_bits": "0x1e0fffff",
+                            "active_workers": 2,
+                            "unique_miners_connected": 2,
+                            "pool_hashrate_hps": 1800,
+                            "pool_hashrate_1h_hps": 1750,
+                            "uptime_secs": 3600,
+                            "round_shares": 42,
+                            "pool_round_shares": 120,
+                            "current_effort_pct": 84.5,
+                            "expected_block_eta_secs": 600,
+                            "pool_network_share_pct": 12.5,
+                            "blocks_found": 3,
+                            "blocks_confirmed": 2,
+                            "total_paid_grains": 198_000_000u64,
+                            "client_agents": [
+                                { "agent": "scruple-gui/0.0.5", "workers": 1, "hashrate_hps": 1690, "best_difficulty": 4096 }
+                            ],
+                            "high_scores": [
+                                { "rank": 1, "best_difficulty": 4096, "agent": "scruple-gui/0.0.5", "timestamp": 1796700000u64 }
+                            ],
+                            "hashrate_history": [
+                                { "timestamp": 1796699940u64, "hashrate_hps": 1700, "active_workers": 2 },
+                                { "timestamp": 1796700000u64, "hashrate_hps": 1800, "active_workers": 2 }
+                            ],
+                            "active_worker_list": []
+                        })
+                        .to_string(),
+                        false,
+                    )
+                } else if path == format!("/api/v1/miner/{expected_leg_seg}") {
+                    (
+                        serde_json::json!({
+                            "found": false,
+                            "account": {},
+                            "active_workers": []
+                        })
+                        .to_string(),
+                        false,
+                    )
+                } else if path == format!("/api/v1/miner/{expected_bech_seg}") {
+                    let b = serde_json::json!({
+                        "found": true,
+                        "account": {
+                            "address": bech32m_addr,
+                            "pending_grains": 1_500_000u64,
+                            "paid_grains": 99_000_000u64,
+                            "accepted_shares": 15,
+                            "rejected_shares": 0,
+                            "best_difficulty": 4096,
+                            "blocks_found": 1
+                        },
+                        "estimated_pplns_share_pct": 48.2,
+                        "estimated_next_block_grains": 47_718_000u64,
+                        "active_workers": [
+                            { "worker_id": "w2", "address_short": "xsl1p..", "worker_name": "desktop", "agent": "scruple-gui/0.0.5", "reported_hps": 1690, "share_difficulty": 8192, "best_difficulty": 4096, "connected_secs": 320 }
+                        ]
+                    })
+                    .to_string();
+                    (b, true)
+                } else if path == "/api/v1/blocks" {
+                    (
+                        serde_json::json!([
+                            { "height": 739, "hash_hex": "aa", "reward_grains": 100_000_000u64, "fee_grains": 1_000_000u64, "timestamp": 1796699800u64, "status": "confirmed", "settled": true, "effort_pct": 92.4 }
+                        ])
+                        .to_string(),
+                        false,
+                    )
+                } else if path == "/api/v1/payouts" {
+                    (
+                        serde_json::json!([
+                            { "id": 1, "txid_hex": "bb", "total_grains": 99_000_000u64, "fee_paid_grains": 452u64, "recipients": [], "recipient_count": 3, "timestamp": 1796699900u64 }
+                        ])
+                        .to_string(),
+                        false,
+                    )
+                } else {
+                    ("{}".into(), false)
+                };
+
+                let resp = if chunked {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let overview = fetch_pool_rest_overview(
+            &format!("ws://{addr}/ws"),
+            Some(&legacy_addr),
+            Network::Mainnet,
+        )
+        .unwrap();
+        assert_eq!(overview.pool_name, "Test Pool");
+        assert_eq!(overview.pool_hashrate_hps, 1800);
+        assert_eq!(overview.pool_hashrate_1h_hps, 1750);
+        assert!((overview.current_effort_pct - 84.5).abs() < 0.01);
+        assert_eq!(overview.active_workers, 2);
+        assert_eq!(overview.client_agents.len(), 1);
+        assert_eq!(overview.high_scores.len(), 1);
+        assert_eq!(overview.hashrate_history.len(), 2);
+        assert!(overview.miner_found);
+        assert_eq!(overview.estimated_next_block_grains, 47_718_000);
+        let acct = overview.miner_account.unwrap();
+        assert_eq!(acct.pending_grains, 1_500_000);
+        assert_eq!(acct.paid_grains, 99_000_000);
+        assert_eq!(overview.miner_workers.len(), 1);
+        assert_eq!(overview.miner_workers[0].worker_name, "desktop");
+        assert_eq!(overview.miner_workers[0].agent, "scruple-gui/0.0.5");
+        assert_eq!(overview.recent_blocks.len(), 1);
+        assert_eq!(overview.recent_payouts.len(), 1);
+        assert_eq!(overview.recent_payouts[0].recipient_count, 3);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn rest_stats_deserializes_minimal_legacy_json() {
+        let min: RestStatsPayload =
+            serde_json::from_str(r#"{"pool_name":"Legacy","height":12}"#).unwrap();
+        assert_eq!(min.pool_name, "Legacy");
+        assert_eq!(min.height, 12);
+        assert!(min.client_agents.is_empty());
+        assert!(min.hashrate_history.is_empty());
     }
 
     #[test]

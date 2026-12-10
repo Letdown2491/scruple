@@ -6,10 +6,13 @@ mod dialogs;
 mod explorer;
 mod fees;
 mod icons;
+mod inspector;
+mod ledger_ui;
 mod miner;
 mod multisig;
 mod multisig_view;
 mod pairing;
+mod pool_view;
 mod power;
 mod snapshot;
 mod theme;
@@ -55,9 +58,11 @@ use miner::{
     spawn_single_block_miner, MinerControl, SavedPoolEntry,
 };
 use multisig::MultisigState;
+use pool_view::PoolSubTab;
 use power::ActivityGuard;
 use snapshot::{spawn_snapshot_worker, ChainTxHistoryRow, UiSnapshot};
 use theme::{Palette, ThemeMode};
+use visualizer::{spawn_pool_visualizer_poller, PoolPollerShared, VisualizerView};
 use wallet_store::{ActiveWallet, WalletFileInfo};
 
 // ---------------------------------------------------------------- constants
@@ -277,7 +282,17 @@ pub(crate) enum Tab {
     Receive,
     Multisig,
     Visualizer,
+    SoloMiner,
+    Pool,
     Node,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeSubView {
+    Peers,
+    PeerBook,
+    BlocksMempool,
+    Consensus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +326,9 @@ pub(crate) struct WalletViewState {
     pub(crate) recv_show_change: bool,
     pub(crate) hist_query: String,
     pub(crate) hist_dir: usize,
+    pub(crate) selected_txid: Option<String>,
+    pub(crate) selected_coin: Option<OutPoint>,
+    pub(crate) selected_address: Option<String>,
 }
 
 impl Default for WalletViewState {
@@ -330,6 +348,9 @@ impl Default for WalletViewState {
             recv_show_change: false,
             hist_query: String::new(),
             hist_dir: 0,
+            selected_txid: None,
+            selected_coin: None,
+            selected_address: None,
         }
     }
 }
@@ -469,13 +490,20 @@ impl Dialog {
 pub(crate) struct ScrupleApp {
     // Embedded full node & snapshot worker
     pub(crate) ctx: Arc<NodeContext>,
-    pub(crate) network: Network,
     pub(crate) data_dir: PathBuf,
+    pub(crate) network: Network,
     pub(crate) rpc_addr: String,
     pub(crate) static_info: StaticChainInfo,
     pub(crate) snapshot: Arc<Mutex<UiSnapshot>>,
     pub(crate) wallet_dirty: Arc<AtomicBool>,
     pub(crate) visualizer_active: Arc<AtomicBool>,
+    pub(crate) visualizer_view: VisualizerView,
+    pub(crate) pool_poller_active: Arc<AtomicBool>,
+    pub(crate) pool_sub_tab: PoolSubTab,
+    pub(crate) pool_hashrate_history: VecDeque<u64>,
+    pub(crate) pool_poller_state: Arc<Mutex<PoolPollerShared>>,
+    pub(crate) pool_poller_wake: Arc<AtomicBool>,
+    pool_poller_handle: Option<JoinHandle<()>>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
     /// Keeps macOS App Nap from throttling the embedded P2P/RPC node when backgrounded.
@@ -500,6 +528,7 @@ pub(crate) struct ScrupleApp {
     pub(crate) saved_pools: Vec<SavedPoolEntry>,
     pub(crate) selected_pool_idx: usize,
     pub(crate) adding_pool: bool,
+    pub(crate) editing_pool_idx: Option<usize>,
     pub(crate) new_pool_name: String,
     pub(crate) new_pool_url: String,
     pub(crate) new_pool_worker: String,
@@ -510,12 +539,16 @@ pub(crate) struct ScrupleApp {
     // Multisig & UI navigation / dialogs / visual polish
     pub(crate) multisig: MultisigState,
     pub(crate) tab: Tab,
+    pub(crate) node_sub_view: NodeSubView,
+    pub(crate) wallet_tools_open: bool,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) new_peer: String,
+    pub(crate) peer_book_query: String,
     pub(crate) status_msg: Option<(bool, String, Instant)>,
     pub(crate) theme: ThemeMode,
     theme_applied: Option<ThemeMode>,
     copied_feedback: Option<(String, Instant)>,
+    pub(crate) pool_chart_share_mode: bool,
 }
 
 impl ScrupleApp {
@@ -571,16 +604,35 @@ impl ScrupleApp {
         });
 
         let saved_pools = load_saved_pools(&data_dir);
+        let pool_poller_active = Arc::new(AtomicBool::new(
+            initial_tab == Tab::Pool || (initial_tab == Tab::Overview && !saved_pools.is_empty()),
+        ));
+        let pool_poller_state = Arc::new(Mutex::new(PoolPollerShared::default()));
+        let pool_poller_wake = Arc::new(AtomicBool::new(false));
+        let pool_poller_handle = spawn_pool_visualizer_poller(
+            network,
+            Arc::clone(&pool_poller_state),
+            Arc::clone(&pool_poller_active),
+            Arc::clone(&pool_poller_wake),
+            Arc::clone(&snapshot_stop),
+        );
 
         Self {
             ctx,
-            network,
             data_dir,
+            network,
             rpc_addr,
             static_info,
             snapshot,
             wallet_dirty,
             visualizer_active,
+            visualizer_view: VisualizerView::NetworkPow,
+            pool_poller_active,
+            pool_sub_tab: PoolSubTab::OverviewAndWorkers,
+            pool_hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
+            pool_poller_state,
+            pool_poller_wake,
+            pool_poller_handle: Some(pool_poller_handle),
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
             _node_activity_guard: ActivityGuard::begin_node(),
@@ -600,6 +652,7 @@ impl ScrupleApp {
             saved_pools,
             selected_pool_idx: 0,
             adding_pool: false,
+            editing_pool_idx: None,
             new_pool_name: String::new(),
             new_pool_url: String::new(),
             new_pool_worker: "desktop".into(),
@@ -608,12 +661,16 @@ impl ScrupleApp {
             last_hashrate_sample: Instant::now(),
             multisig: MultisigState::default(),
             tab: initial_tab,
+            node_sub_view: NodeSubView::Peers,
+            wallet_tools_open: false,
             dialog,
             new_peer: String::new(),
+            peer_book_query: String::new(),
             status_msg: None,
             theme: ThemeMode::Dark,
             theme_applied: None,
             copied_feedback: None,
+            pool_chart_share_mode: false,
         }
     }
 
@@ -1033,6 +1090,37 @@ impl ScrupleApp {
         ));
     }
 
+    pub(crate) fn begin_add_pool(&mut self) {
+        self.editing_pool_idx = None;
+        self.adding_pool = true;
+        self.new_pool_name.clear();
+        self.new_pool_url.clear();
+        if self.new_pool_worker.trim().is_empty() {
+            self.new_pool_worker = "desktop".to_string();
+        }
+        self.new_pool_addr.clear();
+    }
+
+    pub(crate) fn begin_edit_selected_pool(&mut self) {
+        if let Some(entry) = self.saved_pools.get(self.selected_pool_idx).cloned() {
+            self.editing_pool_idx = Some(self.selected_pool_idx);
+            self.adding_pool = true;
+            self.new_pool_name = entry.name;
+            self.new_pool_url = entry.url;
+            self.new_pool_worker = if entry.worker.trim().is_empty() {
+                "desktop".to_string()
+            } else {
+                entry.worker
+            };
+            self.new_pool_addr = entry.custom_address;
+        }
+    }
+
+    pub(crate) fn cancel_pool_editor(&mut self) {
+        self.adding_pool = false;
+        self.editing_pool_idx = None;
+    }
+
     pub(crate) fn add_saved_pool(&mut self) {
         let name = self.new_pool_name.trim().to_string();
         let url = match scruple::pool::validate_pool_url(&self.new_pool_url) {
@@ -1042,19 +1130,10 @@ impl ScrupleApp {
                 return;
             }
         };
-        let label = if name.is_empty() {
-            "Custom Pool".to_string()
-        } else {
-            name
-        };
-        let worker = {
-            let t = self.new_pool_worker.trim();
-            if t.is_empty() {
-                "desktop".to_string()
-            } else {
-                t.to_string()
-            }
-        };
+        if name.is_empty() {
+            self.set_err("Pool Display Name cannot be empty.");
+            return;
+        }
         let custom_addr = self.new_pool_addr.trim().to_string();
         if !custom_addr.is_empty() {
             if let Err(e) = scruple::crypto::parse_address_for_network(&custom_addr, self.network) {
@@ -1065,22 +1144,46 @@ impl ScrupleApp {
                 return;
             }
         }
-        self.saved_pools.push(SavedPoolEntry {
-            name: label.clone(),
+        let worker = if self.new_pool_worker.trim().is_empty() {
+            "desktop".to_string()
+        } else {
+            self.new_pool_worker.trim().to_string()
+        };
+        let entry = SavedPoolEntry {
+            name: name.clone(),
             url,
             worker,
             custom_address: custom_addr,
-        });
-        self.selected_pool_idx = self.saved_pools.len() - 1;
+        };
+        let was_edit = if let Some(idx) = self
+            .editing_pool_idx
+            .filter(|&i| i < self.saved_pools.len())
+        {
+            self.saved_pools[idx] = entry;
+            self.selected_pool_idx = idx;
+            true
+        } else {
+            self.saved_pools.push(entry);
+            self.selected_pool_idx = self.saved_pools.len() - 1;
+            false
+        };
         if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
             self.set_err(e);
             return;
         }
         self.adding_pool = false;
+        self.editing_pool_idx = None;
         self.new_pool_name.clear();
         self.new_pool_url.clear();
         self.new_pool_addr.clear();
-        self.set_ok(format!("Saved pool profile `{label}`."));
+        self.pool_hashrate_history.clear();
+        self.sync_pool_visualizer_target();
+        self.pool_poller_wake.store(true, Ordering::Release);
+        self.set_ok(if was_edit {
+            format!("Updated pool profile `{name}`.")
+        } else {
+            format!("Saved pool profile `{name}`.")
+        });
     }
 
     pub(crate) fn remove_selected_pool(&mut self) {
@@ -1095,6 +1198,10 @@ impl ScrupleApp {
                 self.set_err(e);
                 return;
             }
+            self.adding_pool = false;
+            self.editing_pool_idx = None;
+            self.pool_hashrate_history.clear();
+            self.sync_pool_visualizer_target();
             self.set_ok(format!("Removed pool profile `{}`.", removed.name));
         }
     }
@@ -1436,6 +1543,67 @@ impl ScrupleApp {
         false
     }
 
+    pub(crate) fn sync_pool_visualizer_target(&self) -> u64 {
+        let ws_snap = if self.miner.pool_active.load(Ordering::Relaxed) {
+            self.miner.pool_snapshot()
+        } else {
+            None
+        };
+        let selected_pool = self.saved_pools.get(self.selected_pool_idx);
+        let target_url = ws_snap
+            .as_ref()
+            .map(|s| s.pool_url.clone())
+            .filter(|u| !u.trim().is_empty())
+            .or_else(|| selected_pool.map(|p| p.url.clone()))
+            .filter(|u| !u.trim().is_empty());
+
+        let target_payout_addr = selected_pool
+            .map(|p| p.custom_address.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                if self.miner.pool_active.load(Ordering::Relaxed) {
+                    self.miner.active_payout().map(|a| a.address)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let guard = self.active_wallet.lock().unwrap();
+                guard.as_ref().and_then(|aw| {
+                    aw.wallet
+                        .keys
+                        .iter()
+                        .find(|k| !k.is_change())
+                        .or_else(|| aw.wallet.keys.first())
+                        .map(|k| k.address.clone())
+                })
+            });
+
+        let mut changed = false;
+        let rest_hps = {
+            let mut st = self.pool_poller_state.lock().unwrap();
+            if st.target_url != target_url || st.target_payout_addr != target_payout_addr {
+                if st.target_url != target_url {
+                    st.latest = None;
+                    st.last_error = None;
+                    st.last_updated_unix = 0;
+                }
+                st.target_url = target_url;
+                st.target_payout_addr = target_payout_addr;
+                changed = true;
+            }
+            st.latest.as_ref().map(|r| r.pool_hashrate_hps).unwrap_or(0)
+        };
+        if changed {
+            self.pool_poller_wake.store(true, Ordering::Release);
+        }
+
+        ws_snap
+            .map(|s| s.pool_hps)
+            .filter(|&h| h > 0)
+            .unwrap_or(rest_hps)
+    }
+
     fn sample_miner_hashrate(&mut self) {
         let active = self.miner.running.load(Ordering::Relaxed)
             || self.miner.single_running.load(Ordering::Relaxed);
@@ -1451,6 +1619,69 @@ impl ScrupleApp {
             self.hashrate_history
                 .push_back(if active { hps } else { 0 });
         }
+        let pool_hps = self.sync_pool_visualizer_target();
+        if pool_hps > 0 || !self.pool_hashrate_history.is_empty() {
+            if self.pool_hashrate_history.len() >= HASHRATE_HISTORY_CAP {
+                self.pool_hashrate_history.pop_front();
+            }
+            self.pool_hashrate_history.push_back(pool_hps);
+        }
+    }
+
+    fn render_frame_with_snapshot(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+        let ctx = ui.ctx().clone();
+
+        // Apply custom design system whenever theme mode changes
+        if self.theme_applied != Some(self.theme) {
+            theme::apply_theme(&ctx, self.theme);
+            self.theme_applied = Some(self.theme);
+        }
+        let palette = Palette::for_mode(self.theme);
+
+        // Left navigation & wallet rail
+        self.render_sidebar(ui, snap, &palette);
+        self.visualizer_active.store(
+            matches!(self.tab, Tab::Visualizer | Tab::SoloMiner),
+            Ordering::Release,
+        );
+        self.pool_poller_active.store(
+            self.tab == Tab::Pool || (self.tab == Tab::Overview && self.miner_pool_mode),
+            Ordering::Release,
+        );
+
+        // Main content canvas with generous margins
+        let central_frame = egui::Frame::new()
+            .fill(palette.bg_canvas)
+            .inner_margin(Margin::symmetric(26, 20));
+
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| {
+                self.render_page_header(ui, snap, &palette);
+                match self.tab {
+                    Tab::Overview => self.tab_overview(ui, snap, &palette),
+                    Tab::Activity => self.tab_activity(ui, snap, &palette),
+                    Tab::Addresses => self.tab_addresses(ui, snap, &palette),
+                    Tab::Coins => self.tab_coins(ui, snap, &palette),
+                    Tab::Send => self.tab_send(ui, snap, &palette),
+                    Tab::Receive => self.tab_receive(ui, snap, &palette),
+                    Tab::Multisig => self.tab_multisig(ui, snap, &palette),
+                    Tab::Visualizer => self.tab_visualizer(ui, snap, &palette),
+                    Tab::SoloMiner => self.tab_solo_miner(ui, snap, &palette),
+                    Tab::Pool => self.tab_pool(ui, snap, &palette),
+                    Tab::Node => self.tab_node(ui, snap, &palette),
+                }
+            });
+
+        // Floating toast notification
+        if let Some((is_err, msg, _)) = self.status_msg.clone() {
+            if ui_kit::show_toast(&ctx, &palette, is_err, &msg) {
+                self.status_msg = None;
+            }
+        }
+
+        // Dimmed-scrim elevated modals
+        self.render_dialogs(&ctx, &snap.used_addr_hashes, &palette);
     }
 }
 
@@ -1459,6 +1690,10 @@ impl eframe::App for ScrupleApp {
         self.miner.running.store(false, Ordering::SeqCst);
         self.miner.single_cancel.store(true, Ordering::SeqCst);
         self.snapshot_stop.store(true, Ordering::SeqCst);
+        self.pool_poller_wake.store(true, Ordering::Release);
+        if let Some(h) = self.pool_poller_handle.take() {
+            let _ = h.join();
+        }
         if let Some(h) = self.snapshot_handle.take() {
             let _ = h.join();
         }
@@ -1474,13 +1709,6 @@ impl eframe::App for ScrupleApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
-        // Apply custom design system whenever theme mode changes
-        if self.theme_applied != Some(self.theme) {
-            theme::apply_theme(&ctx, self.theme);
-            self.theme_applied = Some(self.theme);
-        }
-        let palette = Palette::for_mode(self.theme);
 
         // Smooth animation tick when mining/syncing, calm 500ms tick otherwise
         let is_animating = self.miner.running.load(Ordering::Relaxed)
@@ -1513,42 +1741,7 @@ impl eframe::App for ScrupleApp {
         let snap = self.snapshot.lock().unwrap().clone();
         self.maybe_reconcile_wallet(snap.height, &snap.wallet_path, &snap.owned_outpoints);
 
-        // Left navigation & wallet rail
-        self.render_sidebar(ui, &snap, &palette);
-        self.visualizer_active
-            .store(self.tab == Tab::Visualizer, Ordering::Release);
-
-        // Main content canvas with generous margins
-        let central_frame = egui::Frame::new()
-            .fill(palette.bg_canvas)
-            .inner_margin(Margin::symmetric(26, 20));
-
-        egui::CentralPanel::default()
-            .frame(central_frame)
-            .show(ui, |ui| {
-                self.render_page_header(ui, &snap, &palette);
-                match self.tab {
-                    Tab::Overview => self.tab_overview(ui, &snap, &palette),
-                    Tab::Activity => self.tab_activity(ui, &snap, &palette),
-                    Tab::Addresses => self.tab_addresses(ui, &snap, &palette),
-                    Tab::Coins => self.tab_coins(ui, &snap, &palette),
-                    Tab::Send => self.tab_send(ui, &snap, &palette),
-                    Tab::Receive => self.tab_receive(ui, &snap, &palette),
-                    Tab::Multisig => self.tab_multisig(ui, &snap, &palette),
-                    Tab::Visualizer => self.tab_visualizer(ui, &snap, &palette),
-                    Tab::Node => self.tab_node(ui, &snap, &palette),
-                }
-            });
-
-        // Floating toast notification
-        if let Some((is_err, msg, _)) = self.status_msg.clone() {
-            if ui_kit::show_toast(&ctx, &palette, is_err, &msg) {
-                self.status_msg = None;
-            }
-        }
-
-        // Dimmed-scrim elevated modals
-        self.render_dialogs(&ctx, &snap.used_addr_hashes, &palette);
+        self.render_frame_with_snapshot(ui, &snap);
     }
 }
 
@@ -1620,6 +1813,8 @@ fn parse_tab(tab_str: &str) -> Tab {
         "receive" => Tab::Receive,
         "multisig" | "cosign" => Tab::Multisig,
         "visualizer" | "charts" | "richlist" => Tab::Visualizer,
+        "mining" | "miner" | "solo" | "solo-miner" => Tab::SoloMiner,
+        "pool" | "pools" | "mining-pool" => Tab::Pool,
         "node" | "blocks" | "peers" => Tab::Node,
         _ => Tab::Overview,
     }
@@ -1777,6 +1972,7 @@ fn run_gui() -> Result<(), String> {
         .clone()
         .unwrap_or_else(|| data_dir.join("wallets"));
     let initial_tab = parse_tab(&args.tab);
+    let initial_node_blocks = args.tab.trim().eq_ignore_ascii_case("blocks");
 
     if let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() {
         if !addr.ip().is_loopback() {
@@ -1937,7 +2133,7 @@ fn run_gui() -> Result<(), String> {
         Box::new(move |cc| {
             theme::install_modern_fonts(&cc.egui_ctx);
             theme::apply_theme(&cc.egui_ctx, ThemeMode::Dark);
-            Ok(Box::new(ScrupleApp::new(
+            let mut app = ScrupleApp::new(
                 ctx,
                 data_dir,
                 wallets_dir,
@@ -1947,7 +2143,11 @@ fn run_gui() -> Result<(), String> {
                 network,
                 rpc_addr,
                 initial_tab,
-            )))
+            );
+            if initial_node_blocks {
+                app.node_sub_view = NodeSubView::BlocksMempool;
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| format!("GUI error: {e}"))
@@ -2478,11 +2678,411 @@ mod tests {
     }
 
     #[test]
-    fn parse_tab_handles_visualizer_aliases() {
+    fn parse_tab_handles_visualizer_and_pool_aliases() {
         assert_eq!(parse_tab("visualizer"), Tab::Visualizer);
         assert_eq!(parse_tab("  VISUALIZER "), Tab::Visualizer);
         assert_eq!(parse_tab("charts"), Tab::Visualizer);
         assert_eq!(parse_tab("richlist"), Tab::Visualizer);
+        assert_eq!(parse_tab("pool"), Tab::Pool);
+        assert_eq!(parse_tab("pools"), Tab::Pool);
+        assert_eq!(parse_tab("solo"), Tab::SoloMiner);
+        assert_eq!(parse_tab("mining"), Tab::SoloMiner);
         assert_eq!(parse_tab("unknown-tab"), Tab::Overview);
+    }
+
+    fn make_headless_test_app(suffix: &str, tab: Tab) -> (ScrupleApp, PathBuf) {
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new_with_config(
+            chain,
+            NodeContextConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                initial_peers: Vec::new(),
+                external_addr: None,
+                dns_seeds: Vec::new(),
+                peers_file: None,
+                max_inbound: None,
+                no_announce: false,
+                seed_mode: false,
+            },
+        );
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple_gui_{}_{}", suffix, std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let (wallet, _, path, lock) =
+            wallet_store::create_wallet_locked(&tmp_dir, "test", None).expect("create test wallet");
+        let active = ActiveWallet {
+            name: "test".into(),
+            path: path.clone(),
+            encrypted: false,
+            passphrase: None,
+            wallet,
+            _lock: lock,
+        };
+        let app = ScrupleApp::new(
+            ctx,
+            tmp_dir.clone(),
+            tmp_dir.clone(),
+            Some(path),
+            Some(active),
+            None,
+            Network::Devnet,
+            "127.0.0.1:18332".into(),
+            tab,
+        );
+        (app, tmp_dir)
+    }
+
+    fn shutdown_headless_test_app(mut app: ScrupleApp, tmp_dir: PathBuf) {
+        app.snapshot_stop.store(true, Ordering::SeqCst);
+        app.pool_poller_wake.store(true, Ordering::Release);
+        if let Some(h) = app.pool_poller_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = app.snapshot_handle.take() {
+            let _ = h.join();
+        }
+        app.ctx.shutdown();
+        drop(app);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_rich_ui_snapshot() -> UiSnapshot {
+        use crate::snapshot::{
+            BlockAnalyticsPoint, ChainAnalytics, MinerDominanceEntry, RichListEntry,
+        };
+        use scruple::p2p::{PeerDirection, PeerInfo};
+
+        let analytics = ChainAnalytics {
+            total_supply_grains: 1_200_000_000_000,
+            unique_funded_addresses: 42,
+            single_coin_addresses: 15,
+            non_top5_solo_addresses: 12,
+            non_top5_solo_grains: 300_000_000_000,
+            utxo_scan_deferred: false,
+            rich_list: vec![
+                RichListEntry {
+                    address:
+                        "xsl1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                            .into(),
+                    balance: 450_000_000_000,
+                    utxo_count: 8,
+                    coinbase_utxo_count: 5,
+                },
+                RichListEntry {
+                    address:
+                        "xsl1:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                            .into(),
+                    balance: 200_000_000_000,
+                    utxo_count: 3,
+                    coinbase_utxo_count: 2,
+                },
+            ],
+            block_series: (1..=6)
+                .map(|i| BlockAnalyticsPoint {
+                    height: 1200 + i,
+                    timestamp: 1_700_000_000 + i * 60,
+                    interval_secs: Some(58 + (i % 7)),
+                    target_bits: 0x1d00ffff,
+                    expected_hashes: 1_000_000.0 + (i as f64) * 50_000.0,
+                    implied_hashrate: 15_000.0 + (i as f64) * 600.0,
+                    tx_count: 2 + (i as usize % 3),
+                    bytes: 1_400 + (i as usize) * 120,
+                    miner_address: format!("xsl1:{:064x}", i),
+                })
+                .collect(),
+            recent_dominance: vec![MinerDominanceEntry {
+                address: format!("xsl1:{:064x}", 1),
+                blocks_won: 4,
+            }],
+            dominance_window: 100,
+            unique_recent_miners: 4,
+            avg_block_interval_secs: 60.5,
+            current_implied_hashrate: 16_500.0,
+        };
+
+        UiSnapshot {
+            height: 1206,
+            header_height: 1206,
+            tip_hash: "ab".repeat(32),
+            target_bits: 0x1d00ffff,
+            effective_listen_addr: "127.0.0.1:18333".into(),
+            peer_infos: vec![
+                PeerInfo {
+                    id: 1,
+                    addr: "203.0.113.42:18333".into(),
+                    advertised_addr: Some("203.0.113.42:18333".into()),
+                    direction: PeerDirection::Outbound,
+                    best_height: 1206,
+                    misbehavior_score: 0,
+                    connected_secs: 742,
+                    last_seen_secs: 2,
+                    rtt_ms: Some(38),
+                },
+                PeerInfo {
+                    id: 2,
+                    addr: "198.51.100.77:51924".into(),
+                    advertised_addr: Some("198.51.100.77:18333".into()),
+                    direction: PeerDirection::Inbound,
+                    best_height: 1205,
+                    misbehavior_score: 5,
+                    connected_secs: 185,
+                    last_seen_secs: 9,
+                    rtt_ms: Some(112),
+                },
+            ],
+            known_peers: vec![
+                "203.0.113.42:18333".into(),
+                "198.51.100.77:18333".into(),
+                "192.0.2.88:18333".into(),
+            ],
+            recent_blocks: vec![(1206, "cd".repeat(32), 3, 1820, 1_700_000_360)],
+            wallet_balance: Some(scruple::wallet::WalletBalance {
+                spendable: 116_361_582_500,
+                immature: 0,
+                pending_outgoing: 0,
+                utxo_count: 3,
+            }),
+            chain_history: vec![
+                crate::snapshot::ChainTxHistoryRow {
+                    txid_hex: "df44".repeat(16),
+                    wtxid_hex: "df44".repeat(16),
+                    kind: crate::snapshot::HistoryKind::Received,
+                    amount: 14_562_381,
+                    net_amount: 14_562_381,
+                    fee: 1091,
+                    bytes: 452,
+                    confirmed: true,
+                    in_mempool: false,
+                    can_bump_fee: false,
+                    height: Some(1551),
+                    timestamp: 1_700_000_300,
+                    confirmations: 7,
+                    coinbase: false,
+                    counterparty: format!("xsl1:{}", "01".repeat(32)),
+                    wallet_inputs: Vec::new(),
+                    wallet_outputs: Vec::new(),
+                    external_outputs: Vec::new(),
+                    output_addrs: HashMap::new(),
+                    raw_hex: String::new(),
+                },
+                crate::snapshot::ChainTxHistoryRow {
+                    txid_hex: "acb1".repeat(16),
+                    wtxid_hex: "acb1".repeat(16),
+                    kind: crate::snapshot::HistoryKind::SelfTransfer,
+                    amount: 594,
+                    net_amount: -594,
+                    fee: 594,
+                    bytes: 342,
+                    confirmed: true,
+                    in_mempool: false,
+                    can_bump_fee: false,
+                    height: Some(1540),
+                    timestamp: 1_700_000_120,
+                    confirmations: 18,
+                    coinbase: false,
+                    counterparty: format!("xsl1:{}", "02".repeat(32)),
+                    wallet_inputs: Vec::new(),
+                    wallet_outputs: Vec::new(),
+                    external_outputs: Vec::new(),
+                    output_addrs: HashMap::new(),
+                    raw_hex: String::new(),
+                },
+            ],
+            analytics: Arc::new(analytics),
+            ..Default::default()
+        }
+    }
+
+    fn max_clipped_x(out: &egui::FullOutput) -> f32 {
+        out.shapes
+            .iter()
+            .filter_map(|cs| {
+                let r = cs.shape.visual_bounding_rect().intersect(cs.clip_rect);
+                if r.is_positive() {
+                    Some(r.max.x)
+                } else {
+                    None
+                }
+            })
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn node_peers_cards_consume_full_available_width_at_desktop_and_narrow() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        let (mut app, tmp_dir) = make_headless_test_app("node_peers_w", Tab::Node);
+        let snap = make_rich_ui_snapshot();
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let ctx = egui::Context::default();
+
+        for (w, h, min_table_w) in [(1280.0_f32, 820.0_f32, 800.0_f32), (940.0, 620.0, 520.0)] {
+            let mut sessions_w = None;
+            let mut peers_w = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.render_sidebar(ui, &snap, &palette);
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.bg_canvas)
+                            .inner_margin(Margin::symmetric(26, 20)),
+                    )
+                    .show(ui, |ui| {
+                        sessions_w = app.render_active_p2p_sessions_card(ui, &snap, &palette);
+                        peers_w = app.render_known_peer_book_card(ui, &snap, &palette);
+                    });
+            });
+            out.textures_delta.clear();
+
+            let sw = sessions_w.expect("sessions table should render");
+            let pw = peers_w.expect("peer book table should render");
+            assert!(
+                sw >= min_table_w,
+                "Active P2P Sessions width {sw} at {w}x{h} should be >= {min_table_w}"
+            );
+            assert!(
+                pw >= min_table_w,
+                "Known Peer Book width {pw} at {w}x{h} should be >= {min_table_w}"
+            );
+            let max_x = max_clipped_x(&out);
+            assert!(
+                max_x <= w + 0.5,
+                "painted max.x {max_x} exceeded viewport width {w}"
+            );
+        }
+
+        shutdown_headless_test_app(app, tmp_dir);
+    }
+
+    #[test]
+    fn all_tabs_subtabs_and_themes_render_without_panic_or_horizontal_overflow() {
+        use eframe::egui::{Pos2, Rect, Vec2};
+        let (mut app, tmp_dir) = make_headless_test_app("all_tabs_ui", Tab::Overview);
+        app.saved_pools = vec![crate::miner::SavedPoolEntry {
+            name: "Mycelium Pool".into(),
+            url: "wss://pool.mycelium.social/ws".into(),
+            worker: "tekkadan".into(),
+            custom_address: String::new(),
+        }];
+        app.selected_pool_idx = 0;
+        app.miner_pool_mode = true;
+        app.miner.running.store(true, Ordering::Relaxed);
+        app.miner.pool_active.store(true, Ordering::Relaxed);
+        app.miner.hashrate.store(3008, Ordering::Relaxed);
+
+        let snap = make_rich_ui_snapshot();
+        let ctx = egui::Context::default();
+        let h = 820.0_f32;
+        let widths = [820.0_f32, 940.0, 1080.0, 1280.0, 1600.0];
+
+        let simple_tabs = [
+            Tab::Overview,
+            Tab::Activity,
+            Tab::Addresses,
+            Tab::Coins,
+            Tab::Send,
+            Tab::Receive,
+            Tab::Multisig,
+            Tab::SoloMiner,
+        ];
+
+        for w in widths {
+            let themes = if (w - 1280.0).abs() < 1.0 {
+                vec![ThemeMode::Dark, ThemeMode::Light]
+            } else {
+                vec![ThemeMode::Dark]
+            };
+            for theme in themes {
+                app.theme = theme;
+                for tab in simple_tabs {
+                    app.tab = tab;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                    out.textures_delta.clear();
+                    let max_x = max_clipped_x(&out);
+                    assert!(
+                        max_x <= w + 0.5,
+                        "tab {tab:?} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
+                    );
+                }
+
+                app.tab = Tab::Node;
+                for sub in [
+                    NodeSubView::Peers,
+                    NodeSubView::PeerBook,
+                    NodeSubView::BlocksMempool,
+                    NodeSubView::Consensus,
+                ] {
+                    app.node_sub_view = sub;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                    out.textures_delta.clear();
+                    let max_x = max_clipped_x(&out);
+                    assert!(
+                        max_x <= w + 0.5,
+                        "node subview {sub:?} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
+                    );
+                }
+
+                app.tab = Tab::Pool;
+                for sub in [
+                    PoolSubTab::OverviewAndWorkers,
+                    PoolSubTab::Blocks,
+                    PoolSubTab::Payouts,
+                    PoolSubTab::FleetAndScores,
+                ] {
+                    app.pool_sub_tab = sub;
+                    let modes: &[bool] = if sub == PoolSubTab::OverviewAndWorkers {
+                        &[false, true]
+                    } else {
+                        &[false]
+                    };
+                    for &share_mode in modes {
+                        app.pool_chart_share_mode = share_mode;
+                        let raw = egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                            ..Default::default()
+                        };
+                        let mut out =
+                            ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                        out.textures_delta.clear();
+                        let max_x = max_clipped_x(&out);
+                        assert!(
+                            max_x <= w + 0.5,
+                            "pool subtab {sub:?} share_mode={share_mode} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
+                        );
+                    }
+                }
+
+                app.tab = Tab::Visualizer;
+                for sub in [VisualizerView::NetworkPow, VisualizerView::Supply] {
+                    app.visualizer_view = sub;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(raw, |ui| app.render_frame_with_snapshot(ui, &snap));
+                    out.textures_delta.clear();
+                    let max_x = max_clipped_x(&out);
+                    assert!(
+                        max_x <= w + 0.5,
+                        "visualizer view {sub:?} ({theme:?}, w={w}) overflowed: max.x={max_x} > {w}"
+                    );
+                }
+            }
+        }
+
+        app.miner.running.store(false, Ordering::Relaxed);
+        app.miner.pool_active.store(false, Ordering::Relaxed);
+        shutdown_headless_test_app(app, tmp_dir);
     }
 }

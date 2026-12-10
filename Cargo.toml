@@ -28,6 +28,7 @@ randomx-rs = "1.6"
 redb = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Pinned to exact patch versions: deterministic HD wallet derivation (`scruple-hd-v1` /
