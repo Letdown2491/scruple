@@ -34,3 +34,9 @@ partial*.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Flatpak builds (packaging/flatpak/README.md)
+.flatpak-builder/
+build-dir/
+repo/
+packaging/flatpak/cargo-sources.json

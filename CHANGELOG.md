@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Flatpak Package (`packaging/flatpak/`, `.github/workflows/{release.yml,flatpak.yml}`):**
+  - Added a `money.scruple.wallet` Flatpak manifest that builds `scruple-gui` and the `scruple` CLI offline from source on the Freedesktop 25.08 runtime, with a desktop file, AppStream metainfo, and icons.
+  - Releases now attach an attested `Scruple-<tag>-x86_64.flatpak` bundle, and a path-filtered `Flatpak` workflow builds the package on pull requests that touch packaging or dependencies.
+  - The sandbox grants display, GPU and network access only. Webcam QR scanning is opt-in (`flatpak override --user --device=all money.scruple.wallet`), and wallet data lives under `~/.var/app/money.scruple.wallet/data/scruple`.
+
 ### Fixed
 - **Linux Release glibc Compatibility (`.github/workflows/release.yml`):**
   - Built Linux x86_64 release binaries (`.tar.gz`, `.deb`, `.AppImage`) inside an `ubuntu:22.04` (glibc 2.35) container instead of directly on `ubuntu-latest` (Ubuntu 26.04 / glibc 2.43), eliminating the `GLIBC_2.43` (`atan2f@GLIBC_2.43`) incompatibility on Debian 12/13, Ubuntu 22.04/24.04, and other stable distributions.
