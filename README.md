@@ -58,6 +58,10 @@ This builds two binaries:
 - `./target/release/scruple` — headless full node, rotating-address solo miner controller, wallet CLI, and genesis inspector (zero GUI dependencies)
 - `./target/release/scruple-gui` — unified Sparrow-grade pure-Rust `eframe`/`egui` desktop wallet, embedded full node, multi-wallet manager (`--wallets` / `--open` / `--wallet`), BYOE seed wizard, coin control, QR receive, `xsl2:` multisig cosigner, and multi-threaded RandomX solo miner with per-block rotating payout addresses
 
+### Flatpak
+
+Each release also ships a `Scruple-<tag>-x86_64.flatpak` bundle with both binaries in a sandbox. Install it with `flatpak install --user Scruple-<tag>-x86_64.flatpak`. To build it yourself, and for where the sandboxed app keeps its data, see [`packaging/flatpak/README.md`](./packaging/flatpak/README.md).
+
 ---
 
 ## Mainnet Launch & Solo Mining
