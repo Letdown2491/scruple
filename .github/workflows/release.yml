@@ -337,7 +337,10 @@ jobs:
   orchard-upload:
     name: Push Orchard image (x86_64, unsigned)
     needs: build-flatpak
-    if: github.event_name == 'push' || github.event.inputs.create_release == 'true'
+    # Only the Scruple repository pushes Orchard images; forks never do.
+    if: >-
+      github.repository == 'scruple-money/scruple' &&
+      (github.event_name == 'push' || github.event.inputs.create_release == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read

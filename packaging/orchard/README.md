@@ -7,7 +7,7 @@
 1. **Tag pushed.** `release.yml` builds the Flatpak as usual. Its `orchard-upload` job turns the build into an Orchard image, pushes it to `ghcr.io/scruple-money/money.scruple.wallet`, and attaches `money.scruple.wallet-linux-x86_64.asset.json` to the draft release. Nothing is signed or announced at this point.
 2. **Release published.** `orchard.yml` downloads that asset file from the release, fills the release notes from the matching `<release>` entry in `money.scruple.wallet.metainfo.xml`, and signs the Orchard listing and release with the Scruple publisher key. Prereleases are skipped, because Orchard's stable channel carries full releases only.
 
-A draft that is deleted never appears on Orchard. To announce a release again, or one whose publish failed, run the **Orchard** workflow by hand with its tag.
+Both jobs run only in `scruple-money/scruple`. In forks they are skipped, so a fork never pushes an Orchard image or publishes to Orchard, even if it has a key. A draft that is deleted never appears on Orchard. To announce a release again, or one whose publish failed, run the **Orchard** workflow by hand with its tag.
 
 ## One-time setup
 

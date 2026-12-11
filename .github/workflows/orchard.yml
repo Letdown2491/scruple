@@ -25,8 +25,11 @@ concurrency:
 jobs:
   publish:
     name: Sign and publish the Orchard release
+    # Only the Scruple repository publishes to Orchard, never a fork, and
     # Orchard's stable channel carries full releases only.
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    if: >-
+      github.repository == 'scruple-money/scruple' &&
+      (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
