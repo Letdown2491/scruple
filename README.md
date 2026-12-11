@@ -115,7 +115,9 @@ Or launch the unified Sparrow-grade desktop wallet & embedded full node (`scrupl
   --seed <SEED-HOST:18333>
 ```
 
-`scruple-gui` embeds the full validating node in-process (`P2P`, cookie-auth `JSON-RPC`, `redb`, optional `--prune` / `--txindex` / `--rpc-cookie`) and provides eight Sparrow-grade tabs: **Overview & Miner** (live RandomX solo miner with per-block rotating payout address), **Activity** (chain-synced tx history + full Tx Detail modal), **Addresses** (even receive / odd change separation + inline labels), **Coins** (UTXO freeze/unfreeze, labels, multi-select Coin Control), **Send** (live mempool fee presets, `Send Max`, exact `TxBuildPreview`, two-step confirmation), **Receive** (fresh unused even address + QR code), **Multisig / Cosign** (`xsl2:` vault derivation & `PartialTx` sign/merge/finalize/broadcast), and **Node & Peers** (genesis info, recent blocks, mempool, active peers, ban list).
+`scruple-gui` embeds the full validating node in-process (`P2P`, cookie-auth `JSON-RPC`, `redb`, optional `--prune` / `--txindex` / `--rpc-cookie`) and provides eight Sparrow-grade tabs: **Overview & Miner** (live RandomX solo miner with per-block rotating payout address, plus `scruple-pool-v1` pool mining), **Activity** (chain-synced tx history + full Tx Detail modal), **Addresses** (even receive / odd change separation + inline labels), **Coins** (UTXO freeze/unfreeze, labels, multi-select Coin Control), **Send** (live mempool fee presets, `Send Max`, exact `TxBuildPreview`, two-step confirmation), **Receive** (fresh unused even address + QR code), **Multisig / Cosign** (`xsl2:` vault derivation & `PartialTx` sign/merge/finalize/broadcast), and **Node & Peers** (genesis info, recent blocks, mempool, active peers, ban list).
+
+For CLI and GUI pool setup, worker naming, payout addresses, and troubleshooting, see the [Pool Mining guide](./docs/pool-mining.md).
 
 When `--data-dir` is omitted, `scruple-gui` stores its chainstate, `.cookie`, and default `wallets/` directory in the OS application data directory (`~/Library/Application Support/Scruple` on macOS, `$XDG_DATA_HOME/scruple` or `~/.local/share/scruple` on Linux, `%APPDATA%\Scruple` on Windows; non-mainnet networks append `/testnet` or `/devnet`).
 
@@ -351,6 +353,7 @@ Available block-explorer JSON-RPC methods (authenticated via `X-Scruple-Cookie` 
 
 - **Protocol Specification:** [`SPEC.md`](./SPEC.md) — frozen consensus constants, wire format, LWMA math, RandomX epochs, and deterministic genesis derivation.
 - **Threat Model:** [`docs/THREAT_MODEL.md`](./docs/THREAT_MODEL.md) — cryptographic assumptions, security boundaries, and mitigations.
+- **Pool Mining:** [`docs/pool-mining.md`](./docs/pool-mining.md) — CLI and GUI pool setup, worker names, payout addresses, troubleshooting, and security notes.
 - **Security Policy:** [`SECURITY.md`](./SECURITY.md) — responsible disclosure via GitHub Private Vulnerability Reporting. **Never report security vulnerabilities in public issues.**
 - **Contributing:** [`CONTRIBUTING.md`](./CONTRIBUTING.md) — development setup, consensus-change discipline, and pull request standards.
 - **Release Process:** [`docs/RELEASE_PROCESS.md`](./docs/RELEASE_PROCESS.md) — SHA-256 verification, build provenance attestations, and maintainer signing.
