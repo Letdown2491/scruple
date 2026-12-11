@@ -797,7 +797,8 @@ pub fn spawn_snapshot_worker(
     active_wallet: Arc<Mutex<Option<ActiveWallet>>>,
     snapshot: Arc<Mutex<UiSnapshot>>,
     wallet_dirty: Arc<AtomicBool>,
-    visualizer_active: Arc<AtomicBool>,
+    block_analytics_active: Arc<AtomicBool>,
+    utxo_analytics_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -817,7 +818,8 @@ pub fn spawn_snapshot_worker(
             let known_peers = ctx.peer_list();
             let ban_list = ctx.ban_list();
             let dandelion_stem_len = ctx.dandelion_stem_pool_len();
-            let vis_open_start = visualizer_active.load(Ordering::Acquire);
+            let block_vis_open_start = block_analytics_active.load(Ordering::Acquire);
+            let utxo_vis_open_start = utxo_analytics_active.load(Ordering::Acquire);
 
             // Lock ordering: acquire & release `active_wallet` BEFORE touching `ctx.chain` or `snapshot`.
             let wallet_query = {
@@ -873,15 +875,16 @@ pub fn spawn_snapshot_worker(
                     next_snap.pruned_below = c.pruned_below_height();
                     next_snap.txindex = c.txindex_enabled();
 
-                    let vis_open = visualizer_active.load(Ordering::Acquire);
+                    let block_vis_open = block_analytics_active.load(Ordering::Acquire);
+                    let utxo_vis_open = utxo_analytics_active.load(Ordering::Acquire);
                     let now = Instant::now();
                     did_tip_change = last_tip != Some(tip);
-                    did_block_analytics = vis_open
+                    did_block_analytics = block_vis_open
                         && last_block_analytics_tip != Some(tip)
                         && (!in_ibd
                             || last_block_analytics_at
                                 .is_none_or(|t| t.elapsed() >= IBD_BLOCK_ANALYTICS_MIN_INTERVAL));
-                    let need_utxo_analytics = vis_open
+                    let need_utxo_analytics = utxo_vis_open
                         && !in_ibd
                         && match last_utxo_scan {
                             None => true,
@@ -1220,11 +1223,11 @@ pub fn spawn_snapshot_worker(
                 }
             }
 
-            let vis_open_now = visualizer_active.load(Ordering::Acquire);
+            let utxo_vis_now = utxo_analytics_active.load(Ordering::Acquire);
             if updated_chain
                 && (did_block_analytics
                     || fetched_utxos.is_some()
-                    || (vis_open_now && next_snap.analytics.utxo_scan_deferred != in_ibd))
+                    || (utxo_vis_now && next_snap.analytics.utxo_scan_deferred != in_ibd))
             {
                 let mut analytics = (*next_snap.analytics).clone();
                 if did_block_analytics {
@@ -1286,7 +1289,8 @@ pub fn spawn_snapshot_worker(
                 for _ in 0..5 {
                     if stop.load(Ordering::Relaxed)
                         || wallet_dirty.load(Ordering::Acquire)
-                        || (!vis_open_start && visualizer_active.load(Ordering::Acquire))
+                        || (!block_vis_open_start && block_analytics_active.load(Ordering::Acquire))
+                        || (!utxo_vis_open_start && utxo_analytics_active.load(Ordering::Acquire))
                     {
                         break;
                     }

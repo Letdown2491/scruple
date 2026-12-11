@@ -3,7 +3,9 @@
 
 use std::f32::consts::PI;
 
-use eframe::egui::{self, Color32, FontFamily, FontId, Painter, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, Painter, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -37,6 +39,7 @@ pub enum Icon {
     Snowflake,
     Key,
     ExternalLink,
+    Pool,
 }
 
 /// Paint a crisp 1.5px-stroke vector icon centered inside `rect`.
@@ -312,67 +315,223 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(0.58, 0.16), tip], stroke);
             painter.line_segment([p(0.84, 0.42), tip], stroke);
         }
+        Icon::Pool => {
+            // Hub node connected to 3 satellite worker nodes
+            let hub = p(0.50, 0.52);
+            let n1 = p(0.50, 0.16);
+            let n2 = p(0.20, 0.78);
+            let n3 = p(0.80, 0.78);
+            painter.line_segment([hub, n1], stroke);
+            painter.line_segment([hub, n2], stroke);
+            painter.line_segment([hub, n3], stroke);
+            painter.circle_filled(hub, (s * 0.12).max(2.0), color);
+            for node in [n1, n2, n3] {
+                painter.circle_filled(node, (s * 0.09).max(1.6), color);
+            }
+        }
     }
 }
 
-/// Draw the official Scruple (`℈`) sage-green circular emblem.
+const EMBLEM_SAGE: [f32; 3] = [120.0, 164.0, 123.0];
+
+/// Exact closed contour polyline for `assets/scruple-icon.svg` in 256×256 SVG coordinates,
+/// shifted `+4.50` on X so both X (`70.13..185.87`) and Y (`56.00..200.00`) center on `(128.0, 128.0)`.
+fn build_scruple_svg_glyph_polygon() -> Vec<[f32; 2]> {
+    const X_SHIFT: f32 = 4.50;
+    const SUBSTEPS: usize = 8;
+
+    #[derive(Clone, Copy)]
+    enum Seg {
+        Quad(f32, f32, f32, f32),
+        Line(f32, f32),
+    }
+
+    let start = [114.28 + X_SHIFT, 200.00];
+    let segs = [
+        Seg::Quad(96.23 + X_SHIFT, 200.00, 85.64 + X_SHIFT, 195.88),
+        Seg::Quad(75.04 + X_SHIFT, 191.76, 70.33 + X_SHIFT, 185.29),
+        Seg::Quad(65.63 + X_SHIFT, 178.81, 65.63 + X_SHIFT, 171.36),
+        Seg::Quad(65.63 + X_SHIFT, 162.92, 71.02 + X_SHIFT, 158.11),
+        Seg::Quad(76.42 + X_SHIFT, 153.31, 85.64 + X_SHIFT, 153.31),
+        Seg::Quad(86.81 + X_SHIFT, 168.02, 93.78 + X_SHIFT, 177.73),
+        Seg::Quad(100.74 + X_SHIFT, 187.44, 114.87 + X_SHIFT, 187.44),
+        Seg::Quad(126.05 + X_SHIFT, 187.44, 133.31 + X_SHIFT, 180.48),
+        Seg::Quad(140.57 + X_SHIFT, 173.51, 144.30 + X_SHIFT, 161.45),
+        Seg::Quad(148.02 + X_SHIFT, 149.38, 148.42 + X_SHIFT, 133.69),
+        Seg::Line(102.31 + X_SHIFT, 133.69),
+        Seg::Line(102.31 + X_SHIFT, 121.92),
+        Seg::Line(148.42 + X_SHIFT, 121.92),
+        Seg::Quad(147.83 + X_SHIFT, 96.22, 141.35 + X_SHIFT, 82.39),
+        Seg::Quad(134.88 + X_SHIFT, 68.56, 118.99 + X_SHIFT, 68.56),
+        Seg::Quad(109.57 + X_SHIFT, 68.56, 104.08 + X_SHIFT, 72.97),
+        Seg::Quad(98.58 + X_SHIFT, 77.38, 96.23 + X_SHIFT, 83.96),
+        Seg::Quad(93.88 + X_SHIFT, 90.53, 93.88 + X_SHIFT, 97.20),
+        Seg::Quad(82.69 + X_SHIFT, 97.20, 75.83 + X_SHIFT, 93.57),
+        Seg::Quad(68.96 + X_SHIFT, 89.94, 68.96 + X_SHIFT, 81.31),
+        Seg::Quad(68.96 + X_SHIFT, 75.03, 73.77 + X_SHIFT, 69.24),
+        Seg::Quad(78.57 + X_SHIFT, 63.46, 89.17 + X_SHIFT, 59.73),
+        Seg::Quad(99.76 + X_SHIFT, 56.00, 117.22 + X_SHIFT, 56.00),
+        Seg::Quad(139.19 + X_SHIFT, 56.00, 153.42 + X_SHIFT, 64.53),
+        Seg::Quad(167.64 + X_SHIFT, 73.07, 174.51 + X_SHIFT, 88.37),
+        Seg::Quad(181.37 + X_SHIFT, 103.67, 181.37 + X_SHIFT, 124.27),
+        Seg::Quad(181.37 + X_SHIFT, 147.81, 173.43 + X_SHIFT, 164.78),
+        Seg::Quad(165.48 + X_SHIFT, 181.75, 150.48 + X_SHIFT, 190.88),
+        Seg::Quad(135.47 + X_SHIFT, 200.00, 114.28 + X_SHIFT, 200.00),
+    ];
+
+    let mut pts = Vec::with_capacity(segs.len() * SUBSTEPS + 2);
+    let mut cur = start;
+    pts.push(cur);
+    for seg in segs {
+        match seg {
+            Seg::Line(x, y) => {
+                cur = [x, y];
+                pts.push(cur);
+            }
+            Seg::Quad(cx, cy, ex, ey) => {
+                for step in 1..=SUBSTEPS {
+                    let t = step as f32 / SUBSTEPS as f32;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * cur[0] + 2.0 * mt * t * cx + t * t * ex;
+                    let y = mt * mt * cur[1] + 2.0 * mt * t * cy + t * t * ey;
+                    pts.push([x, y]);
+                }
+                cur = [ex, ey];
+            }
+        }
+    }
+    pts
+}
+
+fn point_in_polygon(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let xi = poly[i][0];
+        let yi = poly[i][1];
+        let xj = poly[j][0];
+        let yj = poly[j][1];
+        let crosses = (yi > y) != (yj > y);
+        if crosses {
+            let x_intersect = (xj - xi) * (y - yi) / (yj - yi) + xi;
+            if x < x_intersect {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// 4×4-MSAA rasterizer of the official Scruple SVG circular badge and centered `℈` mark.
+pub(crate) fn rasterize_scruple_emblem_rgba(size: usize, circle_radius: f32) -> Vec<u8> {
+    let poly = build_scruple_svg_glyph_polygon();
+    let (mut min_gx, mut max_gx, mut min_gy, mut max_gy) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &[vx, vy] in &poly {
+        min_gx = min_gx.min(vx);
+        max_gx = max_gx.max(vx);
+        min_gy = min_gy.min(vy);
+        max_gy = max_gy.max(vy);
+    }
+
+    let mut rgba = vec![0u8; size * size * 4];
+    let cx = size as f32 * 0.5;
+    let cy = size as f32 * 0.5;
+    let r2 = circle_radius * circle_radius;
+    let scale = 128.0 / circle_radius.max(1.0);
+
+    for py in 0..size {
+        let px_top_svg = 128.0 + (py as f32 - cy) * scale;
+        let px_bot_svg = 128.0 + (py as f32 + 1.0 - cy) * scale;
+        let row_hits_glyph = px_bot_svg >= min_gy && px_top_svg <= max_gy;
+
+        for px in 0..size {
+            let px_left_svg = 128.0 + (px as f32 - cx) * scale;
+            let px_right_svg = 128.0 + (px as f32 + 1.0 - cx) * scale;
+            let maybe_glyph = row_hits_glyph && px_right_svg >= min_gx && px_left_svg <= max_gx;
+
+            let mut in_circle = 0u32;
+            let mut in_glyph = 0u32;
+            for sy in 0..4 {
+                let y = py as f32 + (sy as f32 + 0.5) * 0.25;
+                let dy = y - cy;
+                let sy_svg = 128.0 + dy * scale;
+                let sub_row_glyph = maybe_glyph && sy_svg >= min_gy && sy_svg <= max_gy;
+                for sx in 0..4 {
+                    let x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                    let dx = x - cx;
+                    if dx * dx + dy * dy <= r2 {
+                        in_circle += 1;
+                        if sub_row_glyph {
+                            let sx_svg = 128.0 + dx * scale;
+                            if sx_svg >= min_gx
+                                && sx_svg <= max_gx
+                                && point_in_polygon(sx_svg, sy_svg, &poly)
+                            {
+                                in_glyph += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if in_circle == 0 {
+                continue;
+            }
+            let alpha = (in_circle as f32 / 16.0).clamp(0.0, 1.0);
+            let glyph_frac = (in_glyph as f32 / in_circle as f32).clamp(0.0, 1.0);
+            let r = (EMBLEM_SAGE[0] + (255.0 - EMBLEM_SAGE[0]) * glyph_frac).round() as u8;
+            let g = (EMBLEM_SAGE[1] + (255.0 - EMBLEM_SAGE[1]) * glyph_frac).round() as u8;
+            let b = (EMBLEM_SAGE[2] + (255.0 - EMBLEM_SAGE[2]) * glyph_frac).round() as u8;
+            let i = (py * size + px) * 4;
+            rgba[i] = r;
+            rgba[i + 1] = g;
+            rgba[i + 2] = b;
+            rgba[i + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    rgba
+}
+
+/// Draw the official Scruple (`℈`) sage-green circular emblem centered geometrically at `center`.
 pub fn paint_scruple_emblem(painter: &Painter, center: Pos2, radius: f32) {
-    let sage = Color32::from_rgb(120, 164, 123);
-    let rim = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
-    painter.circle_filled(center, radius, sage);
-    painter.circle_stroke(center, radius - 0.5, Stroke::new(1.0, rim));
-    painter.text(
-        center + Vec2::new(0.0, radius * 0.04),
-        egui::Align2::CENTER_CENTER,
-        "℈",
-        FontId::new(radius * 1.32, FontFamily::Proportional),
+    let tex_id = egui::Id::unique("scruple_emblem_svg_v2");
+    let ctx = painter.ctx().clone();
+    let tex: TextureHandle =
+        if let Some(existing) = ctx.data(|d| d.get_temp::<TextureHandle>(tex_id)) {
+            existing
+        } else {
+            let size = 128usize;
+            let rgba = rasterize_scruple_emblem_rgba(size, size as f32 * 0.495);
+            let img = ColorImage::from_rgba_unmultiplied([size, size], &rgba);
+            let handle = ctx.load_texture("scruple_emblem_svg_v2", img, TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(tex_id, handle.clone()));
+            handle
+        };
+
+    let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+    painter.image(
+        tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );
+    let rim = Color32::from_rgba_unmultiplied(255, 255, 255, 36);
+    painter.circle_stroke(center, (radius - 0.5).max(1.0), Stroke::new(1.0, rim));
 }
 
 /// Generate a crisp 64×64 RGBA window icon matching `assets/scruple-icon.svg`.
 pub fn build_window_icon() -> egui::IconData {
     let size = 64usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let cx = (size as f32 - 1.0) * 0.5;
-    let cy = (size as f32 - 1.0) * 0.5;
-    let radius = size as f32 * 0.47;
-
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let alpha = (radius - dist + 0.6).clamp(0.0, 1.0);
-            if alpha <= 0.0 {
-                continue;
-            }
-            // Sage green circle (#78A47B) with subtle top-left sheen
-            let sheen = ((1.0 - (dx + dy) / (size as f32 * 1.2)).clamp(0.0, 1.0)) * 12.0;
-            let mut r = (120.0 + sheen).min(255.0);
-            let mut g = (164.0 + sheen).min(255.0);
-            let mut b = (123.0 + sheen).min(255.0);
-
-            // Stylized white apothecary scruple mark (curved ℈ stem + crossbar)
-            let nx = dx / radius;
-            let ny = dy / radius;
-            let ring_dist = ((nx - 0.02).hypot(ny * 0.85) - 0.44).abs();
-            let in_c_arc = nx > -0.34 || ny.abs() > 0.34;
-            let on_curve = ring_dist < 0.095 && in_c_arc && nx < 0.48;
-            let on_bar = ny.abs() < 0.075 && nx > -0.22 && nx < 0.42;
-            if on_curve || on_bar {
-                r = 255.0;
-                g = 255.0;
-                b = 255.0;
-            }
-
-            let i = (y * size + x) * 4;
-            rgba[i] = r as u8;
-            rgba[i + 1] = g as u8;
-            rgba[i + 2] = b as u8;
-            rgba[i + 3] = (alpha * 255.0) as u8;
-        }
-    }
+    let rgba = rasterize_scruple_emblem_rgba(size, size as f32 * 0.47);
     egui::IconData {
         rgba,
         width: size as u32,
@@ -422,4 +581,45 @@ fn paint_arc(painter: &Painter, center: Pos2, r: f32, start: f32, end: f32, stro
         })
         .collect();
     painter.add(egui::Shape::line(pts, stroke));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rasterize_scruple_emblem_rgba;
+
+    #[test]
+    fn scruple_emblem_glyph_is_geometrically_centered_in_circle() {
+        let size = 128usize;
+        let rgba = rasterize_scruple_emblem_rgba(size, size as f32 * 0.495);
+        let mut min_x = size;
+        let mut max_x = 0usize;
+        let mut min_y = size;
+        let mut max_y = 0usize;
+        let mut glyph_pixels = 0usize;
+
+        for y in 0..size {
+            for x in 0..size {
+                let i = (y * size + x) * 4;
+                if rgba[i] > 235 && rgba[i + 1] > 235 && rgba[i + 2] > 235 && rgba[i + 3] > 200 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                    glyph_pixels += 1;
+                }
+            }
+        }
+
+        assert!(glyph_pixels > 400, "glyph should cover visible area");
+        let mid_x = (min_x + max_x) as f32 * 0.5;
+        let mid_y = (min_y + max_y) as f32 * 0.5;
+        assert!(
+            (mid_x - 63.5).abs() <= 1.5,
+            "glyph mid_x={mid_x} deviated from circle center 63.5 (bounds {min_x}..={max_x})"
+        );
+        assert!(
+            (mid_y - 63.5).abs() <= 1.5,
+            "glyph mid_y={mid_y} deviated from circle center 63.5 (bounds {min_y}..={max_y})"
+        );
+    }
 }

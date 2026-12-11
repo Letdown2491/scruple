@@ -1,8 +1,8 @@
 //! Modern reusable UI primitives built on `egui::Painter` and `Palette`.
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Margin, Pos2, Rect,
-    Response, RichText, Sense, Shadow, Stroke, TextFormat, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Margin,
+    Pos2, Rect, Response, RichText, Sense, Shadow, Stroke, TextFormat, Ui, Vec2,
 };
 
 use scruple::params::SYMBOL;
@@ -982,7 +982,7 @@ pub fn metric_tile_grid(ui: &mut Ui, p: &Palette, tiles: &[MetricTile<'_>], min_
                 painter.rect(
                     tile_rect,
                     CornerRadius::same(10),
-                    p.bg_inset,
+                    p.bg_card,
                     Stroke::new(1.0, p.border_subtle),
                     egui::StrokeKind::Inside,
                 );
@@ -1012,6 +1012,81 @@ pub fn metric_tile_grid(ui: &mut Ui, p: &Palette, tiles: &[MetricTile<'_>], min_
     });
 }
 
+/// Responsive split toolbar row that places `right` controls opposite `left` when there is
+/// room on the same baseline, or wraps `right` onto a clean second row below when narrow so
+/// badges, buttons, and inputs never collide or clip outside the viewport.
+pub fn toolbar_row(
+    ui: &mut Ui,
+    min_row_h: f32,
+    min_right_w: f32,
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui),
+) {
+    let tb_id = ui.next_auto_id();
+    let cached_right_w = ui.ctx().data(|d| d.get_temp::<f32>(tb_id)).unwrap_or(0.0);
+    let effective_min_right_w = min_right_w.max(cached_right_w);
+
+    let row_left = ui.cursor().min.x;
+    let row_right = ui.max_rect().right();
+    let avail = (row_right - row_left).max(0.0);
+    let mut left_content_max_x = row_left;
+    let ir = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        let before = ui.min_rect();
+        left(ui);
+        let after = ui.min_rect();
+        if after.max.x > before.min.x {
+            left_content_max_x = after.max.x;
+        }
+        ui.set_min_height(min_row_h);
+    });
+    let left_rect = ir.response.rect;
+    let free_w = row_right - left_content_max_x - 12.0;
+
+    if avail >= effective_min_right_w && free_w >= effective_min_right_w {
+        let right_rect = Rect::from_min_max(
+            Pos2::new(left_content_max_x + 12.0, left_rect.min.y),
+            Pos2::new(row_right, left_rect.max.y),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((tb_id, "right"))
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        child.set_clip_rect(right_rect.intersect(ui.clip_rect()));
+        child.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        right(&mut child);
+        let child_rect = child.min_rect();
+        if child_rect.is_positive() {
+            let measured_w = child_rect.width();
+            if measured_w.is_finite() && (measured_w - cached_right_w).abs() > 1.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(tb_id, measured_w));
+                if measured_w > free_w + 1.0 {
+                    ui.ctx().request_repaint();
+                }
+            }
+            ui.expand_to_include_rect(child_rect);
+        }
+        let used_max_y = child_rect.max.y;
+        if used_max_y > left_rect.max.y {
+            ui.add_space(used_max_y - left_rect.max.y);
+        }
+    } else {
+        let wrap_ir = ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            right(ui);
+        });
+        let r_rect = wrap_ir.response.rect;
+        if r_rect.is_positive() && r_rect.height() <= 36.0 {
+            let measured_w = r_rect.width();
+            if measured_w.is_finite() && (measured_w - cached_right_w).abs() > 1.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(tb_id, measured_w));
+            }
+        }
+    }
+}
+
 /// Circular directional icon badge for transactions (Received, Sent, Mined, Self).
 pub fn tx_direction_icon(ui: &mut Ui, p: &Palette, icon: Icon, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
@@ -1029,32 +1104,25 @@ pub fn sparkline_chart(ui: &mut Ui, p: &Palette, samples: &[u64], color: Color32
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
 
-    painter.rect(
-        rect,
-        CornerRadius::same(8),
-        p.bg_inset,
-        Stroke::new(1.0, p.border_subtle),
-        egui::StrokeKind::Inside,
-    );
-
-    let pad_x = 8.0;
+    let pad_x = 4.0;
     let pad_y = 8.0;
     let inner = rect.shrink2(Vec2::new(pad_x, pad_y));
 
-    // Subtle horizontal guide lines
-    for frac in [0.25_f32, 0.5, 0.75] {
+    // Clean baseline + subtle horizontal guide lines directly on the card surface
+    let guide_stroke = Stroke::new(
+        1.0,
+        Color32::from_rgba_unmultiplied(
+            p.border_subtle.r(),
+            p.border_subtle.g(),
+            p.border_subtle.b(),
+            140,
+        ),
+    );
+    for frac in [0.25_f32, 0.5, 0.75, 1.0] {
         let y = inner.min.y + inner.height() * frac;
         painter.line_segment(
             [Pos2::new(inner.min.x, y), Pos2::new(inner.max.x, y)],
-            Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(
-                    p.border_subtle.r(),
-                    p.border_subtle.g(),
-                    p.border_subtle.b(),
-                    140,
-                ),
-            ),
+            guide_stroke,
         );
     }
 
@@ -1575,5 +1643,51 @@ mod tests {
         });
         assert!(rect.width() > 40.0);
         assert!(rect.height() >= 12.0);
+    }
+
+    #[test]
+    fn toolbar_row_wraps_right_group_below_instead_of_overlapping_when_narrow() {
+        let p = Palette::for_mode(ThemeMode::Dark);
+        for (viewport_w, expect_wrapped) in [(760.0_f32, false), (320.0_f32, true)] {
+            let mut left_rect = Rect::NOTHING;
+            let mut right_rect = Rect::NOTHING;
+            let (outer, _) = run_in_rect(viewport_w, 160.0, |ui| {
+                toolbar_row(
+                    ui,
+                    28.0,
+                    210.0,
+                    |ui| {
+                        left_rect = ui
+                            .label(
+                                RichText::new("Pool Connection Control Panel")
+                                    .font(FontId::new(14.0, FontFamily::Proportional))
+                                    .color(p.text_primary),
+                            )
+                            .rect;
+                    },
+                    |ui| {
+                        right_rect = small_pill_button(ui, &p, "Refresh", None, None).rect;
+                        let r2 =
+                            small_pill_button(ui, &p, "Open Pool ->", None, Some(p.accent)).rect;
+                        right_rect = right_rect.union(r2);
+                    },
+                );
+            });
+            assert_eq!(
+                left_rect.intersect(right_rect).area(),
+                0.0,
+                "left {left_rect:?} and right {right_rect:?} overlapped at width {viewport_w}"
+            );
+            assert!(
+                right_rect.max.x <= outer.max.x + 1.0,
+                "right group {right_rect:?} exceeded outer width {viewport_w}"
+            );
+            if expect_wrapped {
+                assert!(
+                    right_rect.min.y >= left_rect.max.y,
+                    "expected right group to wrap below left at {viewport_w}"
+                );
+            }
+        }
     }
 }
