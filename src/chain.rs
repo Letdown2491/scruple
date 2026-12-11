@@ -60,6 +60,12 @@ const MAX_RBF_SUPERSEDED: usize = 8_192;
 /// isogeny rerouting) to O(1) verifications per mempool entry.
 const MAX_ALT_AUTH_RECHECKS_PER_TX: usize = 2;
 
+/// Maximum fork depth (in active blocks) for eagerly validating/persisting a non-winning
+/// competitive side branch (must also have >= 50% of active work since the fork point).
+/// Deeper or lower-work side branches are deferred to headers-first until their cumulative
+/// work actually exceeds `tip_entry.cum_work`.
+const MAX_SHALLOW_SIDE_BRANCH_DEPTH: u64 = 6;
+
 /// Storage and indexing configuration for opening a persistent `ChainState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChainConfig {
@@ -121,6 +127,8 @@ pub enum ChainError {
     MempoolFull,
     #[error("cannot reorg to height {fork_height} below pruned height {pruned_below}")]
     PrunedReorg { fork_height: u64, pruned_below: u64 },
+    #[error("low-work side-branch block deferred (fork depth {fork_depth})")]
+    LowWorkSideBranch { fork_depth: u64 },
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
     #[error("storage error: {0}")]
@@ -250,6 +258,26 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn u256_saturating_sub(a: U256, b: U256) -> U256 {
+    if a <= b {
+        return U256::ZERO;
+    }
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let lhs = a.0[i] as u128;
+        let rhs = b.0[i] as u128 + borrow;
+        if lhs >= rhs {
+            *slot = (lhs - rhs) as u64;
+            borrow = 0;
+        } else {
+            *slot = ((1u128 << 64) + lhs - rhs) as u64;
+            borrow = 1;
+        }
+    }
+    U256(out)
 }
 
 /// Cryptographic commitment to the network genesis seed and genesis timestamp.
@@ -905,6 +933,41 @@ impl ChainState {
         self.store.get_block(hash).ok().flatten()
     }
 
+    /// Return the raw serialized bytes of a body-validated block directly from `BLOCKS_TABLE`
+    /// without decoding or re-encoding `Block` (used by P2P `MSG_GET_BLOCK`).
+    pub fn get_block_raw(&self, hash: &Hash32) -> Option<Vec<u8>> {
+        if !self.has_block(hash) {
+            return None;
+        }
+        self.store.get_block_raw(hash).ok().flatten()
+    }
+
+    /// Number of raw block bodies currently stored in `BLOCKS_TABLE`.
+    pub fn stored_block_count(&self) -> usize {
+        self.store.stored_block_count().unwrap_or(0)
+    }
+
+    /// Garbage-collect stale non-active side-branch entries in `BLOCKS_TABLE` below `below_height`.
+    pub fn gc_stale_side_branches(&self, below_height: u64) -> Result<usize, ChainError> {
+        Ok(self.store.gc_stale_side_branches(below_height)?)
+    }
+
+    /// Returns `true` iff `hash` is a validated header on our current best-header chain whose
+    /// full body has not yet been staged or body-validated.
+    pub fn is_missing_on_best_header_chain(&self, hash: &Hash32) -> bool {
+        let Ok(Some(entry)) = self.store.get_header_entry(hash) else {
+            return false;
+        };
+        if entry.has_body() || entry.is_body_validated() {
+            return false;
+        }
+        self.store
+            .get_best_header_hash_at(entry.height)
+            .ok()
+            .flatten()
+            == Some(*hash)
+    }
+
     pub fn get_block_by_height(&self, height: u64) -> Option<Block> {
         let hash = self.hash_at_height(height)?;
         self.get_block(&hash)
@@ -1274,7 +1337,7 @@ impl ChainState {
             }
             if let Ok(Some(hash)) = self.store.get_best_header_hash_at(h) {
                 if let Ok(Some(entry)) = self.store.get_header_entry(&hash) {
-                    if !entry.is_body_validated() {
+                    if !entry.has_body() && !entry.is_body_validated() {
                         missing.push((h, hash));
                     }
                 }
@@ -3265,17 +3328,17 @@ impl ChainState {
 
         let existing = self.store.get_header_entry(&hash)?;
         if let Some(ref e) = existing {
-            if e.is_body_validated() {
+            if e.is_body_validated() || (e.has_body() && e.cum_work <= self.tip_entry.cum_work) {
                 return Err(ChainError::DuplicateBlock);
             }
         }
 
-        // Parent must exist and already have a validated full block body.
+        // Parent must exist and have a validated (or headers-first staged) full block body.
         let parent = self
             .store
             .get_header_entry(&block.header.prev_hash)?
             .ok_or(ChainError::UnknownParent)?;
-        if !parent.is_body_validated() {
+        if !parent.is_body_validated() && !parent.has_body() {
             return Err(ChainError::UnknownParent);
         }
 
@@ -3322,6 +3385,7 @@ impl ChainState {
 
         let mut disconnected_txs: Vec<Transaction> = Vec::new();
         let mut confirmed_txids: Vec<Hash32> = Vec::new();
+        let mut staged_only = false;
         let active_update = if extends_tip {
             // Fast path: directly extend the active tip with zero UTXO cloning.
             let mut overlay = UtxoOverlay::new(&self.store);
@@ -3358,13 +3422,14 @@ impl ChainState {
                     utxos_removed,
                     utxos_added,
                     txindex_update,
+                    validated_side_hashes: Vec::new(),
                 })
             } else {
                 None
             }
         } else {
-            // Side branch or reorg: roll back active tip to common ancestor via undo logs,
-            // then replay side branch blocks up to `block` on `UtxoOverlay`.
+            // Side branch or reorg: compute fork path using cheap header-only lookups first
+            // before touching UNDO_TABLE, UtxoOverlay, SQIsign replay, or BLOCKS_TABLE.
             let (fork_height, rollback_hashes, side_hashes) = self.find_reorg_path(parent.hash)?;
 
             if !rollback_hashes.is_empty() && fork_height + 1 < self.pruned_below_height {
@@ -3374,114 +3439,181 @@ impl ChainState {
                 });
             }
 
-            let mut overlay = UtxoOverlay::new(&self.store);
-            let mut txindex_removed: Vec<Hash32> = Vec::new();
-            let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
-
-            // Roll back active blocks from current tip down to fork_height + 1.
-            for rb_hash in &rollback_hashes {
-                let undo = self
+            let on_heavier_best_header_chain = self.best_header_entry.cum_work
+                > self.tip_entry.cum_work
+                && self
                     .store
-                    .get_undo(rb_hash)?
-                    .ok_or(ChainError::PrunedReorg {
-                        fork_height,
-                        pruned_below: self.pruned_below_height,
-                    })?;
-                overlay.rollback(&undo)?;
-                if became_tip {
-                    if let Some(old_blk) = self.store.get_block(rb_hash)? {
-                        if self.txindex {
-                            for tx in &old_blk.transactions {
-                                txindex_removed.push(tx.txid());
+                    .get_best_header_hash_at(height)?
+                    .is_some_and(|h| h == hash);
+
+            if !became_tip && on_heavier_best_header_chain {
+                // Headers-first reorg in progress: this block lies on a PoW-verified competing
+                // header chain whose tip already outweighs our active tip. Stage its raw body
+                // (`FLAG_HAS_BODY` without `FLAG_BODY_VALIDATED`) so we perform ONE linear
+                // rollback + validation pass when the winning tip block arrives instead of
+                // O(k^2) repeated rollbacks/SQIsign replays on every intermediate block.
+                staged_only = true;
+                None
+            } else {
+                if !became_tip {
+                    let fork_depth = rollback_hashes.len() as u64;
+                    let fork_work = self
+                        .store
+                        .get_active_hash_at(fork_height)?
+                        .and_then(|fh| self.store.get_header_entry(&fh).ok().flatten())
+                        .map(|e| e.cum_work)
+                        .unwrap_or(U256::ZERO);
+                    let cmp_height = height.min(self.tip_entry.height);
+                    let active_cmp_work = self
+                        .store
+                        .get_active_hash_at(cmp_height)?
+                        .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
+                        .map(|e| e.cum_work)
+                        .unwrap_or(self.tip_entry.cum_work);
+                    let active_work_since_fork = u256_saturating_sub(active_cmp_work, fork_work);
+                    let side_work_since_fork = u256_saturating_sub(cum_work, fork_work);
+                    let competitive_work = side_work_since_fork
+                        .saturating_add(side_work_since_fork)
+                        >= active_work_since_fork;
+                    let in_shallow_window = fork_depth <= MAX_SHALLOW_SIDE_BRANCH_DEPTH
+                        && (side_hashes.len() as u64) < MAX_SHALLOW_SIDE_BRANCH_DEPTH
+                        && competitive_work
+                        && parent.is_body_validated();
+                    if !in_shallow_window {
+                        return Err(ChainError::LowWorkSideBranch { fork_depth });
+                    }
+                }
+
+                let mut overlay = UtxoOverlay::new(&self.store);
+                let mut txindex_removed: Vec<Hash32> = Vec::new();
+                let mut txindex_added: Vec<(Hash32, u64, u32)> = Vec::new();
+
+                // Roll back active blocks from current tip down to fork_height + 1.
+                for rb_hash in &rollback_hashes {
+                    let undo = self
+                        .store
+                        .get_undo(rb_hash)?
+                        .ok_or(ChainError::PrunedReorg {
+                            fork_height,
+                            pruned_below: self.pruned_below_height,
+                        })?;
+                    overlay.rollback(&undo)?;
+                    if became_tip {
+                        if let Some(old_blk) = self.store.get_block(rb_hash)? {
+                            if self.txindex {
+                                for tx in &old_blk.transactions {
+                                    txindex_removed.push(tx.txid());
+                                }
+                            }
+                            for tx in old_blk.transactions.into_iter().skip(1) {
+                                disconnected_txs.push(tx);
                             }
                         }
-                        for tx in old_blk.transactions.into_iter().skip(1) {
-                            disconnected_txs.push(tx);
-                        }
                     }
                 }
-            }
 
-            // Replay side-branch blocks from fork_height + 1 up to parent.
-            let mut active_height_updates = Vec::with_capacity(side_hashes.len() + 1);
-            let mut undo_entries = Vec::with_capacity(side_hashes.len() + 1);
-            for (idx, shash) in side_hashes.iter().enumerate() {
-                let sh = fork_height + 1 + idx as u64;
-                let sblk = self
-                    .store
-                    .get_block(shash)?
-                    .ok_or_else(|| ChainError::PrunedReorg {
-                        fork_height,
-                        pruned_below: self.pruned_below_height,
-                    })?;
-                let su = Self::apply_block_txs_overlay(&self.params, &sblk, sh, &mut overlay)?;
+                // Replay side-branch blocks from fork_height + 1 up to parent.
+                let mut active_height_updates = Vec::with_capacity(side_hashes.len() + 1);
+                let mut undo_entries = Vec::with_capacity(side_hashes.len() + 1);
+                for (idx, shash) in side_hashes.iter().enumerate() {
+                    let sh = fork_height + 1 + idx as u64;
+                    let sblk =
+                        self.store
+                            .get_block(shash)?
+                            .ok_or_else(|| ChainError::PrunedReorg {
+                                fork_height,
+                                pruned_below: self.pruned_below_height,
+                            })?;
+                    let su = match Self::apply_block_txs_overlay(
+                        &self.params,
+                        &sblk,
+                        sh,
+                        &mut overlay,
+                    ) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                                self.mark_header_invalid(*shash)?;
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if became_tip {
+                        confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
+                        if self.txindex {
+                            for (i, tx) in sblk.transactions.iter().enumerate() {
+                                txindex_added.push((tx.txid(), sh, i as u32));
+                            }
+                        }
+                    }
+                    active_height_updates.push((sh, *shash));
+                    undo_entries.push((*shash, su));
+                }
+
+                // Validate & apply the incoming block itself.
+                let new_undo =
+                    match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay)
+                    {
+                        Ok(u) => u,
+                        Err(e) => {
+                            if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
+                                self.mark_header_invalid(hash)?;
+                            }
+                            return Err(e);
+                        }
+                    };
                 if became_tip {
-                    confirmed_txids.extend(Self::confirmed_txids_in_block(&sblk));
+                    confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
                     if self.txindex {
-                        for (i, tx) in sblk.transactions.iter().enumerate() {
-                            txindex_added.push((tx.txid(), sh, i as u32));
+                        for (i, tx) in block.transactions.iter().enumerate() {
+                            txindex_added.push((tx.txid(), height, i as u32));
                         }
                     }
                 }
-                active_height_updates.push((sh, *shash));
-                undo_entries.push((*shash, su));
-            }
+                active_height_updates.push((height, hash));
+                undo_entries.push((hash, new_undo));
 
-            // Validate & apply the incoming block itself.
-            let new_undo =
-                match Self::apply_block_txs_overlay(&self.params, &block, height, &mut overlay) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        if matches!(e, ChainError::BadCoinbase(_) | ChainError::InvalidTx(_)) {
-                            self.mark_header_invalid(hash)?;
-                        }
-                        return Err(e);
-                    }
-                };
-            if became_tip {
-                confirmed_txids.extend(Self::confirmed_txids_in_block(&block));
-                if self.txindex {
-                    for (i, tx) in block.transactions.iter().enumerate() {
-                        txindex_added.push((tx.txid(), height, i as u32));
-                    }
-                }
-            }
-            active_height_updates.push((height, hash));
-            undo_entries.push((hash, new_undo));
-
-            if became_tip {
-                let (utxos_removed, utxos_added) = overlay.into_diff();
-                let txindex_update = if self.txindex {
-                    Some((txindex_removed, txindex_added))
+                if became_tip {
+                    let (utxos_removed, utxos_added) = overlay.into_diff();
+                    let txindex_update = if self.txindex {
+                        Some((txindex_removed, txindex_added))
+                    } else {
+                        None
+                    };
+                    Some(ActiveChainUpdate {
+                        old_tip_height: self.tip_entry.height,
+                        new_tip_hash: hash,
+                        new_tip_height: height,
+                        active_height_updates,
+                        undo_entries,
+                        utxos_removed,
+                        utxos_added,
+                        txindex_update,
+                        validated_side_hashes: side_hashes,
+                    })
                 } else {
                     None
-                };
-                Some(ActiveChainUpdate {
-                    old_tip_height: self.tip_entry.height,
-                    new_tip_hash: hash,
-                    new_tip_height: height,
-                    active_height_updates,
-                    undo_entries,
-                    utxos_removed,
-                    utxos_added,
-                    txindex_update,
-                })
-            } else {
-                None
+                }
             }
         };
 
+        let entry_flags = if staged_only {
+            FLAG_HAS_BODY
+        } else {
+            FLAG_HAS_BODY | FLAG_BODY_VALIDATED
+        };
         let stored_entry = StoredHeaderEntry {
             height,
             hash,
             cum_work,
             header: block.header.clone(),
-            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+            flags: entry_flags,
         };
 
         // On equal-work ties, prefer a body-validated block over a header-only entry so an honest
         // block immediately displaces a withheld or unvalidated header at the same work.
-        let became_best_header = hash != self.best_header_entry.hash
+        let became_best_header = !staged_only
+            && hash != self.best_header_entry.hash
             && (cum_work > self.best_header_entry.cum_work
                 || (cum_work == self.best_header_entry.cum_work
                     && !self.best_header_body_validated));
@@ -3505,7 +3637,7 @@ impl ChainState {
         if became_best_header {
             self.best_header_entry = stored_entry.clone().into();
             self.best_header_body_validated = true;
-        } else if hash == self.best_header_entry.hash {
+        } else if !staged_only && hash == self.best_header_entry.hash {
             self.best_header_body_validated = true;
         }
         if became_tip {

@@ -161,6 +161,9 @@ pub struct ActiveChainUpdate {
     /// `--txindex` is active (removals are applied strictly before insertions so a tx moved by a
     /// reorg lands at its new location), or `None` when disabled (marks any prior txindex stale).
     pub txindex_update: Option<TxIndexUpdate>,
+    /// Side-branch block hashes newly body-validated during a reorg whose `HEADERS_TABLE` flags
+    /// must be atomically upgraded to `FLAG_HAS_BODY | FLAG_BODY_VALIDATED`.
+    pub validated_side_hashes: Vec<Hash32>,
 }
 
 /// Atomic block commit descriptor (handles both side-branch blocks and active-tip extensions/reorgs).
@@ -371,6 +374,20 @@ impl ChainStore {
         }
     }
 
+    /// Direct raw-bytes lookup in `BLOCKS_TABLE` without decoding/re-encoding `Block`.
+    pub fn get_block_raw(&self, hash: &Hash32) -> Result<Option<Vec<u8>>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        Ok(tbl.get(hash)?.map(|guard| guard.value().to_vec()))
+    }
+
+    /// Number of block bodies currently persisted in `BLOCKS_TABLE`.
+    pub fn stored_block_count(&self) -> Result<usize, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        Ok(tbl.len()? as usize)
+    }
+
     pub fn get_active_hash_at(&self, height: u64) -> Result<Option<Hash32>, StorageError> {
         let r = self.db.begin_read()?;
         let tbl = r.open_table(ACTIVE_HEIGHT_TABLE)?;
@@ -410,11 +427,27 @@ impl ChainStore {
         let resulting_best: StoredHeaderEntry;
         {
             let mut meta_tbl = w.open_table(META_TABLE)?;
-            let hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
             let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
             let mut invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
 
             invalid_tbl.insert(hash, 1u8)?;
+            // Evict any staged or persisted body/undo for the newly invalidated block.
+            blk_tbl.remove(hash)?;
+            undo_tbl.remove(hash)?;
+            let cleared_hdr = hdr_tbl
+                .get(hash)?
+                .map(|g| {
+                    let mut e = decode_header_entry(*hash, g.value())?;
+                    e.flags &= !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED);
+                    Ok::<_, StorageError>(encode_header_entry(&e))
+                })
+                .transpose()?;
+            if let Some(bytes) = cleared_hdr {
+                hdr_tbl.insert(hash, bytes.as_slice())?;
+            }
             let meta = read_meta_from_table(&meta_tbl)?;
 
             let mut best_affected = meta.best_header_hash == *hash;
@@ -896,6 +929,7 @@ impl ChainStore {
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
             let mut tx_tbl = w.open_table(TX_INDEX_TABLE)?;
             let mut seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
 
             hdr_tbl.insert(&commit.hash, encoded_entry.as_slice())?;
             blk_tbl.insert(&commit.hash, commit.raw_block)?;
@@ -921,6 +955,20 @@ impl ChainStore {
             };
 
             if let Some(active) = commit.active_update {
+                for shash in &active.validated_side_hashes {
+                    let updated_bytes = hdr_tbl
+                        .get(shash)?
+                        .map(|g| {
+                            let mut e = decode_header_entry(*shash, g.value())?;
+                            e.flags =
+                                (e.flags & !FLAG_BODY_PRUNED) | FLAG_HAS_BODY | FLAG_BODY_VALIDATED;
+                            Ok::<_, StorageError>(encode_header_entry(&e))
+                        })
+                        .transpose()?;
+                    if let Some(bytes) = updated_bytes {
+                        hdr_tbl.insert(shash, bytes.as_slice())?;
+                    }
+                }
                 for (h, hash) in active.active_height_updates {
                     active_tbl.insert(h, &hash)?;
                 }
@@ -1018,6 +1066,15 @@ impl ChainStore {
                                 META_PRUNED_BELOW_HEIGHT,
                                 current_pruned_below.to_le_bytes().as_slice(),
                             )?;
+                            let _ = gc_stale_side_branches_in_tx(
+                                &mut hdr_tbl,
+                                &active_tbl,
+                                &best_hdr_tbl,
+                                &invalid_tbl,
+                                &mut blk_tbl,
+                                &mut undo_tbl,
+                                current_pruned_below,
+                            )?;
                         }
                     }
                 }
@@ -1029,7 +1086,8 @@ impl ChainStore {
         Ok(resulting_pruned_below)
     }
 
-    /// Prune already-persisted blocks on startup when a node is opened with `prune_keep_blocks`.
+    /// Prune already-persisted blocks on startup when a node is opened with `prune_keep_blocks`,
+    /// including garbage-collecting stale non-active side-branch entries in `BLOCKS_TABLE`.
     pub fn prune_to_keep(&self, keep: u64) -> Result<u64, StorageError> {
         let keep = keep.max(1);
         let w = self.db.begin_write()?;
@@ -1038,6 +1096,8 @@ impl ChainStore {
             let mut meta_tbl = w.open_table(META_TABLE)?;
             let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
             let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
             let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
 
@@ -1084,10 +1144,109 @@ impl ChainStore {
             } else {
                 new_pruned_below = current_pruned_below;
             }
+            if new_pruned_below > 0 {
+                let _ = gc_stale_side_branches_in_tx(
+                    &mut hdr_tbl,
+                    &active_tbl,
+                    &best_hdr_tbl,
+                    &invalid_tbl,
+                    &mut blk_tbl,
+                    &mut undo_tbl,
+                    new_pruned_below,
+                )?;
+            }
         }
         w.commit()?;
         Ok(new_pruned_below)
     }
+
+    /// Garbage-collect stale non-active side-branch entries in `BLOCKS_TABLE` whose height is
+    /// strictly below `below_height` (or which are permanently invalidated), preserving genesis,
+    /// active-chain blocks, and any in-progress best-header chain bodies.
+    pub fn gc_stale_side_branches(&self, below_height: u64) -> Result<usize, StorageError> {
+        let w = self.db.begin_write()?;
+        let removed;
+        {
+            let mut hdr_tbl = w.open_table(HEADERS_TABLE)?;
+            let active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
+            let best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+            removed = gc_stale_side_branches_in_tx(
+                &mut hdr_tbl,
+                &active_tbl,
+                &best_hdr_tbl,
+                &invalid_tbl,
+                &mut blk_tbl,
+                &mut undo_tbl,
+                below_height,
+            )?;
+        }
+        w.commit()?;
+        Ok(removed)
+    }
+}
+
+fn gc_stale_side_branches_in_tx(
+    hdr_tbl: &mut redb::Table<&[u8; 32], &[u8]>,
+    active_tbl: &impl ReadableTable<u64, &'static [u8; 32]>,
+    best_hdr_tbl: &impl ReadableTable<u64, &'static [u8; 32]>,
+    invalid_tbl: &impl ReadableTable<&'static [u8; 32], u8>,
+    blk_tbl: &mut redb::Table<&[u8; 32], &[u8]>,
+    undo_tbl: &mut redb::Table<&[u8; 32], &[u8]>,
+    below_height: u64,
+) -> Result<usize, StorageError> {
+    let mut to_gc: Vec<(Hash32, Option<StoredHeaderEntry>)> = Vec::new();
+    for item in blk_tbl.iter()? {
+        let (k, _) = item?;
+        let hash = *k.value();
+        let entry_opt = hdr_tbl
+            .get(&hash)?
+            .map(|g| decode_header_entry(hash, g.value()))
+            .transpose()?;
+        match entry_opt {
+            None => {
+                // Orphaned block body with no header metadata.
+                to_gc.push((hash, None));
+            }
+            Some(entry) => {
+                if entry.height == 0 {
+                    continue;
+                }
+                let on_active = active_tbl
+                    .get(entry.height)?
+                    .map(|g| *g.value() == hash)
+                    .unwrap_or(false);
+                if on_active {
+                    continue;
+                }
+                let on_best_header = best_hdr_tbl
+                    .get(entry.height)?
+                    .map(|g| *g.value() == hash)
+                    .unwrap_or(false);
+                if on_best_header {
+                    continue;
+                }
+                let is_invalid = invalid_tbl.get(&hash)?.is_some();
+                if is_invalid || entry.height < below_height {
+                    to_gc.push((hash, Some(entry)));
+                }
+            }
+        }
+    }
+
+    let removed = to_gc.len();
+    for (hash, entry_opt) in to_gc {
+        blk_tbl.remove(&hash)?;
+        undo_tbl.remove(&hash)?;
+        if let Some(mut entry) = entry_opt {
+            entry.flags = (entry.flags & !(FLAG_HAS_BODY | FLAG_BODY_VALIDATED)) | FLAG_BODY_PRUNED;
+            let encoded = encode_header_entry(&entry);
+            hdr_tbl.insert(&hash, encoded.as_slice())?;
+        }
+    }
+    Ok(removed)
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,6 +1595,7 @@ mod tests {
                     utxos_removed: vec![],
                     utxos_added: vec![(op, utxo)],
                     txindex_update: None,
+                    validated_side_hashes: vec![],
                 }),
                 prune_keep_blocks: None,
             })
