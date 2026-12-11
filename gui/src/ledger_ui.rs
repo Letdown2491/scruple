@@ -75,17 +75,19 @@ pub(crate) fn resolve_tracks(
         }
         let rem_weight: f32 = active_flex.iter().map(|&(_, w, _)| w).sum();
         let mut frozen_any = false;
+        let mut frozen_min = 0.0_f32;
         let mut next_active = Vec::with_capacity(active_flex.len());
         for &(idx, weight, min_w) in &active_flex {
             let share = (rem_budget * (weight / rem_weight)).floor();
             if share < min_w {
                 widths[idx] = min_w;
-                rem_budget = (rem_budget - min_w).max(0.0);
+                frozen_min += min_w;
                 frozen_any = true;
             } else {
                 next_active.push((idx, weight, min_w));
             }
         }
+        rem_budget = (rem_budget - frozen_min).max(0.0);
         active_flex = next_active;
         if !frozen_any {
             let last_pos = active_flex.len() - 1;
@@ -819,5 +821,23 @@ mod tests {
             detail_min_y < 680.0,
             "stacked detail inspector must remain inside 680px viewport (min.y={detail_min_y})"
         );
+    }
+
+    #[test]
+    fn resolve_tracks_multi_flex_cascade_uses_full_budget() {
+        let gap = 10.0;
+        let specs = [
+            (ColSpec::Flex(1.0, 90.0), Align::LEFT),
+            (ColSpec::Flex(1.0, 60.0), Align::LEFT),
+            (ColSpec::Flex(1.0, 32.0), Align::LEFT),
+        ];
+        // Flex budget = 200.0 (inner_w = 220.0 minus 20.0 gap).
+        // Pass 1 freezes col 0 at 90, leaving 110 for cols 1 & 2.
+        // Pass 2 freezes col 1 at 60, leaving 50 for col 2 (not prematurely frozen at 32).
+        let (tracks, total_w) = resolve_tracks(220.0, gap, &specs);
+        assert_eq!(tracks[0].width, 90.0);
+        assert_eq!(tracks[1].width, 60.0);
+        assert_eq!(tracks[2].width, 50.0);
+        assert_eq!(total_w, 220.0);
     }
 }

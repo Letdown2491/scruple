@@ -808,6 +808,37 @@ fn read_http_response<R: Read>(
     }
 }
 
+fn complete_tls_handshake<T: Read + Write>(
+    tls: &mut StreamOwned<ClientConnection, T>,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<(), String> {
+    while tls.conn.is_handshaking() {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err("pool HTTP request cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("TLS handshake timed out".into());
+        }
+        match tls.conn.complete_io(&mut tls.sock) {
+            Ok((0, 0)) if tls.conn.is_handshaking() => {
+                return Err("TLS handshake closed unexpectedly".into());
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("TLS handshake failed: {e}")),
+        }
+    }
+    Ok(())
+}
+
 fn http_get_json<T: serde::de::DeserializeOwned>(
     use_tls: bool,
     host: &str,
@@ -880,6 +911,7 @@ fn http_get_json<T: serde::de::DeserializeOwned>(
         let conn = ClientConnection::new(pool_tls_client_config(), server_name)
             .map_err(|e| format!("TLS setup failed: {e}"))?;
         let mut tls = StreamOwned::new(conn, tcp);
+        complete_tls_handshake(&mut tls, deadline, stop)?;
         tls.write_all(req.as_bytes())
             .map_err(|e| format!("TLS write failed: {e}"))?;
         tls.flush().map_err(|e| format!("TLS flush failed: {e}"))?;
@@ -3128,6 +3160,71 @@ mod tests {
         assert_eq!(ok.hashrate_history.last().unwrap().timestamp, 1_796_700_600);
         assert!((ok.current_effort_pct - 9_999.9).abs() < 1e-6);
         assert!((ok.pool_network_share_pct - 0.0).abs() < 1e-6);
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn complete_tls_handshake_retries_past_read_slice_until_deadline_or_cancel() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut client_hello = [0u8; 512];
+                let _ = s.read(&mut client_hello);
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            }
+        });
+
+        // 1. Must retry past the 250ms read slice and report handshake timeout at deadline
+        // rather than failing immediately with WouldBlock/TimedOut on the first slice.
+        {
+            let tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(POOL_HTTP_SLICE_TIMEOUT)).unwrap();
+            let server_name = ServerName::try_from("pool.example.com".to_string()).unwrap();
+            let conn = ClientConnection::new(pool_tls_client_config(), server_name).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let started = Instant::now();
+            let err = complete_tls_handshake(&mut tls, started + Duration::from_millis(400), None)
+                .unwrap_err();
+            assert!(
+                err.contains("TLS handshake timed out"),
+                "expected deadline timeout, got: {err}"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(380),
+                "handshake aborted before deadline ({:?})",
+                started.elapsed()
+            );
+            let _ = done_tx.send(());
+        }
+
+        // 2. Must abort promptly when `stop` is triggered during a slow handshake.
+        {
+            let tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(POOL_HTTP_SLICE_TIMEOUT)).unwrap();
+            let server_name = ServerName::try_from("pool.example.com".to_string()).unwrap();
+            let conn = ClientConnection::new(pool_tls_client_config(), server_name).unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_trigger = Arc::clone(&stop);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(120));
+                stop_trigger.store(true, Ordering::Relaxed);
+            });
+            let started = Instant::now();
+            let err =
+                complete_tls_handshake(&mut tls, started + Duration::from_secs(3), Some(&stop))
+                    .unwrap_err();
+            assert!(err.contains("cancelled"), "got: {err}");
+            assert!(started.elapsed() < Duration::from_millis(1000));
+            let _ = done_tx.send(());
+        }
 
         srv.join().unwrap();
     }
