@@ -317,6 +317,80 @@ jobs:
           name: release-linux-flatpak-x86_64
           path: dist/*
 
+      - name: Assemble the Orchard app tree
+        run: |
+          set -euo pipefail
+          packaging/orchard/assemble-tree.sh build-dir
+          # A tarball keeps the binaries' executable bits through the artifact upload.
+          tar -C packaging/orchard -czf orchard-tree-x86_64.tgz tree
+
+      - name: Upload the Orchard app tree
+        uses: actions/upload-artifact@v7
+        with:
+          name: orchard-tree-x86_64
+          path: orchard-tree-x86_64.tgz
+          retention-days: 1
+
+  # Pushes the Flatpak to GitHub Container Registry as an Orchard image, without
+  # signing or announcing anything. orchard.yml signs the Orchard release once the
+  # GitHub release is published. See packaging/orchard/README.md.
+  orchard-upload:
+    name: Push Orchard image (x86_64, unsigned)
+    needs: build-flatpak
+    if: github.event_name == 'push' || github.event.inputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # orchard-publish v0.5.5, pinned by commit. Keep in step with orchard.yml.
+      ORCHARD_REV: 40358859d3847e4a5759a7c0848d19a727e2d37d
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Determine release version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "ver=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the Orchard app tree
+        uses: actions/download-artifact@v8
+        with:
+          name: orchard-tree-x86_64
+
+      - name: Unpack the app tree
+        run: tar -C packaging/orchard -xzf orchard-tree-x86_64.tgz
+
+      - name: Install orchard-publish
+        run: |
+          cargo install --locked --git https://github.com/Letdown2491/orchard \
+            --rev "${ORCHARD_REV}" orchard-publish
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Push the image to GitHub Container Registry
+        env:
+          ORCHARD_REGISTRY_USER: ${{ github.actor }}
+          ORCHARD_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          ORCHARD_PUBLISH_VERSION: ${{ steps.meta.outputs.ver }}
+        run: |
+          set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          orchard-publish packaging/orchard/money.scruple.wallet.publish.toml \
+            --upload-only --arch linux-x86_64 --out orchard-dist \
+            --registry "ghcr.io/${OWNER}/money.scruple.wallet" \
+            --tag "${ORCHARD_PUBLISH_VERSION}"
+          mkdir -p dist
+          cp orchard-dist/money.scruple.wallet-linux-x86_64.asset.json dist/
+          cat dist/*.asset.json
+
+      - name: Upload the Orchard asset metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-orchard-asset-x86_64
+          path: dist/*
+
   build-macos:
     name: Build macOS ${{ matrix.arch }} (.dmg, .tar.gz)
     runs-on: ${{ matrix.runner }}
@@ -517,7 +591,7 @@ jobs:
 
   publish-draft:
     name: Create Draft GitHub Release
-    needs: [build-linux, build-flatpak, build-macos, build-windows]
+    needs: [build-linux, build-flatpak, orchard-upload, build-macos, build-windows]
     if: >-
       always() &&
       needs.build-linux.result == 'success' &&

@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The sandbox grants display, GPU and network access only. Webcam QR scanning is opt-in (`flatpak override --user --device=all money.scruple.wallet`), and wallet data lives under `~/.var/app/money.scruple.wallet/data/scruple`.
   - Inside the Flatpak, the `scruple` CLI defaults `--data-dir` and `--wallet` to the desktop wallet's folders instead of `./data` and `./wallet.json`, which would not persist in the sandbox. Outside Flatpak the CLI defaults are unchanged, and the shared resolver now lives in `scruple::paths`.
   - Release bundles are built from scratch without CI's cache, after validating the desktop file and AppStream metadata, and both binaries are smoke-tested inside the sandbox before attestation. The SDK container image and `uv` are pinned.
+- **Orchard Publishing (`packaging/orchard/`, `.github/workflows/{release.yml,orchard.yml}`):**
+  - Tagged builds push the Flatpak to `ghcr.io/scruple-money/money.scruple.wallet` as an unsigned Orchard image, and publishing the GitHub release signs and announces it on [Orchard](https://github.com/Letdown2491/orchard), a permissionless Flatpak store. Release notes come from the metainfo, and prereleases are skipped.
+  - Publishing needs a one-time setup by the maintainers: the `ORCHARD_NSEC` publisher key secret, a public container package, and an `orchard.txt` repository proof.
 
 ### Fixed
 - **Linux Release glibc Compatibility (`.github/workflows/release.yml`):**
