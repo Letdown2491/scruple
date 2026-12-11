@@ -463,8 +463,26 @@ enum MultisigAction {
         #[arg(long, default_value_t = false)]
         ignore_pending: bool,
     },
+    /// Inspect a PartialTx JSON file (read-only): print full Bech32m inputs, outputs, change tags, fee, and signature progress
+    Show {
+        /// Input PartialTx JSON path
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Network preset for Bech32m address formatting (mainnet, testnet, or devnet)
+        #[arg(long, default_value = "mainnet")]
+        network: Network,
+        /// Optional wallet file to also recognize rotated vault change addresses from saved vaults
+        #[arg(long)]
+        wallet: Option<PathBuf>,
+        /// Wallet passphrase (only used if --wallet points to an encrypted wallet)
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
     /// Offline-sign a PartialTx JSON file with any matching SQIsign cosigner key(s) in a local wallet
     Sign {
+        /// Network preset for Bech32m address formatting in the pre-sign inspection summary
+        #[arg(long, default_value = "mainnet")]
+        network: Network,
         /// Input PartialTx JSON path
         #[arg(long = "in")]
         input: PathBuf,
@@ -477,10 +495,13 @@ enum MultisigAction {
         /// Output path for the updated PartialTx JSON (defaults to updating `--in` in place)
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Confirm signing non-interactively after printing the full inspection summary
+        #[arg(long, default_value_t = false)]
+        yes: bool,
     },
     /// Verify collected threshold signatures on a PartialTx JSON, assemble the canonical Transaction, and optionally broadcast
     Finalize {
-        /// Optional network preset for default RPC port (`testnet` -> 28332)
+        /// Optional network preset for default RPC port (`testnet` -> 28332) and Bech32m display
         #[arg(long)]
         network: Option<Network>,
         /// Input PartialTx JSON path
@@ -500,6 +521,9 @@ enum MultisigAction {
         /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
         #[arg(long, alias = "rpc-cookie")]
         cookie: Option<String>,
+        /// Confirm broadcasting non-interactively after printing the full inspection summary
+        #[arg(long, default_value_t = false)]
+        yes: bool,
     },
 }
 
@@ -891,6 +915,52 @@ fn set_tty_echo(on: bool) -> bool {
         .unwrap_or(false)
 }
 
+/// Require explicit confirmation before signing or broadcasting a multisig transaction.
+/// - Succeeds immediately when `explicit_yes` (`--yes`) is passed.
+/// - On a TTY, prompts and requires the user to explicitly type `yes`.
+/// - On non-interactive stdin without `--yes`, fails cleanly without signing or broadcasting.
+fn confirm_interactive_yes<R: BufRead, W: Write>(
+    action: &str,
+    explicit_yes: bool,
+    is_tty: bool,
+    reader: &mut R,
+    prompt_out: &mut W,
+) -> Result<(), String> {
+    if explicit_yes {
+        return Ok(());
+    }
+    if !is_tty {
+        return Err(format!(
+            "refusing to {action} in non-interactive mode without explicit --yes confirmation"
+        ));
+    }
+    write!(prompt_out, "Type 'yes' to {action}: ")
+        .map_err(|e| format!("failed to write confirmation prompt: {e}"))?;
+    let _ = prompt_out.flush();
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read confirmation from stdin: {e}"))?;
+    if n == 0 {
+        return Err(format!(
+            "aborted: no confirmation received on stdin to {action}"
+        ));
+    }
+    if line.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(format!("aborted: confirmation must be 'yes' to {action}"))
+    }
+}
+
+fn confirm_multisig_action(action: &str, explicit_yes: bool) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut locked = stdin.lock();
+    let mut stderr = std::io::stderr();
+    confirm_interactive_yes(action, explicit_yes, is_tty, &mut locked, &mut stderr)
+}
+
 /// Read one line of secret input from stdin, disabling terminal echo when stdin is a TTY.
 fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>, String> {
     let stdin = std::io::stdin();
@@ -1214,14 +1284,16 @@ fn path_slots(cmd: &mut Commands) -> (Option<Network>, Option<&mut PathBuf>, Wal
             } => (*network, None, W::Required(wallet)),
         },
         Commands::Multisig { action } => match action {
-            MultisigAction::Address { .. } => (None, None, W::None),
+            MultisigAction::Address { .. } | MultisigAction::Show { .. } => (None, None, W::None),
             MultisigAction::Propose {
                 network, data_dir, ..
             }
             | MultisigAction::Finalize {
                 network, data_dir, ..
             } => (*network, Some(data_dir), W::None),
-            MultisigAction::Sign { wallet, .. } => (None, None, W::Required(wallet)),
+            MultisigAction::Sign {
+                network, wallet, ..
+            } => (Some(*network), None, W::Required(wallet)),
         },
         Commands::Node {
             network, data_dir, ..
@@ -1841,16 +1913,43 @@ fn run() -> Result<(), String> {
                     );
                 }
             }
+            MultisigAction::Show {
+                input,
+                network,
+                wallet,
+                passphrase,
+            } => {
+                let partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
+                let extra_vaults = match wallet {
+                    Some(wp) => {
+                        let (w, _, _) = load_existing_wallet(&wp, passphrase)?;
+                        Some(w.all_saved_vault_addr_hashes())
+                    }
+                    None => None,
+                };
+                let summary = partial
+                    .format_inspection_summary(network, extra_vaults.as_ref())
+                    .map_err(|e| e.to_string())?;
+                println!("{summary}");
+            }
             MultisigAction::Sign {
+                network,
                 input,
                 wallet,
                 passphrase,
                 out,
+                yes,
             } => {
                 // Purely read-only on the wallet file: do not take an exclusive wallet lock so
                 // offline cosigning can run concurrently with GUI / mining / other tools.
                 let mut partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
                 let (w, _, _) = load_existing_wallet(&wallet, passphrase)?;
+                let extra_vaults = w.all_saved_vault_addr_hashes();
+                let summary = partial
+                    .format_inspection_summary(network, Some(&extra_vaults))
+                    .map_err(|e| e.to_string())?;
+                println!("{summary}");
+                confirm_multisig_action("sign this PartialTx", yes)?;
                 let added = partial.sign_with_wallet(&w).map_err(|e| e.to_string())?;
                 let out_path = out.unwrap_or(input);
                 partial.save(&out_path).map_err(|e| e.to_string())?;
@@ -1872,12 +1971,19 @@ fn run() -> Result<(), String> {
                 rpc,
                 data_dir,
                 cookie,
+                yes,
             } => {
                 let partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
                 let tx = partial.finalize().map_err(|e| e.to_string())?;
                 let raw = tx.to_bytes();
                 let tx_hex = hex::encode(&raw);
                 if broadcast {
+                    let display_network = network.unwrap_or(Network::Mainnet);
+                    let summary = partial
+                        .format_inspection_summary(display_network, None)
+                        .map_err(|e| e.to_string())?;
+                    println!("{summary}");
+                    confirm_multisig_action("broadcast this finalized multisig transaction", yes)?;
                     let rpc = resolve_client_rpc_addr(rpc, network);
                     let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                     let res = call_rpc(
@@ -3827,5 +3933,110 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec05_multisig_show_sign_finalize_cli_flags_and_confirmation() {
+        let cli_show = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "show",
+            "--in",
+            "partial.json",
+            "--network",
+            "testnet",
+        ])
+        .unwrap();
+        match cli_show.command {
+            Commands::Multisig {
+                action:
+                    MultisigAction::Show {
+                        input,
+                        network,
+                        wallet,
+                        ..
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("partial.json"));
+                assert_eq!(network, Network::Testnet);
+                assert!(wallet.is_none());
+            }
+            _ => panic!("expected Multisig Show"),
+        }
+
+        let cli_sign_yes = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "sign",
+            "--in",
+            "partial.json",
+            "--wallet",
+            "w1.json",
+            "--network",
+            "devnet",
+            "--yes",
+        ])
+        .unwrap();
+        match cli_sign_yes.command {
+            Commands::Multisig {
+                action:
+                    MultisigAction::Sign {
+                        network,
+                        input,
+                        yes,
+                        ..
+                    },
+            } => {
+                assert_eq!(network, Network::Devnet);
+                assert_eq!(input, PathBuf::from("partial.json"));
+                assert!(yes);
+            }
+            _ => panic!("expected Multisig Sign"),
+        }
+
+        let cli_fin_yes = Cli::try_parse_from([
+            "scruple",
+            "multisig",
+            "finalize",
+            "--in",
+            "partial.json",
+            "--broadcast",
+            "--yes",
+        ])
+        .unwrap();
+        match cli_fin_yes.command {
+            Commands::Multisig {
+                action: MultisigAction::Finalize { broadcast, yes, .. },
+            } => {
+                assert!(broadcast);
+                assert!(yes);
+            }
+            _ => panic!("expected Multisig Finalize"),
+        }
+
+        // Confirmation logic tests:
+        let mut out = Vec::new();
+        // 1. Non-interactive without --yes fails even if stdin has "yes\n".
+        let mut r_yes = std::io::Cursor::new(b"yes\n");
+        let err = confirm_interactive_yes("sign", false, false, &mut r_yes, &mut out).unwrap_err();
+        assert!(
+            err.contains("non-interactive") && err.contains("--yes"),
+            "{err}"
+        );
+
+        // 2. Non-interactive with --yes succeeds immediately.
+        let mut r_empty = std::io::Cursor::new(b"");
+        confirm_interactive_yes("sign", true, false, &mut r_empty, &mut out).unwrap();
+
+        // 3. Interactive TTY with exact "yes" succeeds.
+        let mut r_tty_yes = std::io::Cursor::new(b"yes\n");
+        confirm_interactive_yes("sign", false, true, &mut r_tty_yes, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("Type 'yes'"));
+
+        // 4. Interactive TTY with "y", "no", or EOF is rejected.
+        for bad in [&b"y\n"[..], &b"no\n"[..], &b""[..]] {
+            let mut r_bad = std::io::Cursor::new(bad);
+            assert!(confirm_interactive_yes("sign", false, true, &mut r_bad, &mut out).is_err());
+        }
     }
 }
