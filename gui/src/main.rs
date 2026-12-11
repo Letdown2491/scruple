@@ -496,14 +496,17 @@ pub(crate) struct ScrupleApp {
     pub(crate) static_info: StaticChainInfo,
     pub(crate) snapshot: Arc<Mutex<UiSnapshot>>,
     pub(crate) wallet_dirty: Arc<AtomicBool>,
-    pub(crate) visualizer_active: Arc<AtomicBool>,
+    pub(crate) block_analytics_active: Arc<AtomicBool>,
+    pub(crate) utxo_analytics_active: Arc<AtomicBool>,
     pub(crate) visualizer_view: VisualizerView,
     pub(crate) pool_poller_active: Arc<AtomicBool>,
     pub(crate) pool_sub_tab: PoolSubTab,
     pub(crate) pool_hashrate_history: VecDeque<u64>,
     pub(crate) pool_poller_state: Arc<Mutex<PoolPollerShared>>,
     pub(crate) pool_poller_wake: Arc<AtomicBool>,
+    pool_poller_exited: Arc<AtomicBool>,
     pool_poller_handle: Option<JoinHandle<()>>,
+    pub(crate) pool_account_opt_in_url: Option<String>,
     pub(crate) snapshot_stop: Arc<AtomicBool>,
     pub(crate) snapshot_handle: Option<JoinHandle<()>>,
     /// Keeps macOS App Nap from throttling the embedded P2P/RPC node when backgrounded.
@@ -580,14 +583,19 @@ impl ScrupleApp {
             ..UiSnapshot::default()
         }));
         let wallet_dirty = Arc::new(AtomicBool::new(true));
-        let visualizer_active = Arc::new(AtomicBool::new(initial_tab == Tab::Visualizer));
+        let block_analytics_active = Arc::new(AtomicBool::new(matches!(
+            initial_tab,
+            Tab::Visualizer | Tab::SoloMiner | Tab::Pool
+        )));
+        let utxo_analytics_active = Arc::new(AtomicBool::new(initial_tab == Tab::Visualizer));
         let snapshot_stop = Arc::new(AtomicBool::new(false));
         let snapshot_handle = spawn_snapshot_worker(
             Arc::clone(&ctx),
             Arc::clone(&active_wallet),
             Arc::clone(&snapshot),
             Arc::clone(&wallet_dirty),
-            Arc::clone(&visualizer_active),
+            Arc::clone(&block_analytics_active),
+            Arc::clone(&utxo_analytics_active),
             Arc::clone(&snapshot_stop),
         );
         let max_threads = thread::available_parallelism()
@@ -604,17 +612,17 @@ impl ScrupleApp {
         });
 
         let saved_pools = load_saved_pools(&data_dir);
-        let pool_poller_active = Arc::new(AtomicBool::new(
-            initial_tab == Tab::Pool || (initial_tab == Tab::Overview && !saved_pools.is_empty()),
-        ));
+        let pool_poller_active = Arc::new(AtomicBool::new(initial_tab == Tab::Pool));
         let pool_poller_state = Arc::new(Mutex::new(PoolPollerShared::default()));
         let pool_poller_wake = Arc::new(AtomicBool::new(false));
+        let pool_poller_exited = Arc::new(AtomicBool::new(false));
         let pool_poller_handle = spawn_pool_visualizer_poller(
             network,
             Arc::clone(&pool_poller_state),
             Arc::clone(&pool_poller_active),
             Arc::clone(&pool_poller_wake),
             Arc::clone(&snapshot_stop),
+            Arc::clone(&pool_poller_exited),
         );
 
         Self {
@@ -625,14 +633,17 @@ impl ScrupleApp {
             static_info,
             snapshot,
             wallet_dirty,
-            visualizer_active,
+            block_analytics_active,
+            utxo_analytics_active,
             visualizer_view: VisualizerView::NetworkPow,
             pool_poller_active,
             pool_sub_tab: PoolSubTab::OverviewAndWorkers,
             pool_hashrate_history: VecDeque::with_capacity(HASHRATE_HISTORY_CAP),
             pool_poller_state,
             pool_poller_wake,
+            pool_poller_exited,
             pool_poller_handle: Some(pool_poller_handle),
+            pool_account_opt_in_url: None,
             snapshot_stop,
             snapshot_handle: Some(snapshot_handle),
             _node_activity_guard: ActivityGuard::begin_node(),
@@ -754,12 +765,17 @@ impl ScrupleApp {
             let _ = h.join();
         }
         self.miner.clear_active_payout();
+        *self.miner.pool_telemetry.lock().unwrap() = None;
     }
 
     pub(crate) fn stop_background_miner(&mut self) {
         let was_pool = self.miner.pool_active.load(Ordering::Relaxed);
         self.miner.running.store(false, Ordering::SeqCst);
         self.miner.single_cancel.store(true, Ordering::SeqCst);
+        self.miner.pool_active.store(false, Ordering::SeqCst);
+        self.miner.hashrate.store(0, Ordering::Relaxed);
+        self.miner.clear_active_payout();
+        *self.miner.pool_telemetry.lock().unwrap() = None;
         self.set_ok(if was_pool {
             "Stopping RandomX CPU pool miner…"
         } else {
@@ -803,7 +819,9 @@ impl ScrupleApp {
         }
         self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
+        self.pool_account_opt_in_url = None;
         self.last_reconciled_height = u64::MAX;
+        self.sync_pool_visualizer_target();
         self.mark_wallet_dirty();
     }
 
@@ -856,7 +874,9 @@ impl ScrupleApp {
         };
         self.multisig.reset_wizard_and_secrets();
         self.view = WalletViewState::default();
+        self.pool_account_opt_in_url = None;
         self.last_reconciled_height = u64::MAX;
+        self.sync_pool_visualizer_target();
         self.mark_wallet_dirty();
         if let Some(name) = closed_name {
             if lock_message {
@@ -1155,22 +1175,21 @@ impl ScrupleApp {
             worker,
             custom_address: custom_addr,
         };
-        let was_edit = if let Some(idx) = self
-            .editing_pool_idx
-            .filter(|&i| i < self.saved_pools.len())
-        {
-            self.saved_pools[idx] = entry;
-            self.selected_pool_idx = idx;
-            true
-        } else {
-            self.saved_pools.push(entry);
-            self.selected_pool_idx = self.saved_pools.len() - 1;
-            false
-        };
-        if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
+        let mut next_pools = self.saved_pools.clone();
+        let (next_selected, was_edit) =
+            if let Some(idx) = self.editing_pool_idx.filter(|&i| i < next_pools.len()) {
+                next_pools[idx] = entry;
+                (idx, true)
+            } else {
+                next_pools.push(entry);
+                (next_pools.len() - 1, false)
+            };
+        if let Err(e) = save_pools_atomic(&self.data_dir, &next_pools) {
             self.set_err(e);
             return;
         }
+        self.saved_pools = next_pools;
+        self.selected_pool_idx = next_selected;
         self.adding_pool = false;
         self.editing_pool_idx = None;
         self.new_pool_name.clear();
@@ -1186,24 +1205,58 @@ impl ScrupleApp {
         });
     }
 
+    pub(crate) fn on_selected_pool_changed(&mut self, prev_idx: usize) {
+        if self.selected_pool_idx != prev_idx {
+            if self.editing_pool_idx.is_some() {
+                self.cancel_pool_editor();
+            }
+            self.pool_hashrate_history.clear();
+            self.sync_pool_visualizer_target();
+            self.pool_poller_wake.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn remove_selected_pool(&mut self) {
         if self.selected_pool_idx < self.saved_pools.len() {
-            let removed = self.saved_pools.remove(self.selected_pool_idx);
-            if self.selected_pool_idx >= self.saved_pools.len() && !self.saved_pools.is_empty() {
-                self.selected_pool_idx = self.saved_pools.len() - 1;
-            } else if self.saved_pools.is_empty() {
-                self.selected_pool_idx = 0;
-            }
-            if let Err(e) = save_pools_atomic(&self.data_dir, &self.saved_pools) {
+            let mut next_pools = self.saved_pools.clone();
+            let removed = next_pools.remove(self.selected_pool_idx);
+            let next_selected =
+                if self.selected_pool_idx >= next_pools.len() && !next_pools.is_empty() {
+                    next_pools.len() - 1
+                } else if next_pools.is_empty() {
+                    0
+                } else {
+                    self.selected_pool_idx
+                };
+            if let Err(e) = save_pools_atomic(&self.data_dir, &next_pools) {
                 self.set_err(e);
                 return;
             }
+            self.saved_pools = next_pools;
+            self.selected_pool_idx = next_selected;
             self.adding_pool = false;
             self.editing_pool_idx = None;
             self.pool_hashrate_history.clear();
             self.sync_pool_visualizer_target();
             self.set_ok(format!("Removed pool profile `{}`.", removed.name));
         }
+    }
+
+    pub(crate) fn default_pool_wallet_payout_address(&self) -> Option<String> {
+        let net = self.network;
+        let guard = self.active_wallet.lock().unwrap();
+        guard.as_ref().and_then(|aw| {
+            let k = aw
+                .wallet
+                .keys
+                .iter()
+                .find(|k| !k.is_change())
+                .or_else(|| aw.wallet.keys.first())?;
+            k.addr_hash()
+                .ok()
+                .map(|h| format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &h))
+                .or_else(|| Some(k.address.clone()))
+        })
     }
 
     pub(crate) fn start_pool_miner(&mut self) {
@@ -1218,22 +1271,7 @@ impl ScrupleApp {
         let reward_address = if !entry.custom_address.trim().is_empty() {
             entry.custom_address.trim().to_string()
         } else {
-            let net = self.network;
-            let found_addr = {
-                let guard = self.active_wallet.lock().unwrap();
-                guard.as_ref().and_then(|aw| {
-                    let k = aw
-                        .wallet
-                        .keys
-                        .iter()
-                        .find(|k| !k.is_change())
-                        .or_else(|| aw.wallet.keys.first())?;
-                    k.addr_hash()
-                        .ok()
-                        .map(|h| format_address_bech32m(net, ADDR_VERSION_SQISIGN_L1, &h))
-                })
-            };
-            match found_addr {
+            match self.default_pool_wallet_payout_address() {
                 Some(addr) => addr,
                 None => {
                     self.set_err(
@@ -1263,6 +1301,7 @@ impl ScrupleApp {
         } else {
             entry.worker.trim().to_string()
         };
+        self.pool_account_opt_in_url = Some(entry.url.clone());
         self.miner_handle = Some(spawn_gui_pool_miner(
             entry.url.clone(),
             reward_address,
@@ -1272,6 +1311,7 @@ impl ScrupleApp {
             threads,
             full_mem,
         ));
+        self.sync_pool_visualizer_target();
         let mode_label = if full_mem {
             "Full-Memory 2 GB"
         } else {
@@ -1544,7 +1584,9 @@ impl ScrupleApp {
     }
 
     pub(crate) fn sync_pool_visualizer_target(&self) -> u64 {
-        let ws_snap = if self.miner.pool_active.load(Ordering::Relaxed) {
+        let is_mining = self.miner.running.load(Ordering::Relaxed);
+        let pool_active = is_mining && self.miner.pool_active.load(Ordering::Relaxed);
+        let ws_snap = if pool_active {
             self.miner.pool_snapshot()
         } else {
             None
@@ -1557,37 +1599,32 @@ impl ScrupleApp {
             .or_else(|| selected_pool.map(|p| p.url.clone()))
             .filter(|u| !u.trim().is_empty());
 
-        let target_payout_addr = selected_pool
+        let is_unenc_remote = target_url
+            .as_deref()
+            .is_some_and(scruple::pool::is_unencrypted_remote_pool_url);
+
+        let target_payout_addr = if pool_active {
+            self.miner.active_payout().map(|a| a.address)
+        } else if is_unenc_remote {
+            None
+        } else if let Some(custom) = selected_pool
             .map(|p| p.custom_address.trim().to_string())
             .filter(|a| !a.is_empty())
-            .or_else(|| {
-                if self.miner.pool_active.load(Ordering::Relaxed) {
-                    self.miner.active_payout().map(|a| a.address)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                let guard = self.active_wallet.lock().unwrap();
-                guard.as_ref().and_then(|aw| {
-                    aw.wallet
-                        .keys
-                        .iter()
-                        .find(|k| !k.is_change())
-                        .or_else(|| aw.wallet.keys.first())
-                        .map(|k| k.address.clone())
-                })
-            });
+        {
+            Some(custom)
+        } else if target_url.is_some() && self.pool_account_opt_in_url == target_url {
+            self.default_pool_wallet_payout_address()
+        } else {
+            None
+        };
 
         let mut changed = false;
         let rest_hps = {
             let mut st = self.pool_poller_state.lock().unwrap();
             if st.target_url != target_url || st.target_payout_addr != target_payout_addr {
-                if st.target_url != target_url {
-                    st.latest = None;
-                    st.last_error = None;
-                    st.last_updated_unix = 0;
-                }
+                st.latest = None;
+                st.last_error = None;
+                st.last_updated_unix = 0;
                 st.target_url = target_url;
                 st.target_payout_addr = target_payout_addr;
                 changed = true;
@@ -1605,19 +1642,20 @@ impl ScrupleApp {
     }
 
     fn sample_miner_hashrate(&mut self) {
-        let active = self.miner.running.load(Ordering::Relaxed)
+        let solo_active = (self.miner.running.load(Ordering::Relaxed)
+            && !self.miner.pool_active.load(Ordering::Relaxed))
             || self.miner.single_running.load(Ordering::Relaxed);
         if self.last_hashrate_sample.elapsed() < Duration::from_millis(500) {
             return;
         }
         self.last_hashrate_sample = Instant::now();
         let hps = self.miner.hashrate.load(Ordering::Relaxed);
-        if active || !self.hashrate_history.is_empty() {
+        if solo_active || !self.hashrate_history.is_empty() {
             if self.hashrate_history.len() >= HASHRATE_HISTORY_CAP {
                 self.hashrate_history.pop_front();
             }
             self.hashrate_history
-                .push_back(if active { hps } else { 0 });
+                .push_back(if solo_active { hps } else { 0 });
         }
         let pool_hps = self.sync_pool_visualizer_target();
         if pool_hps > 0 || !self.pool_hashrate_history.is_empty() {
@@ -1640,10 +1678,12 @@ impl ScrupleApp {
 
         // Left navigation & wallet rail
         self.render_sidebar(ui, snap, &palette);
-        self.visualizer_active.store(
-            matches!(self.tab, Tab::Visualizer | Tab::SoloMiner),
+        self.block_analytics_active.store(
+            matches!(self.tab, Tab::Visualizer | Tab::SoloMiner | Tab::Pool),
             Ordering::Release,
         );
+        self.utxo_analytics_active
+            .store(self.tab == Tab::Visualizer, Ordering::Release);
         self.pool_poller_active.store(
             self.tab == Tab::Pool || (self.tab == Tab::Overview && self.miner_pool_mode),
             Ordering::Release,
@@ -1692,7 +1732,14 @@ impl eframe::App for ScrupleApp {
         self.snapshot_stop.store(true, Ordering::SeqCst);
         self.pool_poller_wake.store(true, Ordering::Release);
         if let Some(h) = self.pool_poller_handle.take() {
-            let _ = h.join();
+            let wait_deadline = Instant::now() + Duration::from_millis(400);
+            while !self.pool_poller_exited.load(Ordering::Acquire) && Instant::now() < wait_deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if self.pool_poller_exited.load(Ordering::Acquire) {
+                let _ = h.join();
+            }
         }
         if let Some(h) = self.snapshot_handle.take() {
             let _ = h.join();

@@ -16,7 +16,10 @@ use eframe::egui::{
 };
 
 use scruple::params::{NetworkParams, RANDOMX_EPOCH_LAG, RANDOMX_EPOCH_LENGTH, TICKER};
-use scruple::pool::{fetch_pool_rest_overview, PoolRestOverview, PoolStatusSnapshot};
+use scruple::pool::{
+    clamp_pool_pct, fetch_pool_rest_overview_cancellable, sanitize_pool_display_str,
+    PoolRestOverview, PoolStatusSnapshot,
+};
 use scruple::rpc::SpendableUtxo;
 
 use crate::ledger_ui::{
@@ -44,7 +47,7 @@ pub(crate) enum VisualizerView {
 pub(crate) struct PoolPollerShared {
     pub target_url: Option<String>,
     pub target_payout_addr: Option<String>,
-    pub latest: Option<PoolRestOverview>,
+    pub latest: Option<Arc<PoolRestOverview>>,
     pub last_error: Option<String>,
     pub last_updated_unix: u64,
 }
@@ -55,14 +58,17 @@ pub(crate) fn spawn_pool_visualizer_poller(
     visualizer_active: Arc<AtomicBool>,
     wake: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut last_poll: Option<Instant> = None;
         while !stop.load(Ordering::Relaxed) {
-            let active = visualizer_active.load(Ordering::Acquire);
+            if !visualizer_active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(150));
+                continue;
+            }
             let forced = wake.swap(false, Ordering::AcqRel);
-            let due = active
-                && (forced || last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(6)));
+            let due = forced || last_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(6));
 
             if due {
                 let (url_opt, addr_opt) = {
@@ -70,13 +76,20 @@ pub(crate) fn spawn_pool_visualizer_poller(
                     (g.target_url.clone(), g.target_payout_addr.clone())
                 };
                 if let Some(url) = url_opt {
-                    let res = fetch_pool_rest_overview(&url, addr_opt.as_deref(), network);
+                    let res = fetch_pool_rest_overview_cancellable(
+                        &url,
+                        addr_opt.as_deref(),
+                        network,
+                        &stop,
+                    );
                     let mut g = shared.lock().unwrap();
-                    // Only commit results if user hasn't switched pools mid-request.
-                    if g.target_url.as_deref() == Some(url.as_str()) {
+                    // Only commit results if neither pool URL nor payout address changed mid-request.
+                    if g.target_url.as_deref() == Some(url.as_str())
+                        && g.target_payout_addr == addr_opt
+                    {
                         match res {
                             Ok(overview) => {
-                                g.latest = Some(overview);
+                                g.latest = Some(Arc::new(overview));
                                 g.last_error = None;
                                 g.last_updated_unix = now_unix_secs();
                             }
@@ -85,12 +98,13 @@ pub(crate) fn spawn_pool_visualizer_poller(
                             }
                         }
                     }
+                    last_poll = Some(Instant::now());
                 }
-                last_poll = Some(Instant::now());
             }
 
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(200));
         }
+        exited.store(true, Ordering::Release);
     })
 }
 
@@ -121,7 +135,8 @@ pub(crate) struct MergedPoolTelemetry {
     pub best_difficulty: u64,
     pub estimated_pplns_share_pct: f64,
     pub estimated_next_block_grains: u64,
-    pub last_error: Option<String>,
+    pub ws_error: Option<String>,
+    pub rest_error: Option<String>,
 }
 
 pub(crate) fn merge_pool_telemetry(
@@ -129,47 +144,57 @@ pub(crate) fn merge_pool_telemetry(
     rest: Option<&PoolRestOverview>,
     fallback_name: Option<&str>,
     fallback_url: Option<&str>,
+    ws_err: Option<&str>,
     rest_err: Option<&str>,
 ) -> MergedPoolTelemetry {
-    let pool_url = ws
+    let ws_live = ws.filter(|s| s.connected);
+    let pool_url = ws_live
         .map(|s| s.pool_url.clone())
         .filter(|s| !s.is_empty())
         .or_else(|| fallback_url.map(str::to_owned))
         .unwrap_or_default();
     let configured = !pool_url.trim().is_empty();
-    let pool_name = ws
-        .map(|s| s.pool_name.clone())
+    let raw_pool_name = ws_live
+        .map(|s| s.pool_name.as_str())
         .filter(|s| !s.is_empty())
-        .or_else(|| rest.map(|r| r.pool_name.clone()).filter(|s| !s.is_empty()))
-        .or_else(|| fallback_name.map(str::to_owned))
-        .unwrap_or_else(|| "Mining Pool".into());
+        .or_else(|| rest.map(|r| r.pool_name.as_str()).filter(|s| !s.is_empty()))
+        .or(fallback_name)
+        .unwrap_or("Mining Pool");
+    let pool_name = {
+        let s = sanitize_pool_display_str(raw_pool_name, 36);
+        if s.is_empty() {
+            "Mining Pool".to_owned()
+        } else {
+            s
+        }
+    };
 
     let acct = rest.and_then(|r| r.miner_account.as_ref());
-    let pending_grains = ws
+    let pending_grains = ws_live
+        .filter(|s| s.has_pending_grains || s.pending_grains > 0)
         .map(|s| s.pending_grains)
-        .filter(|&v| v > 0)
         .or_else(|| acct.map(|a| a.pending_grains))
         .unwrap_or(0);
-    let paid_grains = ws
+    let paid_grains = ws_live
+        .filter(|s| s.has_paid_grains || s.paid_grains > 0)
         .map(|s| s.paid_grains)
-        .filter(|&v| v > 0)
         .or_else(|| acct.map(|a| a.paid_grains))
         .unwrap_or(0);
-    let accepted_shares = ws
+    let accepted_shares = ws_live
+        .filter(|s| s.accepted_shares > 0 || s.rejected_shares > 0 || s.has_pending_grains)
         .map(|s| s.accepted_shares)
-        .filter(|&v| v > 0)
         .or_else(|| acct.map(|a| a.accepted_shares))
         .unwrap_or(0);
-    let rejected_shares = ws
+    let rejected_shares = ws_live
+        .filter(|s| s.accepted_shares > 0 || s.rejected_shares > 0 || s.has_pending_grains)
         .map(|s| s.rejected_shares)
-        .filter(|&v| v > 0)
         .or_else(|| acct.map(|a| a.rejected_shares))
         .unwrap_or(0);
-    let best_difficulty = ws
+    let best_difficulty = ws_live
         .map(|s| s.best_difficulty)
         .unwrap_or(0)
         .max(acct.map(|a| a.best_difficulty).unwrap_or(0));
-    let pool_hps = ws
+    let pool_hps = ws_live
         .map(|s| s.pool_hps)
         .filter(|&v| v > 0)
         .or_else(|| rest.map(|r| r.pool_hashrate_hps))
@@ -177,18 +202,17 @@ pub(crate) fn merge_pool_telemetry(
     let active_workers = rest
         .map(|r| r.active_workers)
         .filter(|&v| v > 0)
-        .or_else(|| ws.map(|s| s.pool_workers))
+        .or_else(|| ws_live.map(|s| s.pool_workers))
         .unwrap_or(0);
-    let fee_bps = ws
+    let fee_bps = ws_live
         .map(|s| s.fee_bps)
-        .filter(|&v| v > 0)
         .or_else(|| rest.map(|r| r.fee_bps))
         .unwrap_or(0);
     let blocks_found = rest
         .map(|r| r.blocks_found)
-        .unwrap_or_else(|| ws.map(|s| s.blocks_found as usize).unwrap_or(0));
+        .unwrap_or_else(|| ws_live.map(|s| s.blocks_found as usize).unwrap_or(0));
 
-    let min_payout_grains = ws
+    let min_payout_grains = ws_live
         .map(|s| s.min_payout_grains)
         .filter(|&v| v > 0)
         .or_else(|| rest.map(|r| r.min_payout_grains))
@@ -197,7 +221,7 @@ pub(crate) fn merge_pool_telemetry(
     MergedPoolTelemetry {
         pool_name,
         configured,
-        connected_ws: ws.is_some_and(|s| s.connected),
+        connected_ws: ws_live.is_some(),
         rest_ok: rest.is_some(),
         fee_bps,
         min_payout_grains,
@@ -222,11 +246,18 @@ pub(crate) fn merge_pool_telemetry(
         accepted_shares,
         rejected_shares,
         best_difficulty,
-        estimated_pplns_share_pct: rest.map(|r| r.estimated_pplns_share_pct).unwrap_or(0.0),
+        estimated_pplns_share_pct: clamp_pool_pct(
+            rest.map(|r| r.estimated_pplns_share_pct).unwrap_or(0.0),
+            100.0,
+        ),
         estimated_next_block_grains: rest.map(|r| r.estimated_next_block_grains).unwrap_or(0),
-        last_error: rest_err
-            .map(str::to_owned)
-            .or_else(|| ws.and_then(|s| s.last_error.clone())),
+        ws_error: ws_err
+            .or_else(|| ws.and_then(|s| s.last_error.as_deref()))
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| sanitize_pool_display_str(e, 180)),
+        rest_error: rest_err
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| sanitize_pool_display_str(e, 180)),
     }
 }
 
@@ -763,7 +794,7 @@ impl ScrupleApp {
             toolbar_row(
                 ui,
                 24.0,
-                310.0,
+                420.0,
                 |ui| {
                     card_eyebrow(ui, p, "Solo Machine Poisson Odds Radar");
                 },
@@ -856,7 +887,7 @@ impl ScrupleApp {
                     ("7 Days", 604_800.0_f64),
                 ];
                 for (label, secs) in windows {
-                    let prob = if hps > 0 {
+                    let prob = if is_mining && hps > 0 {
                         (1.0 - (-(hps as f64 * secs) / expected_hashes).exp()).clamp(0.0, 1.0)
                     } else {
                         0.0
@@ -967,13 +998,16 @@ impl ScrupleApp {
         } else {
             p.info
         };
-        let last_hps = series.last().map(|b| b.implied_hashrate).unwrap_or(0.0);
+        let target_secs = NetworkParams::for_network(self.network)
+            .target_block_time_secs
+            .max(1) as f64;
+        let next_implied_hps = diff_summary.next_expected_hashes / target_secs;
 
         card(ui, p, |ui| {
             toolbar_row(
                 ui,
                 26.0,
-                340.0,
+                490.0,
                 |ui| {
                     card_eyebrow(
                         ui,
@@ -994,9 +1028,7 @@ impl ScrupleApp {
                         &format!("{:.2}× genesis", diff_summary.genesis_multiple),
                         p.text_secondary,
                     );
-                    if last_hps > 0.0 {
-                        pill_badge(ui, p, &fmt_hashrate(last_hps), p.accent);
-                    }
+                    pill_badge(ui, p, &fmt_hashrate(next_implied_hps), p.accent);
                     pill_badge(
                         ui,
                         p,
@@ -1014,21 +1046,16 @@ impl ScrupleApp {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(14.0, 4.0);
                 for (dot_col, lbl) in [
-                    (p.info, "Difficulty (expected hashes)".to_owned()),
                     (
-                        p.accent,
+                        p.info,
                         format!(
-                            "Implied Network Hashrate ({})",
-                            if last_hps > 0.0 {
-                                fmt_hashrate(last_hps)
-                            } else {
-                                "—".to_owned()
-                            }
+                            "LWMA Difficulty & Implied Hashrate ({})",
+                            fmt_hashrate(next_implied_hps)
                         ),
                     ),
                     (
                         delta_col,
-                        format!("LWMA Projected Next #{}", tip_height.saturating_add(1)),
+                        format!("Projected Next #{}", tip_height.saturating_add(1)),
                     ),
                 ] {
                     ui.horizontal(|ui| {
@@ -1062,22 +1089,14 @@ impl ScrupleApp {
                 let inner = rect.shrink2(Vec2::new(4.0, 16.0));
                 let mut min_d = diff_summary.next_expected_hashes;
                 let mut max_d = diff_summary.next_expected_hashes;
-                let mut min_h = f64::MAX;
-                let mut max_h = 0.0_f64;
                 for pt in series {
                     let d = pt.expected_hashes.max(1.0);
                     min_d = min_d.min(d);
                     max_d = max_d.max(d);
-                    min_h = min_h.min(pt.implied_hashrate);
-                    max_h = max_h.max(pt.implied_hashrate);
                 }
                 let lo_d = (min_d * 0.90).max(0.0);
                 let hi_d = (max_d * 1.08).max(lo_d + 1.0);
                 let span_d = hi_d - lo_d;
-
-                let lo_h = (min_h * 0.90).max(0.0);
-                let hi_h = (max_h * 1.08).max(lo_h + 1.0);
-                let span_h = hi_h - lo_h;
 
                 for frac in [0.0_f32, 0.25, 0.5, 0.75] {
                     let y = inner.max.y - inner.height() * frac;
@@ -1090,14 +1109,11 @@ impl ScrupleApp {
                 let total_pts = series.len() + 1; // +1 for projected Next Block #{tip_height + 1}
                 let step_x = inner.width() / (total_pts.saturating_sub(1).max(1)) as f32;
                 let mut diff_pts: Vec<Pos2> = Vec::with_capacity(series.len());
-                let mut hps_pts: Vec<Pos2> = Vec::with_capacity(series.len());
                 for (i, b) in series.iter().enumerate() {
                     let x = inner.min.x + i as f32 * step_x;
                     let norm_d =
                         ((b.expected_hashes.max(1.0) - lo_d) / span_d).clamp(0.0, 1.0) as f32;
-                    let norm_h = ((b.implied_hashrate - lo_h) / span_h).clamp(0.0, 1.0) as f32;
                     diff_pts.push(Pos2::new(x, inner.max.y - norm_d * inner.height()));
-                    hps_pts.push(Pos2::new(x, inner.max.y - norm_h * inner.height()));
                 }
                 let next_norm =
                     ((diff_summary.next_expected_hashes - lo_d) / span_d).clamp(0.0, 1.0) as f32;
@@ -1144,12 +1160,6 @@ impl ScrupleApp {
                         Stroke::new(2.0, p.info),
                     ));
                 }
-                if hps_pts.len() >= 2 {
-                    painter.add(egui::Shape::line(
-                        hps_pts.clone(),
-                        Stroke::new(2.0, p.accent),
-                    ));
-                }
                 painter.circle_filled(next_pt, 4.0, delta_col);
 
                 painter.text(
@@ -1166,22 +1176,20 @@ impl ScrupleApp {
                     FontId::new(10.0, FontFamily::Monospace),
                     p.text_muted,
                 );
-                if max_h > 0.0 {
-                    painter.text(
-                        Pos2::new(inner.max.x - 2.0, inner.min.y - 3.0),
-                        egui::Align2::RIGHT_TOP,
-                        format!("Peak {}", fmt_hashrate(max_h)),
-                        FontId::new(10.0, FontFamily::Monospace),
-                        p.accent,
-                    );
-                    painter.text(
-                        Pos2::new(inner.max.x - 2.0, inner.max.y + 2.0),
-                        egui::Align2::RIGHT_BOTTOM,
-                        format!("Low {}", fmt_hashrate(min_h)),
-                        FontId::new(10.0, FontFamily::Monospace),
-                        p.text_muted,
-                    );
-                }
+                painter.text(
+                    Pos2::new(inner.max.x - 2.0, inner.min.y - 3.0),
+                    egui::Align2::RIGHT_TOP,
+                    format!("Peak {}", fmt_hashrate(max_d / target_secs)),
+                    FontId::new(10.0, FontFamily::Monospace),
+                    p.accent,
+                );
+                painter.text(
+                    Pos2::new(inner.max.x - 2.0, inner.max.y + 2.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    format!("Low {}", fmt_hashrate(min_d / target_secs)),
+                    FontId::new(10.0, FontFamily::Monospace),
+                    p.text_muted,
+                );
 
                 if let Some(pos) = resp.hover_pos() {
                     let rel = ((pos.x - inner.min.x) / step_x).round() as isize;
@@ -1189,7 +1197,6 @@ impl ScrupleApp {
                         let idx = rel as usize;
                         let b = &series[idx];
                         let pt_d = diff_pts[idx];
-                        let pt_h = hps_pts[idx];
                         let prev_hashes = if idx > 0 {
                             series[idx - 1].expected_hashes.max(1.0)
                         } else {
@@ -1206,7 +1213,6 @@ impl ScrupleApp {
                             Stroke::new(1.0, p.border_default),
                         );
                         painter.circle_filled(pt_d, 4.0, p.info);
-                        painter.circle_filled(pt_h, 4.0, p.accent);
                         resp.on_hover_text(format!(
                             "Block #{}\nDifficulty: ~{} hashes ({:.2}× genesis)\nImplied Hashrate: {}\nStep Delta: {:+.2}%\nTarget Bits: 0x{:08x}\nInterval: {}",
                             b.height,
@@ -1228,10 +1234,11 @@ impl ScrupleApp {
                             Stroke::new(1.0, p.border_default),
                         );
                         resp.on_hover_text(format!(
-                            "Projected Next Block #{}\nLWMA Difficulty: ~{} hashes ({:.2}× genesis)\nRetarget vs Tip: {:+.2}%\nTarget Bits: 0x{:08x}",
+                            "Projected Next Block #{}\nLWMA Difficulty: ~{} hashes ({:.2}× genesis)\nImplied Hashrate: {}\nRetarget vs Tip: {:+.2}%\nTarget Bits: 0x{:08x}",
                             tip_height.saturating_add(1),
                             fmt_compact_num(diff_summary.next_expected_hashes),
                             diff_summary.genesis_multiple,
+                            fmt_hashrate(next_implied_hps),
                             diff_summary.step_delta_pct,
                             next_target_bits
                         ));
@@ -1561,12 +1568,12 @@ impl ScrupleApp {
 
             let mut copy_addr: Option<String> = None;
             let inner_w = (ui.available_width() - LEDGER_PAD_X * 2.0 - 2.0).max(260.0);
-            let wide = inner_w >= 640.0;
+            let wide = inner_w >= 700.0;
             let specs: Vec<(ColSpec, Align)> = if wide {
                 vec![
                     (ColSpec::Fixed(44.0), Align::LEFT),
                     (ColSpec::Flex(1.0, 180.0), Align::LEFT),
-                    (ColSpec::Fixed(164.0), Align::RIGHT),
+                    (ColSpec::Fixed(196.0), Align::RIGHT),
                     (ColSpec::Fixed(64.0), Align::RIGHT),
                     (ColSpec::Fixed(58.0), Align::RIGHT),
                     (ColSpec::Fixed(100.0), Align::LEFT),
@@ -1575,7 +1582,7 @@ impl ScrupleApp {
                 vec![
                     (ColSpec::Fixed(40.0), Align::LEFT),
                     (ColSpec::Flex(1.0, 125.0), Align::LEFT),
-                    (ColSpec::Fixed(140.0), Align::RIGHT),
+                    (ColSpec::Fixed(184.0), Align::RIGHT),
                     (ColSpec::Fixed(58.0), Align::RIGHT),
                 ]
             };
@@ -1897,7 +1904,7 @@ mod tests {
             estimated_next_block_grains: 51_480_000,
             ..Default::default()
         };
-        let merged = merge_pool_telemetry(Some(&ws), Some(&rest), None, None, None);
+        let merged = merge_pool_telemetry(Some(&ws), Some(&rest), None, None, None, None);
         assert!(merged.connected_ws);
         assert!(merged.rest_ok);
         assert_eq!(merged.pool_hps, 1950);
@@ -1909,5 +1916,75 @@ mod tests {
         assert_eq!(merged.blocks_found, 4);
         assert_eq!(merged.min_payout_grains, 10_000_000);
         assert_eq!(merged.estimated_next_block_grains, 51_480_000);
+    }
+
+    #[test]
+    fn merge_pool_telemetry_handles_zero_pending_after_payout_and_ignores_disconnected_ws() {
+        let rest = PoolRestOverview {
+            pool_name: "Mycelium Pool".into(),
+            fee_bps: 100,
+            pool_hashrate_hps: 2_000,
+            miner_account: Some(scruple::pool::PoolAccountSummary {
+                pending_grains: 500_000,
+                paid_grains: 10_000_000,
+                accepted_shares: 10,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let ws_settled = PoolStatusSnapshot {
+            connected: true,
+            pool_name: "Mycelium Pool".into(),
+            pool_url: "wss://pool.mycelium.social/ws".into(),
+            fee_bps: 0,
+            pending_grains: 0,
+            has_pending_grains: true,
+            paid_grains: 10_500_000,
+            has_paid_grains: true,
+            accepted_shares: 11,
+            ..Default::default()
+        };
+        let merged = merge_pool_telemetry(
+            Some(&ws_settled),
+            Some(&rest),
+            None,
+            None,
+            Some("warn"),
+            Some("rest warn"),
+        );
+        assert_eq!(
+            merged.pending_grains, 0,
+            "settled 0 pending must not fall back to stale REST"
+        );
+        assert_eq!(merged.paid_grains, 10_500_000);
+        assert_eq!(
+            merged.fee_bps, 0,
+            "connected WS 0 bps fee must not fall back to REST"
+        );
+        assert_eq!(merged.ws_error.as_deref(), Some("warn"));
+        assert_eq!(merged.rest_error.as_deref(), Some("rest warn"));
+
+        let ws_disc = PoolStatusSnapshot {
+            connected: false,
+            pending_grains: 123,
+            has_pending_grains: true,
+            last_error: Some("socket dropped".into()),
+            ..Default::default()
+        };
+        let merged_disc = merge_pool_telemetry(
+            Some(&ws_disc),
+            Some(&rest),
+            None,
+            Some("wss://x/ws"),
+            None,
+            None,
+        );
+        assert!(!merged_disc.connected_ws);
+        assert_eq!(
+            merged_disc.pending_grains, 500_000,
+            "disconnected WS must defer to REST"
+        );
+        assert_eq!(merged_disc.ws_error.as_deref(), Some("socket dropped"));
     }
 }

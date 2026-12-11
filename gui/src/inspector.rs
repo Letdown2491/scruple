@@ -262,6 +262,26 @@ impl ScrupleApp {
                             self.mark_copied(&entry.txid_hex);
                             self.set_ok("TxID copied.");
                         }
+                        if !entry.wtxid_hex.is_empty() {
+                            let copied_wtx = self.was_just_copied(&entry.wtxid_hex);
+                            if small_pill_button(
+                                ui,
+                                p,
+                                if copied_wtx {
+                                    "Copied WtxID"
+                                } else {
+                                    "Copy WtxID"
+                                },
+                                Some(if copied_wtx { Icon::Check } else { Icon::Copy }),
+                                if copied_wtx { Some(p.success) } else { None },
+                            )
+                            .clicked()
+                            {
+                                ui.ctx().copy_text(entry.wtxid_hex.clone());
+                                self.mark_copied(&entry.wtxid_hex);
+                                self.set_ok("WtxID copied.");
+                            }
+                        }
                         if small_pill_button(
                             ui,
                             p,
@@ -477,15 +497,18 @@ impl ScrupleApp {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if frozen {
                     pill_badge(ui, p, "Frozen", p.cyan);
-                } else if !s.mature {
+                }
+                if !s.mature {
                     let rem = op
                         .height
                         .saturating_add(maturity)
                         .saturating_sub(next_height);
                     pill_badge(ui, p, &format!("Immature · {rem} blk left"), p.warning);
-                } else if pending {
+                }
+                if pending {
                     pill_badge(ui, p, "Pending Spend", p.info);
-                } else {
+                }
+                if !frozen && s.mature && !pending {
                     ui.label(
                         RichText::new("Spendable")
                             .font(FontId::new(12.0, font_semibold()))
@@ -745,10 +768,10 @@ impl ScrupleApp {
                 ui.label(RichText::new("Chain").color(p.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(if is_chg {
-                            "Internal Change (odd)"
-                        } else {
-                            "External Receive (even)"
+                        RichText::new(match (idx, is_chg) {
+                            (None, _) => "Legacy / Imported (non-HD)",
+                            (Some(_), true) => "Internal Change (odd)",
+                            (Some(_), false) => "External Receive (even)",
                         })
                         .color(p.text_primary),
                     );

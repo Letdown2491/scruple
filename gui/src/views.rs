@@ -42,7 +42,7 @@ use crate::{
 
 pub(crate) fn fit_str_middle(s: &str, col_w: f32, char_px: f32, min_keep: usize) -> String {
     let max_chars = ((col_w / char_px).floor() as usize).max(min_keep.saturating_mul(2) + 1);
-    if s.len() <= max_chars {
+    if s.chars().count() <= max_chars {
         s.to_string()
     } else {
         let keep = ((max_chars.saturating_sub(1)) / 2).max(min_keep);
@@ -196,6 +196,17 @@ impl ScrupleApp {
                             if icon_button(
                                 ui,
                                 p,
+                                Icon::Refresh,
+                                22.0,
+                                "Refresh wallet list",
+                            )
+                            .clicked()
+                            {
+                                self.refresh_wallet_list();
+                            }
+                            if icon_button(
+                                ui,
+                                p,
                                 Icon::Import,
                                 22.0,
                                 "Import 24-word recovery phrase",
@@ -238,7 +249,7 @@ impl ScrupleApp {
                         let current_label = match &open_meta {
                             Some((name, _, enc, _, _)) => {
                                 if *enc {
-                                    format!("{} (locked key)", short(name, 12))
+                                    format!("{} (encrypted)", short(name, 12))
                                 } else {
                                     short(name, 14)
                                 }
@@ -262,7 +273,11 @@ impl ScrupleApp {
                                 for (i, w) in self.wallets.iter().enumerate() {
                                     let is_open = open_meta.as_ref().is_some_and(|m| m.1 == w.path);
                                     let entry_lbl = if w.encrypted {
-                                        format!("{} [locked]", short(&w.name, 14))
+                                        if is_open {
+                                            format!("{} [unlocked]", short(&w.name, 14))
+                                        } else {
+                                            format!("{} [locked]", short(&w.name, 14))
+                                        }
                                     } else {
                                         short(&w.name, 16)
                                     };
@@ -285,82 +300,71 @@ impl ScrupleApp {
                                 self.open_wallet_file(&w, None);
                             }
                         }
+                    }
 
-                        if self.wallet_tools_open {
-                            if let Some((name, path, encrypted, recv_cnt, chg_cnt)) = open_meta {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{recv_cnt} recv · {chg_cnt} chg"))
-                                            .font(FontId::new(11.0, FontFamily::Monospace))
-                                            .color(p.text_muted),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if icon_button(
-                                            ui,
-                                            p,
-                                            Icon::Refresh,
-                                            20.0,
-                                            "Refresh wallet list",
-                                        )
-                                        .clicked()
-                                        {
-                                            self.refresh_wallet_list();
-                                        }
-                                        if icon_button(
-                                            ui,
-                                            p,
-                                            Icon::Trash,
-                                            20.0,
-                                            "Delete open wallet file",
-                                        )
-                                        .clicked()
-                                        {
-                                            self.dialog = Some(Dialog::DeleteWallet {
-                                                name: name.clone(),
-                                                path: path.clone(),
-                                            });
-                                        }
-                                    });
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                    if small_pill_button(ui, p, "Rescan", Some(Icon::Refresh), None)
-                                        .clicked()
-                                    {
-                                        self.rescan_active_wallet();
-                                    }
-                                    if small_pill_button(ui, p, "Seed", Some(Icon::Key), None)
-                                        .on_hover_text("View recovery phrase / seed backup")
-                                        .clicked()
-                                    {
-                                        self.open_backup_seed_dialog();
-                                    }
-                                    if encrypted {
-                                        if small_pill_button(ui, p, "Lock", Some(Icon::Lock), None)
-                                            .clicked()
-                                        {
-                                            self.close_active_wallet(true);
-                                        }
-                                    } else if small_pill_button(
+                    if self.wallet_tools_open {
+                        if let Some((name, path, encrypted, recv_cnt, chg_cnt)) = open_meta {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{recv_cnt} recv · {chg_cnt} chg"))
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(p.text_muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(
                                         ui,
                                         p,
-                                        "Encrypt",
-                                        Some(Icon::Lock),
-                                        Some(p.accent),
+                                        Icon::Trash,
+                                        20.0,
+                                        "Delete open wallet file",
                                     )
                                     .clicked()
                                     {
-                                        self.dialog = Some(Dialog::Encrypt {
-                                            passphrase: String::new(),
-                                            confirm: String::new(),
-                                            error: None,
+                                        self.dialog = Some(Dialog::DeleteWallet {
+                                            name: name.clone(),
+                                            path: path.clone(),
                                         });
                                     }
-                                    if small_pill_button(ui, p, "Close", None, None).clicked() {
-                                        self.close_active_wallet(false);
-                                    }
                                 });
-                            }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                if small_pill_button(ui, p, "Rescan", Some(Icon::Refresh), None)
+                                    .clicked()
+                                {
+                                    self.rescan_active_wallet();
+                                }
+                                if small_pill_button(ui, p, "Seed", Some(Icon::Key), None)
+                                    .on_hover_text("View recovery phrase / seed backup")
+                                    .clicked()
+                                {
+                                    self.open_backup_seed_dialog();
+                                }
+                                if encrypted {
+                                    if small_pill_button(ui, p, "Lock", Some(Icon::Lock), None)
+                                        .clicked()
+                                    {
+                                        self.close_active_wallet(true);
+                                    }
+                                } else if small_pill_button(
+                                    ui,
+                                    p,
+                                    "Encrypt",
+                                    Some(Icon::Lock),
+                                    Some(p.accent),
+                                )
+                                .clicked()
+                                {
+                                    self.dialog = Some(Dialog::Encrypt {
+                                        passphrase: String::new(),
+                                        confirm: String::new(),
+                                        error: None,
+                                    });
+                                }
+                                if small_pill_button(ui, p, "Close", None, None).clicked() {
+                                    self.close_active_wallet(false);
+                                }
+                            });
                         }
                     }
                 });
@@ -587,12 +591,15 @@ impl ScrupleApp {
                             Stroke::new(1.0, status_border),
                             egui::StrokeKind::Inside,
                         );
-                        ui.painter().circle_filled(
+                        let status_painter = ui.painter().with_clip_rect(
+                            status_rect.shrink2(Vec2::new(6.0, 2.0)).intersect(ui.clip_rect()),
+                        );
+                        status_painter.circle_filled(
                             Pos2::new(status_rect.min.x + 14.0, status_rect.center().y),
                             3.5,
                             dot_col,
                         );
-                        let status_galley = ui.painter().layout_no_wrap(
+                        let status_galley = status_painter.layout_no_wrap(
                             sync_label,
                             FontId::new(11.5, FontFamily::Monospace),
                             if status_hovered {
@@ -605,7 +612,7 @@ impl ScrupleApp {
                             status_rect.min.x + 24.0,
                             status_rect.center().y - status_galley.size().y * 0.5,
                         );
-                        ui.painter().galley(status_text_pos, status_galley, p.text_secondary);
+                        status_painter.galley(status_text_pos, status_galley, p.text_secondary);
                         if status_resp
                             .on_hover_text(format!(
                                 "Embedded Full Node (click to open Nodes & Peers)\nP2P: {}\nRPC: {} (.cookie)\nTip: {}\nSQIsign-L1 + RandomX",
@@ -941,46 +948,58 @@ impl ScrupleApp {
                         .saturating_add(snap.frozen_balance)
                         .saturating_add(bal.immature)
                         .saturating_add(snap.unconfirmed_in_grains);
-                    let mempool_locked_sub = if snap.unconfirmed_in_grains > 0
-                        && snap.frozen_count > 0
-                    {
-                        format!(
-                            "+{} unconf · {} frozen",
-                            fmt_xsl(snap.unconfirmed_in_grains),
-                            snap.frozen_count
-                        )
-                    } else if snap.unconfirmed_in_grains > 0 {
-                        match (
+                    let has_in = snap.unconfirmed_in_grains > 0;
+                    let has_out = bal.pending_outgoing > 0;
+                    let has_frozen = snap.frozen_balance > 0 || snap.frozen_count > 0;
+                    let mempool_locked_lbl = if (has_in || has_out) && has_frozen {
+                        "MEMPOOL & FROZEN"
+                    } else if has_frozen {
+                        "FROZEN COINS"
+                    } else if has_in || has_out {
+                        "MEMPOOL"
+                    } else {
+                        "MEMPOOL / LOCKED"
+                    };
+                    let (mempool_locked_val, mempool_locked_col) = if has_out {
+                        (format!("-{}", fmt_xsl_sym(bal.pending_outgoing)), p.info)
+                    } else if has_in {
+                        (format!("+{}", fmt_xsl_sym(snap.unconfirmed_in_grains)), p.warning)
+                    } else if has_frozen {
+                        (fmt_xsl_sym(snap.frozen_balance), p.cyan)
+                    } else {
+                        (fmt_xsl_sym(0), p.text_secondary)
+                    };
+                    let mut sub_parts: Vec<String> = Vec::new();
+                    if has_out && has_in {
+                        sub_parts.push(format!("+{} in", fmt_xsl(snap.unconfirmed_in_grains)));
+                    } else if !has_out && has_in {
+                        sub_parts.push(match (
                             snap.unconfirmed_change_grains > 0,
                             snap.unconfirmed_received_grains > 0,
                         ) {
-                            (true, true) => "change + incoming in mempool".to_owned(),
-                            (true, false) => "change returning in mempool".to_owned(),
+                            (true, true) => "change + incoming".to_owned(),
+                            (true, false) => "change returning".to_owned(),
                             (false, true) => "incoming in mempool".to_owned(),
                             (false, false) => "in mempool".to_owned(),
+                        });
+                    } else if has_out {
+                        sub_parts.push(format!("{} gr spent", fmt_grains(bal.pending_outgoing)));
+                    }
+                    if has_frozen {
+                        if has_out || has_in {
+                            sub_parts.push(format!(
+                                "{} frozen ({})",
+                                fmt_xsl(snap.frozen_balance),
+                                snap.frozen_count
+                            ));
+                        } else {
+                            sub_parts.push(format!("{} frozen coin(s)", snap.frozen_count));
                         }
-                    } else if snap.frozen_count > 0 {
-                        format!("{} frozen coin(s)", snap.frozen_count)
-                    } else if bal.pending_outgoing > 0 {
-                        format!("{} gr outgoing", fmt_grains(bal.pending_outgoing))
-                    } else {
+                    }
+                    let mempool_locked_sub = if sub_parts.is_empty() {
                         "all confirmed".to_owned()
-                    };
-                    let mempool_locked_val = if snap.unconfirmed_in_grains > 0 {
-                        format!("+{}", fmt_xsl_sym(snap.unconfirmed_in_grains))
-                    } else if snap.frozen_balance > 0 {
-                        fmt_xsl_sym(snap.frozen_balance)
                     } else {
-                        fmt_xsl_sym(bal.pending_outgoing)
-                    };
-                    let mempool_locked_col = if snap.unconfirmed_in_grains > 0 {
-                        p.warning
-                    } else if snap.frozen_balance > 0 {
-                        p.cyan
-                    } else if bal.pending_outgoing > 0 {
-                        p.info
-                    } else {
-                        p.text_secondary
+                        sub_parts.join(" · ")
                     };
 
                     card(ui, p, |ui| {
@@ -1093,7 +1112,7 @@ impl ScrupleApp {
                                 if bal.immature > 0 { p.warning } else { p.text_secondary },
                             ),
                             (
-                                "MEMPOOL / LOCKED",
+                                mempool_locked_lbl,
                                 mempool_locked_val,
                                 mempool_locked_sub,
                                 mempool_locked_col,
@@ -1296,18 +1315,30 @@ impl ScrupleApp {
                         );
                         ui.add_space(4.0);
                         let telemetry = if display_pool_mode {
-                            if let Some(ps) = app.miner.pool_snapshot() {
-                                if ps.connected {
-                                    format!(
-                                        "{} accepted · {} rejected · diff {} · {} threads",
-                                        ps.accepted_shares,
-                                        ps.rejected_shares,
-                                        ps.share_difficulty.max(1),
-                                        app.miner_threads
-                                    )
+                            if is_mining && pool_active {
+                                if let Some(ps) = app.miner.pool_snapshot() {
+                                    if ps.connected {
+                                        format!(
+                                            "{} accepted · {} rejected · diff {} · {} threads",
+                                            ps.accepted_shares,
+                                            ps.rejected_shares,
+                                            ps.share_difficulty.max(1),
+                                            app.miner_threads
+                                        )
+                                    } else {
+                                        format!(
+                                            "Pool reconnecting… · {} threads · {}",
+                                            app.miner_threads,
+                                            if app.miner_full_mem {
+                                                "Full 2 GB"
+                                            } else {
+                                                "Light 256 MB"
+                                            }
+                                        )
+                                    }
                                 } else {
                                     format!(
-                                        "Pool reconnecting… · {} threads · {}",
+                                        "Connecting… · {} threads · {}",
                                         app.miner_threads,
                                         if app.miner_full_mem {
                                             "Full 2 GB"
@@ -1627,6 +1658,8 @@ impl ScrupleApp {
                 if let Some(url) = open_url {
                     self.open_explorer_url(&url);
                 } else if let Some(txid) = open_txid {
+                    self.view.hist_query.clear();
+                    self.view.hist_dir = 0;
                     self.view.selected_txid = Some(txid);
                     self.tab = Tab::Activity;
                 }
@@ -1730,16 +1763,6 @@ impl ScrupleApp {
             .cloned()
             .collect();
 
-        if rows.is_empty() {
-            card(ui, p, |ui| {
-                ui.label(
-                    RichText::new("No transactions match the current filter.")
-                        .color(p.text_secondary),
-                );
-            });
-            return;
-        }
-
         let selected_row = self
             .view
             .selected_txid
@@ -1747,6 +1770,16 @@ impl ScrupleApp {
             .and_then(|txid| merged.iter().find(|r| &r.txid_hex == txid).cloned());
         if self.view.selected_txid.is_some() && selected_row.is_none() {
             self.view.selected_txid = None;
+        }
+
+        if rows.is_empty() && selected_row.is_none() {
+            card(ui, p, |ui| {
+                ui.label(
+                    RichText::new("No transactions match the current filter.")
+                        .color(p.text_secondary),
+                );
+            });
+            return;
         }
 
         let mut next_selected: Option<Option<String>> = None;
@@ -1757,6 +1790,15 @@ impl ScrupleApp {
             selected_row.is_some(),
             340.0,
             |app, ui| {
+                if rows.is_empty() {
+                    card(ui, p, |ui| {
+                        ui.label(
+                            RichText::new("No transactions match the current filter.")
+                                .color(p.text_secondary),
+                        );
+                    });
+                    return;
+                }
                 compact_card(ui, p, |ui| {
                     let inner_w = (ui.available_width() - LEDGER_PAD_X * 2.0 - 4.0).max(460.0);
                     let (tracks, total_w) = resolve_tracks(
@@ -1987,14 +2029,9 @@ impl ScrupleApp {
             },
             |app, ui| {
                 if let Some(ref entry) = selected_row {
-                    egui::ScrollArea::vertical()
-                        .id_salt("activity_inspector_scroll")
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if app.render_tx_inspector(ui, entry, &labels, maturity, p) {
-                                app.view.selected_txid = None;
-                            }
-                        });
+                    if app.render_tx_inspector(ui, entry, &labels, maturity, p) {
+                        app.view.selected_txid = None;
+                    }
                 }
             },
         );
@@ -2723,13 +2760,27 @@ impl ScrupleApp {
                                                             .color(p.text_secondary),
                                                         );
                                                     }
+                                                    let (sub_lbl, sub_col) = if frozen && !s.mature
+                                                    {
+                                                        (
+                                                            format!("Maturing {confs}/{maturity}"),
+                                                            p.warning,
+                                                        )
+                                                    } else if frozen && pending {
+                                                        (
+                                                            format!("Pending spend · {confs} conf"),
+                                                            p.info,
+                                                        )
+                                                    } else {
+                                                        (format!("{confs} conf"), p.text_muted)
+                                                    };
                                                     ui.label(
-                                                        RichText::new(format!("{confs} conf"))
+                                                        RichText::new(sub_lbl)
                                                             .font(FontId::new(
                                                                 10.5,
                                                                 FontFamily::Monospace,
                                                             ))
-                                                            .color(p.text_muted),
+                                                            .color(sub_col),
                                                     );
                                                 },
                                             );
@@ -3874,7 +3925,7 @@ impl ScrupleApp {
 
             if snap.peer_infos.is_empty() {
                 ui.label(
-                    RichText::new("No active persistent sessions yet. Add a peer endpoint above or dial from Known Peer Book below.")
+                    RichText::new("No active persistent sessions yet. Add a peer endpoint above or switch to the Peer Book tab to dial saved peers.")
                         .font(FontId::new(12.0, FontFamily::Proportional))
                         .color(p.text_muted),
                 );
@@ -3982,8 +4033,8 @@ impl ScrupleApp {
                                     );
                                 }
                                 3 => {
-                                    let txt = if peer.misbehavior_score >= 50 {
-                                        format!("{rtt_str} · score {}!", peer.misbehavior_score)
+                                    let txt = if peer.misbehavior_score > 0 {
+                                        format!("{rtt_str} · score {}", peer.misbehavior_score)
                                     } else {
                                         rtt_str.clone()
                                     };
@@ -3992,6 +4043,8 @@ impl ScrupleApp {
                                             .font(FontId::new(11.5, FontFamily::Monospace))
                                             .color(if peer.misbehavior_score >= 50 {
                                                 p.warning
+                                            } else if peer.misbehavior_score > 0 {
+                                                p.info
                                             } else {
                                                 p.text_secondary
                                             }),
@@ -4067,9 +4120,22 @@ impl ScrupleApp {
                                                     .color(p.text_primary),
                                             );
                                             ui.label(
-                                                RichText::new(rtt_str.as_str())
-                                                    .font(FontId::new(10.5, FontFamily::Monospace))
-                                                    .color(p.text_muted),
+                                                RichText::new(if peer.misbehavior_score > 0 {
+                                                    format!(
+                                                        "{rtt_str} · score {}",
+                                                        peer.misbehavior_score
+                                                    )
+                                                } else {
+                                                    rtt_str.clone()
+                                                })
+                                                .font(FontId::new(10.5, FontFamily::Monospace))
+                                                .color(if peer.misbehavior_score >= 50 {
+                                                    p.warning
+                                                } else if peer.misbehavior_score > 0 {
+                                                    p.info
+                                                } else {
+                                                    p.text_muted
+                                                }),
                                             );
                                         },
                                     );
@@ -4176,16 +4242,25 @@ impl ScrupleApp {
                         .on_hover_text("Dial disconnected peers from the saved address book")
                         .clicked()
                     {
-                        let mut attempted = 0usize;
+                        let mut queued = 0usize;
+                        let mut skipped = 0usize;
                         let mut last_err = None;
-                        for kp in disconnected_peers.iter().take(8) {
-                            match self.ctx.add_peer(kp) {
-                                Ok(()) => attempted += 1,
+                        for kp in &disconnected_peers {
+                            if queued >= 8 {
+                                break;
+                            }
+                            match self.ctx.dial_saved_peer(kp) {
+                                Ok(true) => queued += 1,
+                                Ok(false) => skipped += 1,
                                 Err(e) => last_err = Some(e),
                             }
                         }
-                        if attempted > 0 {
-                            self.set_ok(format!("Dialing {attempted} saved peer(s)…"));
+                        if queued > 0 {
+                            self.set_ok(format!("Queued {queued} background peer dial(s)…"));
+                        } else if skipped > 0 {
+                            self.set_ok(format!(
+                                "Skipped {skipped} saved peer(s) (outbound slots or /16 subnet diversity already satisfied)."
+                            ));
                         } else if let Some(err) = last_err {
                             self.set_err(err);
                         }
@@ -4362,8 +4437,11 @@ impl ScrupleApp {
                                     )
                                     .clicked()
                                     {
-                                        match self.ctx.add_peer(kp) {
-                                            Ok(()) => self.set_ok(format!("Connecting to {kp}…")),
+                                        match self.ctx.dial_saved_peer(kp) {
+                                            Ok(true) => self.set_ok(format!("Connecting to {kp}…")),
+                                            Ok(false) => self.set_ok(format!(
+                                                "Skipped {kp} (outbound slots or /16 subnet diversity satisfied)."
+                                            )),
                                             Err(e) => self.set_err(e),
                                         }
                                     }
@@ -4461,8 +4539,11 @@ impl ScrupleApp {
                                     )
                                     .clicked()
                                     {
-                                        match self.ctx.add_peer(kp) {
-                                            Ok(()) => self.set_ok(format!("Connecting to {kp}…")),
+                                        match self.ctx.dial_saved_peer(kp) {
+                                            Ok(true) => self.set_ok(format!("Connecting to {kp}…")),
+                                            Ok(false) => self.set_ok(format!(
+                                                "Skipped {kp} (outbound slots or /16 subnet diversity satisfied)."
+                                            )),
                                             Err(e) => self.set_err(e),
                                         }
                                     }

@@ -1022,6 +1022,10 @@ pub fn toolbar_row(
     left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) {
+    let tb_id = ui.next_auto_id();
+    let cached_right_w = ui.ctx().data(|d| d.get_temp::<f32>(tb_id)).unwrap_or(0.0);
+    let effective_min_right_w = min_right_w.max(cached_right_w);
+
     let row_left = ui.cursor().min.x;
     let row_right = ui.max_rect().right();
     let avail = (row_right - row_left).max(0.0);
@@ -1039,20 +1043,29 @@ pub fn toolbar_row(
     let left_rect = ir.response.rect;
     let free_w = row_right - left_content_max_x - 12.0;
 
-    if avail >= min_right_w && free_w >= min_right_w {
+    if avail >= effective_min_right_w && free_w >= effective_min_right_w {
         let right_rect = Rect::from_min_max(
             Pos2::new(left_content_max_x + 12.0, left_rect.min.y),
             Pos2::new(row_right, left_rect.max.y),
         );
         let mut child = ui.new_child(
             egui::UiBuilder::new()
+                .id_salt((tb_id, "right"))
                 .max_rect(right_rect)
                 .layout(Layout::right_to_left(Align::Center)),
         );
+        child.set_clip_rect(right_rect.intersect(ui.clip_rect()));
         child.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         right(&mut child);
         let child_rect = child.min_rect();
         if child_rect.is_positive() {
+            let measured_w = child_rect.width();
+            if measured_w.is_finite() && (measured_w - cached_right_w).abs() > 1.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(tb_id, measured_w));
+                if measured_w > free_w + 1.0 {
+                    ui.ctx().request_repaint();
+                }
+            }
             ui.expand_to_include_rect(child_rect);
         }
         let used_max_y = child_rect.max.y;
@@ -1060,10 +1073,17 @@ pub fn toolbar_row(
             ui.add_space(used_max_y - left_rect.max.y);
         }
     } else {
-        ui.horizontal_wrapped(|ui| {
+        let wrap_ir = ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             right(ui);
         });
+        let r_rect = wrap_ir.response.rect;
+        if r_rect.is_positive() && r_rect.height() <= 36.0 {
+            let measured_w = r_rect.width();
+            if measured_w.is_finite() && (measured_w - cached_right_w).abs() > 1.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(tb_id, measured_w));
+            }
+        }
     }
 }
 

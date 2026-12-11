@@ -430,6 +430,19 @@ fn point_in_polygon(x: f32, y: f32, poly: &[[f32; 2]]) -> bool {
 /// 4×4-MSAA rasterizer of the official Scruple SVG circular badge and centered `℈` mark.
 pub(crate) fn rasterize_scruple_emblem_rgba(size: usize, circle_radius: f32) -> Vec<u8> {
     let poly = build_scruple_svg_glyph_polygon();
+    let (mut min_gx, mut max_gx, mut min_gy, mut max_gy) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &[vx, vy] in &poly {
+        min_gx = min_gx.min(vx);
+        max_gx = max_gx.max(vx);
+        min_gy = min_gy.min(vy);
+        max_gy = max_gy.max(vy);
+    }
+
     let mut rgba = vec![0u8; size * size * 4];
     let cx = size as f32 * 0.5;
     let cy = size as f32 * 0.5;
@@ -437,21 +450,35 @@ pub(crate) fn rasterize_scruple_emblem_rgba(size: usize, circle_radius: f32) -> 
     let scale = 128.0 / circle_radius.max(1.0);
 
     for py in 0..size {
+        let px_top_svg = 128.0 + (py as f32 - cy) * scale;
+        let px_bot_svg = 128.0 + (py as f32 + 1.0 - cy) * scale;
+        let row_hits_glyph = px_bot_svg >= min_gy && px_top_svg <= max_gy;
+
         for px in 0..size {
+            let px_left_svg = 128.0 + (px as f32 - cx) * scale;
+            let px_right_svg = 128.0 + (px as f32 + 1.0 - cx) * scale;
+            let maybe_glyph = row_hits_glyph && px_right_svg >= min_gx && px_left_svg <= max_gx;
+
             let mut in_circle = 0u32;
             let mut in_glyph = 0u32;
             for sy in 0..4 {
                 let y = py as f32 + (sy as f32 + 0.5) * 0.25;
                 let dy = y - cy;
                 let sy_svg = 128.0 + dy * scale;
+                let sub_row_glyph = maybe_glyph && sy_svg >= min_gy && sy_svg <= max_gy;
                 for sx in 0..4 {
                     let x = px as f32 + (sx as f32 + 0.5) * 0.25;
                     let dx = x - cx;
                     if dx * dx + dy * dy <= r2 {
                         in_circle += 1;
-                        let sx_svg = 128.0 + dx * scale;
-                        if point_in_polygon(sx_svg, sy_svg, &poly) {
-                            in_glyph += 1;
+                        if sub_row_glyph {
+                            let sx_svg = 128.0 + dx * scale;
+                            if sx_svg >= min_gx
+                                && sx_svg <= max_gx
+                                && point_in_polygon(sx_svg, sy_svg, &poly)
+                            {
+                                in_glyph += 1;
+                            }
                         }
                     }
                 }

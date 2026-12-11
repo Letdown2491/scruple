@@ -10,8 +10,8 @@ use eframe::egui::{
 use scruple::crypto::parse_address_for_network;
 use scruple::params::TICKER;
 use scruple::pool::{
-    is_unencrypted_remote_pool_url, validate_pool_url, PoolHashratePoint, PoolRestOverview,
-    PoolWorkerSummary, PROTOCOL_VERSION,
+    clamp_pool_pct, is_unencrypted_remote_pool_url, sanitize_pool_display_str, validate_pool_url,
+    PoolHashratePoint, PoolRestOverview, PoolWorkerSummary, PROTOCOL_VERSION,
 };
 
 use crate::explorer;
@@ -68,21 +68,41 @@ pub(crate) fn align_pool_and_network_series(
     live_net_hps: f64,
     now_ts: u64,
 ) -> Vec<PoolNetSample> {
+    const MAX_ALIGN_POINTS: usize = 240;
+
     if pool_history.len() >= 2 {
-        return pool_history
-            .iter()
-            .map(|pt| {
-                let matching_block = block_series
-                    .iter()
-                    .rfind(|b| b.timestamp <= pt.timestamp)
-                    .or_else(|| block_series.first());
+        // Precompute non-decreasing block timestamps in O(B) for O(log B) lookup per sample.
+        let mut mono_blocks: Vec<(u64, &BlockAnalyticsPoint)> =
+            Vec::with_capacity(block_series.len());
+        let mut max_ts = 0u64;
+        for b in block_series {
+            max_ts = max_ts.max(b.timestamp);
+            mono_blocks.push((max_ts, b));
+        }
+
+        let len = pool_history.len();
+        let count = len.min(MAX_ALIGN_POINTS);
+        return (0..count)
+            .map(|i| {
+                let idx = if len > MAX_ALIGN_POINTS {
+                    i * (len - 1) / (MAX_ALIGN_POINTS - 1)
+                } else {
+                    i
+                };
+                let pt = &pool_history[idx];
+                let matching_block = if mono_blocks.is_empty() {
+                    None
+                } else {
+                    let pos = mono_blocks.partition_point(|&(ts, _)| ts <= pt.timestamp);
+                    Some(mono_blocks[pos.saturating_sub(1)].1)
+                };
                 let net_hps = matching_block
                     .map(|b| b.implied_hashrate)
                     .filter(|&v| v > 0.0)
                     .unwrap_or(live_net_hps);
                 let pool_hps = pt.hashrate_hps as f64;
                 let share_pct = if net_hps > 0.0 {
-                    ((pool_hps / net_hps) * 100.0).clamp(0.0, 100.0)
+                    clamp_pool_pct((pool_hps / net_hps) * 100.0, 100.0)
                 } else {
                     0.0
                 };
@@ -111,11 +131,12 @@ pub(crate) fn align_pool_and_network_series(
             .map(|(i, &ph)| {
                 let pool_hps = ph as f64;
                 let share_pct = if net_baseline > 0.0 {
-                    ((pool_hps / net_baseline) * 100.0).clamp(0.0, 100.0)
+                    clamp_pool_pct((pool_hps / net_baseline) * 100.0, 100.0)
                 } else {
                     0.0
                 };
-                let offset = ((n - 1 - i) as u64) * 2;
+                // `sample_miner_hashrate` samples every 500ms.
+                let offset = ((n - 1 - i) as u64) / 2;
                 PoolNetSample {
                     timestamp: now_ts.saturating_sub(offset),
                     height: block_series.last().map(|b| b.height),
@@ -142,7 +163,7 @@ pub(crate) fn align_pool_and_network_series(
                     0.0
                 };
                 let share_pct = if net_hps > 0.0 {
-                    ((pool_hps / net_hps) * 100.0).clamp(0.0, 100.0)
+                    clamp_pool_pct((pool_hps / net_hps) * 100.0, 100.0)
                 } else {
                     0.0
                 };
@@ -160,6 +181,10 @@ pub(crate) fn align_pool_and_network_series(
     Vec::new()
 }
 
+fn is_valid_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolSubTab {
     OverviewAndWorkers,
@@ -173,7 +198,7 @@ impl ScrupleApp {
     pub(crate) fn render_pool_profile_editor(
         &mut self,
         ui: &mut Ui,
-        snap: &UiSnapshot,
+        _snap: &UiSnapshot,
         p: &Palette,
     ) {
         let is_editing = self.editing_pool_idx.is_some();
@@ -183,20 +208,7 @@ impl ScrupleApp {
             "Add Pool Profile"
         };
 
-        let active_wallet_addr = self
-            .next_unused_receive_preview(snap)
-            .map(|(_, addr, _)| addr)
-            .or_else(|| {
-                let guard = self.active_wallet.lock().unwrap();
-                guard.as_ref().and_then(|aw| {
-                    aw.wallet
-                        .keys
-                        .iter()
-                        .find(|k| !k.is_change())
-                        .or_else(|| aw.wallet.keys.first())
-                        .map(|k| k.address.clone())
-                })
-            });
+        let active_wallet_addr = self.default_pool_wallet_payout_address();
 
         ui.horizontal(|ui| {
             card_eyebrow(ui, p, form_title);
@@ -260,7 +272,9 @@ impl ScrupleApp {
                         if url_trimmed.is_empty() {
                             pill_badge(ui, p, "ws:// or wss://", p.text_muted);
                         } else if url_valid {
-                            let is_tls = url_trimmed.starts_with("wss://");
+                            let is_tls = url_trimmed
+                                .get(..6)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("wss://"));
                             pill_badge(
                                 ui,
                                 p,
@@ -424,7 +438,7 @@ impl ScrupleApp {
             {
                 self.add_saved_pool();
             }
-            if (!self.saved_pools.is_empty() || self.adding_pool)
+            if !self.saved_pools.is_empty()
                 && action_button(
                     ui,
                     p,
@@ -448,11 +462,24 @@ impl ScrupleApp {
         let is_single = self.miner.single_running.load(Ordering::Relaxed);
         let pool_active = self.miner.pool_active.load(Ordering::Relaxed);
         let is_solo_running = is_mining && !pool_active;
-        let hps = self.miner.hashrate.load(Ordering::Relaxed);
+        let solo_active = is_solo_running || is_single;
+        let hps = if !pool_active {
+            self.miner.hashrate.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let found = self.miner.blocks_found.load(Ordering::Relaxed);
-        let total_hashes = self.miner.total_hashes.load(Ordering::Relaxed);
-        let local_best_diff = self.miner.best_difficulty.load(Ordering::Relaxed);
-        let init_dataset = self.miner.initializing_dataset.load(Ordering::Relaxed);
+        let total_hashes = if !pool_active {
+            self.miner.total_hashes.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let local_best_diff = if !pool_active {
+            self.miner.best_difficulty.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let init_dataset = !pool_active && self.miner.initializing_dataset.load(Ordering::Relaxed);
         let wallet_open = self.is_wallet_open();
 
         let diff_summary = compute_network_difficulty_summary(
@@ -527,9 +554,9 @@ impl ScrupleApp {
                 );
 
                 // 1. SOLO HARDWARE CONTROLS + PAYOUT TARGET IN ONE CLEAN CARD
-                let display_payout = self
-                    .miner
-                    .active_payout()
+                let display_payout = (!pool_active)
+                    .then(|| self.miner.active_payout())
+                    .flatten()
                     .map(|pay| (pay.hd_index, pay.address))
                     .or_else(|| {
                         self.next_unused_receive_preview(snap)
@@ -801,7 +828,7 @@ impl ScrupleApp {
                 self.render_odds_radar_card(
                     ui,
                     p,
-                    is_solo_running || is_single,
+                    solo_active,
                     hps,
                     total_hashes,
                     local_best_diff,
@@ -819,11 +846,13 @@ impl ScrupleApp {
         let is_mining = self.miner.running.load(Ordering::Relaxed);
         let is_single = self.miner.single_running.load(Ordering::Relaxed);
         let ws_pool_active = self.miner.pool_active.load(Ordering::Relaxed);
-        let ws_snap = if ws_pool_active {
-            self.miner.pool_snapshot()
+        let ws_raw = self.miner.pool_snapshot();
+        let ws_snap = if is_mining && ws_pool_active {
+            ws_raw.clone()
         } else {
             None
         };
+        let ws_err_msg = ws_raw.as_ref().and_then(|s| s.last_error.as_deref());
         let wallet_open = self.is_wallet_open();
         let selected_entry = self.saved_pools.get(self.selected_pool_idx).cloned();
         let (rest_opt, rest_err) = {
@@ -832,9 +861,10 @@ impl ScrupleApp {
         };
         let merged = merge_pool_telemetry(
             ws_snap.as_ref(),
-            rest_opt.as_ref(),
+            rest_opt.as_deref(),
             selected_entry.as_ref().map(|e| e.name.as_str()),
             selected_entry.as_ref().map(|e| e.url.as_str()),
+            ws_err_msg,
             rest_err.as_deref(),
         );
 
@@ -845,19 +875,26 @@ impl ScrupleApp {
         } else {
             0
         };
-        let net_share_pct = rest_opt
-            .as_ref()
-            .map(|r| r.pool_network_share_pct)
-            .filter(|&v| v > 0.0)
-            .unwrap_or_else(|| {
-                if net_hps > 0.0 && merged.pool_hps > 0 {
-                    (merged.pool_hps as f64 / net_hps) * 100.0
-                } else {
-                    0.0
-                }
-            });
+        let net_share_pct = clamp_pool_pct(
+            rest_opt
+                .as_deref()
+                .map(|r| r.pool_network_share_pct)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or_else(|| {
+                    if net_hps > 0.0 && merged.pool_hps > 0 {
+                        (merged.pool_hps as f64 / net_hps) * 100.0
+                    } else {
+                        0.0
+                    }
+                }),
+            100.0,
+        );
 
-        let min_pay = merged.min_payout_grains.max(10_000_000);
+        let min_pay = if merged.min_payout_grains > 0 {
+            merged.min_payout_grains
+        } else {
+            10_000_000
+        };
         let min_pay_pct =
             ((merged.pending_grains as f64 / min_pay as f64) * 100.0).clamp(0.0, 100.0);
         let pending_val = format!("{} {TICKER}", fmt_xsl(merged.pending_grains));
@@ -993,19 +1030,44 @@ impl ScrupleApp {
                                     {
                                         self.pool_poller_wake.store(true, Ordering::Release);
                                     }
+                                    if let Some(ref entry) = selected_entry {
+                                        if wallet_open
+                                            && !is_mining
+                                            && entry.custom_address.trim().is_empty()
+                                            && !is_unencrypted_remote_pool_url(&entry.url)
+                                            && self.pool_account_opt_in_url.as_deref()
+                                                != Some(entry.url.as_str())
+                                            && small_pill_button(
+                                                ui,
+                                                p,
+                                                "Load Wallet Stats",
+                                                Some(Icon::Wallet),
+                                                Some(p.info),
+                                            )
+                                            .on_hover_text(
+                                                "Look up this wallet's pending balance and workers on the pool over TLS",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.pool_account_opt_in_url = Some(entry.url.clone());
+                                            self.sync_pool_visualizer_target();
+                                            self.pool_poller_wake.store(true, Ordering::Release);
+                                        }
+                                    }
                                     ui.add_enabled_ui(!is_mining && !is_single, |ui| {
-                                        if small_pill_button(
-                                            ui,
-                                            p,
-                                            if adding_pool && !editing_existing {
-                                                "Close Form"
-                                            } else {
-                                                "+ New Pool"
-                                            },
-                                            None,
-                                            Some(p.accent),
-                                        )
-                                        .clicked()
+                                        if !self.saved_pools.is_empty()
+                                            && small_pill_button(
+                                                ui,
+                                                p,
+                                                if adding_pool && !editing_existing {
+                                                    "Close Form"
+                                                } else {
+                                                    "+ New Pool"
+                                                },
+                                                None,
+                                                Some(p.accent),
+                                            )
+                                            .clicked()
                                         {
                                             pool_btn = 3;
                                         }
@@ -1065,6 +1127,7 @@ impl ScrupleApp {
                                                     )
                                                 })
                                                 .unwrap_or_else(|| "No pools saved".to_string());
+                                            let prev_pool_idx = self.selected_pool_idx;
                                             egui::ComboBox::from_id_salt("pool_tab_selector")
                                                 .selected_text(selected_label)
                                                 .width(combo_w)
@@ -1084,6 +1147,7 @@ impl ScrupleApp {
                                                         );
                                                     }
                                                 });
+                                            self.on_selected_pool_changed(prev_pool_idx);
 
                                             ui.label(
                                                 RichText::new("CPU")
@@ -1200,7 +1264,15 @@ impl ScrupleApp {
                                 self.render_pool_profile_editor(ui, snap, p);
                             }
 
-                            if let Some(ref err) = merged.last_error {
+                            if let Some(ref ws_err) = merged.ws_error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("Pool WebSocket error: {ws_err}"))
+                                        .font(FontId::new(11.5, FontFamily::Monospace))
+                                        .color(p.danger),
+                                );
+                            }
+                            if let Some(ref err) = merged.rest_error {
                                 if !merged.rest_ok && merged.configured {
                                     ui.add_space(6.0);
                                     ui.label(
@@ -1256,7 +1328,7 @@ impl ScrupleApp {
                             min_pay,
                             min_pay_pct,
                             &merged,
-                            rest_opt.as_ref(),
+                            rest_opt.as_deref(),
                             &snap.analytics.block_series,
                         );
 
@@ -1266,7 +1338,7 @@ impl ScrupleApp {
                             p,
                             selected_entry.as_ref().map(|e| e.worker.as_str()),
                             ws_snap.as_ref(),
-                            rest_opt.as_ref(),
+                            rest_opt.as_deref(),
                             is_mining && ws_pool_active,
                         );
                     }
@@ -1276,7 +1348,7 @@ impl ScrupleApp {
                             ui,
                             p,
                             self.network,
-                            rest_opt.as_ref(),
+                            rest_opt.as_deref(),
                             &mut open_url,
                         );
                         if let Some(url) = open_url {
@@ -1289,7 +1361,7 @@ impl ScrupleApp {
                             ui,
                             p,
                             self.network,
-                            rest_opt.as_ref(),
+                            rest_opt.as_deref(),
                             &mut open_url,
                         );
                         if let Some(url) = open_url {
@@ -1297,7 +1369,7 @@ impl ScrupleApp {
                         }
                     }
                     PoolSubTab::FleetAndScores => {
-                        render_pool_fleet_and_scores(ui, p, rest_opt.as_ref());
+                        render_pool_fleet_and_scores(ui, p, rest_opt.as_deref());
                     }
                 }
 
@@ -1319,14 +1391,16 @@ impl ScrupleApp {
             .filter(|s| !s.is_empty())
             .unwrap_or("desktop");
 
+        const MAX_RENDERED_WORKERS: usize = 64;
+        let total_remote = rest.map(|r| r.miner_workers.len()).unwrap_or(0);
         let mut rows: Vec<(PoolWorkerSummary, bool)> = rest
             .map(|r| {
                 r.miner_workers
                     .iter()
-                    .cloned()
+                    .take(MAX_RENDERED_WORKERS)
                     .map(|w| {
                         let is_local = mining_ws && w.worker_name == local_worker_name;
-                        (w, is_local)
+                        (w.clone(), is_local)
                     })
                     .collect::<Vec<_>>()
             })
@@ -1367,7 +1441,11 @@ impl ScrupleApp {
                     pill_badge(
                         ui,
                         p,
-                        &format!("{} active", rows.len()),
+                        &if total_remote > rows.len() {
+                            format!("{} of {} active", rows.len(), total_remote)
+                        } else {
+                            format!("{} active", rows.len())
+                        },
                         if rows.is_empty() {
                             p.text_muted
                         } else {
@@ -1453,15 +1531,17 @@ impl ScrupleApp {
                 }
 
                 for (w, is_local) in rows.iter() {
-                    let wname = if w.worker_name.trim().is_empty() {
+                    let clean_wname = sanitize_pool_display_str(&w.worker_name, 32);
+                    let wname = if clean_wname.is_empty() {
                         "default"
                     } else {
-                        w.worker_name.as_str()
+                        clean_wname.as_str()
                     };
-                    let agent_txt = if w.agent.trim().is_empty() {
+                    let clean_agent = sanitize_pool_display_str(&w.agent, 28);
+                    let agent_txt = if clean_agent.is_empty() {
                         "scruple"
                     } else {
-                        w.agent.as_str()
+                        clean_agent.as_str()
                     };
                     render_locked_row(ui, p, 38.0, row_w, false, false, &tracks, |col, ui, _| {
                         let logical_col = if show_client {
@@ -1553,7 +1633,7 @@ impl ScrupleApp {
         rest: Option<&PoolRestOverview>,
         block_series: &[BlockAnalyticsPoint],
     ) {
-        let effort = rest.map(|r| r.current_effort_pct).unwrap_or(0.0);
+        let effort = clamp_pool_pct(rest.map(|r| r.current_effort_pct).unwrap_or(0.0), 9_999.9);
         let round_sh = rest
             .map(|r| {
                 if r.pool_round_shares > 0 {
@@ -1623,10 +1703,27 @@ impl ScrupleApp {
             let local_f = (local_hps as f64).min(merged.pool_hps.max(local_hps) as f64);
             let pool_f = (merged.pool_hps as f64).max(local_f);
             let other_pool_f = (pool_f - local_f).max(0.0);
-            let total_denom = net_hps.max(pool_f).max(1.0);
-            let rest_net_f = (total_denom - pool_f).max(0.0);
-            let local_frac = (local_f / total_denom).clamp(0.0, 1.0) as f32;
-            let other_frac = (other_pool_f / total_denom).clamp(0.0, 1.0) as f32;
+            let has_any_hps = net_hps > 0.0 || pool_f > 0.0;
+            let total_denom = if has_any_hps {
+                net_hps.max(pool_f).max(1.0)
+            } else {
+                1.0
+            };
+            let rest_net_f = if has_any_hps {
+                (total_denom - pool_f).max(0.0)
+            } else {
+                0.0
+            };
+            let local_frac = if has_any_hps {
+                (local_f / total_denom).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let other_frac = if has_any_hps {
+                (other_pool_f / total_denom).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
             let bar_w = ui.available_width().max(120.0);
             let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
             let painter = ui.painter();
@@ -2054,10 +2151,11 @@ fn render_pool_fleet_and_scores(ui: &mut Ui, p: &Palette, rest: Option<&PoolRest
                     total_w,
                 );
                 for a in agents.iter().take(15) {
-                    let name = if a.agent.is_empty() {
+                    let clean_name = sanitize_pool_display_str(&a.agent, 28);
+                    let name = if clean_name.is_empty() {
                         "scruple"
                     } else {
-                        &a.agent
+                        clean_name.as_str()
                     };
                     render_locked_row(ui, p, 38.0, total_w, false, false, &tracks, |col, ui, _| {
                         match col {
@@ -2083,8 +2181,13 @@ fn render_pool_fleet_and_scores(ui: &mut Ui, p: &Palette, rest: Option<&PoolRest
                                 );
                             }
                             _ => {
+                                let roll_txt = if a.best_difficulty > 0 {
+                                    format!("1-in-{}", fmt_compact_num(a.best_difficulty as f64))
+                                } else {
+                                    "—".to_owned()
+                                };
                                 ui.label(
-                                    RichText::new(fmt_compact_num(a.best_difficulty as f64))
+                                    RichText::new(roll_txt)
                                         .font(FontId::new(12.0, FontFamily::Monospace))
                                         .color(p.accent),
                                 );
@@ -2174,8 +2277,14 @@ fn render_pool_fleet_and_scores(ui: &mut Ui, p: &Palette, rest: Option<&PoolRest
                                 );
                             }
                             2 => {
+                                let clean_agent = sanitize_pool_display_str(&s.agent, 28);
+                                let agent_disp = if clean_agent.is_empty() {
+                                    "scruple"
+                                } else {
+                                    clean_agent.as_str()
+                                };
                                 ui.label(
-                                    RichText::new(&s.agent)
+                                    RichText::new(agent_disp)
                                         .font(FontId::new(11.5, FontFamily::Monospace))
                                         .color(p.text_secondary),
                                 );
@@ -2284,15 +2393,19 @@ fn render_pool_blocks_card(
                             }
                         }
                         1 => {
-                            if b.status == "confirmed" {
+                            let st_clean = sanitize_pool_display_str(&b.status, 20);
+                            if st_clean.eq_ignore_ascii_case("confirmed") {
                                 pill_badge(ui, p, "Confirmed", p.success);
+                            } else if st_clean.is_empty() {
+                                pill_badge(ui, p, "pending", status_col);
                             } else {
-                                pill_badge(ui, p, &b.status, status_col);
+                                pill_badge(ui, p, &st_clean, status_col);
                             }
                         }
                         2 => {
-                            let effort = if b.effort_pct > 0.0 {
-                                format!("{:.1}%", b.effort_pct)
+                            let effort_clamped = clamp_pool_pct(b.effort_pct, 9_999.9);
+                            let effort = if effort_clamped > 0.0 {
+                                format!("{effort_clamped:.1}%")
                             } else {
                                 "—".into()
                             };
@@ -2369,8 +2482,11 @@ fn render_pool_payouts_card(
                 total_w,
             );
             for py in payouts.iter().take(20) {
-                let t_url = explorer::tx_url(&py.txid_hex);
-                let tip = explorer::explorer_tooltip("payout transaction", &t_url, network);
+                let valid_txid = is_valid_hex_64(&py.txid_hex);
+                let t_url = valid_txid.then(|| explorer::tx_url(&py.txid_hex));
+                let tip = t_url
+                    .as_deref()
+                    .map(|u| explorer::explorer_tooltip("payout transaction", u, network));
                 render_locked_row(
                     ui,
                     p,
@@ -2381,23 +2497,32 @@ fn render_pool_payouts_card(
                     &tracks,
                     |col_idx, ui, cell_rect| match col_idx {
                         0 => {
+                            let clean_tx = sanitize_pool_display_str(&py.txid_hex, 68);
                             let shown = fit_str_middle(
-                                &py.txid_hex,
+                                &clean_tx,
                                 (cell_rect.width() - 22.0).max(95.0),
                                 7.2,
                                 9,
                             );
-                            if explorer_link(
-                                ui,
-                                p,
-                                &shown,
-                                FontId::new(12.0, FontFamily::Monospace),
-                                p.accent,
-                                &tip,
-                            )
-                            .clicked()
-                            {
-                                *open_url = Some(t_url.clone());
+                            if let (Some(url), Some(tip_txt)) = (&t_url, &tip) {
+                                if explorer_link(
+                                    ui,
+                                    p,
+                                    &shown,
+                                    FontId::new(12.0, FontFamily::Monospace),
+                                    p.accent,
+                                    tip_txt,
+                                )
+                                .clicked()
+                                {
+                                    *open_url = Some(url.clone());
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(if shown.is_empty() { "—" } else { &shown })
+                                        .font(FontId::new(12.0, FontFamily::Monospace))
+                                        .color(p.text_muted),
+                                );
                             }
                         }
                         1 => {

@@ -45,55 +45,62 @@ pub(crate) fn resolve_tracks(
     let n = specs.len();
     let total_gap = gap * n.saturating_sub(1) as f32;
     let mut fixed_sum = 0.0_f32;
-    let mut flex_weight_sum = 0.0_f32;
     let mut flex_min_sum = 0.0_f32;
 
     for (spec, _) in specs {
         match *spec {
             ColSpec::Fixed(w) => fixed_sum += w.max(16.0),
-            ColSpec::Flex(weight, min_w) => {
-                flex_weight_sum += weight.max(0.01);
+            ColSpec::Flex(_, min_w) => {
                 flex_min_sum += min_w.max(32.0);
             }
         }
     }
 
     let flex_budget = (inner_w - fixed_sum - total_gap).max(flex_min_sum);
-    let mut widths = Vec::with_capacity(n);
-    let mut flex_indices = Vec::new();
-    let mut fixed_flex_min_used = 0.0_f32;
-
+    let mut widths = vec![0.0_f32; n];
+    let mut active_flex: Vec<(usize, f32, f32)> = Vec::new();
     for (i, (spec, _)) in specs.iter().enumerate() {
         match *spec {
-            ColSpec::Fixed(w) => widths.push(w.max(16.0)),
+            ColSpec::Fixed(w) => widths[i] = w.max(16.0),
             ColSpec::Flex(weight, min_w) => {
-                let min_clamped = min_w.max(32.0);
-                let share = (flex_budget * (weight.max(0.01) / flex_weight_sum)).floor();
-                if share < min_clamped {
-                    widths.push(min_clamped);
-                    fixed_flex_min_used += min_clamped;
-                } else {
-                    widths.push(0.0);
-                    flex_indices.push((i, weight.max(0.01), min_clamped));
-                }
+                active_flex.push((i, weight.max(0.01), min_w.max(32.0)));
             }
         }
     }
 
-    if !flex_indices.is_empty() {
-        let rem_budget = (flex_budget - fixed_flex_min_used).max(0.0);
-        let rem_weight: f32 = flex_indices.iter().map(|&(_, w, _)| w).sum();
-        let last_flex_pos = flex_indices.len() - 1;
-        let mut allocated = 0.0_f32;
-        for (pos, &(idx, weight, min_w)) in flex_indices.iter().enumerate() {
-            let w = if pos == last_flex_pos {
-                (rem_budget - allocated).max(min_w)
+    let mut rem_budget = flex_budget;
+    loop {
+        if active_flex.is_empty() {
+            break;
+        }
+        let rem_weight: f32 = active_flex.iter().map(|&(_, w, _)| w).sum();
+        let mut frozen_any = false;
+        let mut next_active = Vec::with_capacity(active_flex.len());
+        for &(idx, weight, min_w) in &active_flex {
+            let share = (rem_budget * (weight / rem_weight)).floor();
+            if share < min_w {
+                widths[idx] = min_w;
+                rem_budget = (rem_budget - min_w).max(0.0);
+                frozen_any = true;
             } else {
-                let share = (rem_budget * (weight / rem_weight)).floor().max(min_w);
-                allocated += share;
-                share
-            };
-            widths[idx] = w;
+                next_active.push((idx, weight, min_w));
+            }
+        }
+        active_flex = next_active;
+        if !frozen_any {
+            let last_pos = active_flex.len() - 1;
+            let mut allocated = 0.0_f32;
+            for (pos, &(idx, weight, min_w)) in active_flex.iter().enumerate() {
+                let w = if pos == last_pos {
+                    (rem_budget - allocated).max(min_w)
+                } else {
+                    let share = (rem_budget * (weight / rem_weight)).floor().max(min_w);
+                    allocated += share;
+                    share
+                };
+                widths[idx] = w;
+            }
+            break;
         }
     }
 
@@ -137,7 +144,12 @@ pub(crate) fn render_locked_header(
         } else {
             Layout::left_to_right(Align::Center)
         };
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect).layout(layout));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("locked_hdr", i))
+                .max_rect(cell_rect)
+                .layout(layout),
+        );
         child.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
         child.spacing_mut().interact_size.y = 16.0;
         child.label(
@@ -185,6 +197,7 @@ pub(crate) fn render_locked_row(
         row_resp
     };
 
+    let row_id = ui.next_auto_id();
     let pad_y = 2.0;
     let inner_h = (row_height - pad_y * 2.0).max(16.0);
     for (i, track) in tracks.iter().enumerate() {
@@ -200,8 +213,16 @@ pub(crate) fn render_locked_row(
         } else {
             Layout::left_to_right(Align::Center)
         };
-        let mut cell_ui = ui.new_child(egui::UiBuilder::new().max_rect(cell_rect).layout(layout));
+        let mut cell_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((row_id, i))
+                .max_rect(cell_rect)
+                .layout(layout),
+        );
         cell_ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
+        if clickable {
+            cell_ui.style_mut().interaction.selectable_labels = false;
+        }
         cell_ui.spacing_mut().interact_size.y = 18.0;
         cell_ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
         render_col(i, &mut cell_ui, cell_rect);
@@ -266,7 +287,7 @@ pub(crate) fn render_cell_vstack(
         .ctx()
         .data(|d| d.get_temp::<f32>(stack_id))
         .unwrap_or(est_h);
-    let h = cached_h.clamp(12.0, cell_rect.height());
+    let h = cached_h.max(12.0).min(cell_rect.height().max(1.0));
     let top_y = (cell_rect.center().y - h * 0.5).max(cell_rect.min.y);
     let stack_rect = Rect::from_min_max(
         Pos2::new(cell_rect.min.x, top_y),
@@ -279,6 +300,7 @@ pub(crate) fn render_cell_vstack(
             .layout(Layout::top_down(align)),
     );
     stack_ui.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
+    stack_ui.style_mut().interaction.selectable_labels = ui.style().interaction.selectable_labels;
     stack_ui.spacing_mut().interact_size.y = 18.0;
     stack_ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
     add_lines(&mut stack_ui);
@@ -288,6 +310,7 @@ pub(crate) fn render_cell_vstack(
         let measured = used.height();
         if (measured - cached_h).abs() > 0.5 {
             ui.ctx().data_mut(|d| d.insert_temp(stack_id, measured));
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -324,16 +347,14 @@ pub(crate) fn fmt_xsl_tabular_parts(grains: u64) -> (String, String, String) {
     )
 }
 
-/// Render a right/left aligned two-tone 8-decimal tabular `XSL` value so decimal
-/// points and tickers align cleanly down a ledger column without visual noise.
-pub(crate) fn tabular_xsl_label(
-    ui: &mut Ui,
+fn build_tabular_xsl_job(
     p: &Palette,
     grains: u64,
     sign: Option<char>,
     color: Color32,
     size: f32,
-) -> Response {
+    include_ticker: bool,
+) -> egui::text::LayoutJob {
     let (whole, dec_hi, dec_lo) = fmt_xsl_tabular_parts(grains);
     let mut job = egui::text::LayoutJob::default();
     let mono = FontId::new(size, FontFamily::Monospace);
@@ -352,7 +373,7 @@ pub(crate) fn tabular_xsl_label(
         );
     }
 
-    let sym_sz = (size * 0.74).clamp(9.0, 22.0);
+    let sym_sz = (size * 0.74).clamp(8.5, 22.0);
     job.append(
         SYMBOL,
         0.0,
@@ -367,7 +388,7 @@ pub(crate) fn tabular_xsl_label(
         " ",
         0.0,
         TextFormat {
-            font_id: FontId::new((size * 0.45).clamp(5.0, 12.0), FontFamily::Proportional),
+            font_id: FontId::new((size * 0.45).clamp(4.5, 12.0), FontFamily::Proportional),
             color,
             ..Default::default()
         },
@@ -393,15 +414,45 @@ pub(crate) fn tabular_xsl_label(
             ..Default::default()
         },
     );
-    job.append(
-        &format!(" {TICKER}"),
-        0.0,
-        TextFormat {
-            font_id: FontId::new((size - 1.5).max(10.0), FontFamily::Proportional),
-            color: p.text_muted,
-            ..Default::default()
-        },
-    );
+    if include_ticker {
+        job.append(
+            &format!(" {TICKER}"),
+            0.0,
+            TextFormat {
+                font_id: FontId::new((size - 1.5).max(8.5), FontFamily::Proportional),
+                color: p.text_muted,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// Render a right/left aligned two-tone 8-decimal tabular `XSL` value so decimal
+/// points and tickers align cleanly down a ledger column without clipping leading digits.
+pub(crate) fn tabular_xsl_label(
+    ui: &mut Ui,
+    p: &Palette,
+    grains: u64,
+    sign: Option<char>,
+    color: Color32,
+    size: f32,
+) -> Response {
+    let avail_w = ui.available_width();
+    let mut job = build_tabular_xsl_job(p, grains, sign, color, size, true);
+    if avail_w.is_finite() && avail_w > 32.0 {
+        let full_w = ui.painter().layout_job(job.clone()).size().x;
+        if full_w > avail_w {
+            let scaled = (size * (avail_w / full_w) * 0.98).clamp(9.0, size);
+            let scaled_job = build_tabular_xsl_job(p, grains, sign, color, scaled, true);
+            let scaled_w = ui.painter().layout_job(scaled_job.clone()).size().x;
+            job = if scaled_w <= avail_w {
+                scaled_job
+            } else {
+                build_tabular_xsl_job(p, grains, sign, color, scaled, false)
+            };
+        }
+    }
 
     ui.add(egui::Label::new(job).selectable(false))
 }
@@ -425,7 +476,8 @@ pub(crate) fn master_detail_split<S>(
     let avail = ui.available_width();
     if avail >= 860.0 {
         let gap = 14.0;
-        let detail_w = (avail * 0.37).clamp(detail_min_w, 420.0);
+        let max_detail = 420.0_f32.max(detail_min_w);
+        let detail_w = (avail * 0.37).clamp(detail_min_w, max_detail);
         let master_w = (avail - detail_w - gap).max(320.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -449,9 +501,23 @@ pub(crate) fn master_detail_split<S>(
             );
         });
     } else {
-        render_master(state, ui);
-        ui.add_space(12.0);
-        render_detail(state, ui);
+        let avail_h = ui.available_height().max(260.0);
+        let master_cap_h = (avail_h * 0.48).clamp(180.0, 340.0);
+        egui::ScrollArea::vertical()
+            .id_salt("master_detail_stacked_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), master_cap_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_max_height(master_cap_h);
+                        render_master(state, ui);
+                    },
+                );
+                ui.add_space(12.0);
+                render_detail(state, ui);
+            });
     }
 }
 
@@ -632,6 +698,126 @@ mod tests {
         assert!(
             (col2_lbl_center_y - row_center_y).abs() <= 1.0,
             "col2 right-aligned label center {col2_lbl_center_y} vs row center {row_center_y}"
+        );
+    }
+
+    #[test]
+    fn clickable_locked_row_fires_click_directly_over_label_text() {
+        let specs = [
+            (ColSpec::Flex(1.0, 180.0), Align::LEFT),
+            (ColSpec::Fixed(120.0), Align::RIGHT),
+        ];
+        let (tracks, total_w) = resolve_tracks(420.0, LEDGER_COL_GAP, &specs);
+        let ctx = egui::Context::default();
+        let palette = Palette::for_mode(ThemeMode::Dark);
+        let mut label_center = Pos2::ZERO;
+
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                render_locked_row(
+                    ui,
+                    &palette,
+                    40.0,
+                    total_w,
+                    false,
+                    true,
+                    &tracks,
+                    |col, ui, _| {
+                        if col == 0 {
+                            label_center = ui.label("xsl1clicktarget").rect.center();
+                        } else {
+                            ui.label("10.0 XSL");
+                        }
+                    },
+                );
+            },
+        );
+        out0.textures_delta.clear();
+
+        let mut clicked = false;
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                    events: vec![
+                        egui::Event::PointerMoved(label_center),
+                        egui::Event::PointerButton {
+                            pos: label_center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = render_locked_row(
+                        ui,
+                        &palette,
+                        40.0,
+                        total_w,
+                        false,
+                        true,
+                        &tracks,
+                        |col, ui, _| {
+                            if col == 0 {
+                                ui.label("xsl1clicktarget");
+                            } else {
+                                ui.label("10.0 XSL");
+                            }
+                        },
+                    );
+                    clicked |= resp.clicked();
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            clicked,
+            "clicking directly on text inside clickable render_locked_row must trigger row click"
+        );
+    }
+
+    #[test]
+    fn master_detail_split_stacked_branch_keeps_detail_within_viewport() {
+        let ctx = egui::Context::default();
+        let mut dummy = ();
+        let mut detail_min_y = f32::MAX;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| {
+                master_detail_split(
+                    ui,
+                    &mut dummy,
+                    true,
+                    340.0,
+                    |_, ui| {
+                        egui::ScrollArea::both()
+                            .id_salt("test_master_scroll")
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                for i in 0..40 {
+                                    ui.label(format!("row {i}"));
+                                }
+                            });
+                    },
+                    |_, ui| {
+                        detail_min_y = ui.label("DETAIL INSPECTOR MARKER").rect.min.y;
+                    },
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            detail_min_y < 680.0,
+            "stacked detail inspector must remain inside 680px viewport (min.y={detail_min_y})"
         );
     }
 }

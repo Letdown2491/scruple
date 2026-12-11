@@ -154,6 +154,8 @@ pub struct PoolStatusSnapshot {
     pub blocks_found: u64,
     pub pending_grains: u64,
     pub paid_grains: u64,
+    pub has_pending_grains: bool,
+    pub has_paid_grains: bool,
     pub min_payout_grains: u64,
     pub pool_hps: u64,
     pub pool_workers: usize,
@@ -417,40 +419,114 @@ pub struct PoolRestOverview {
 }
 
 const MAX_POOL_HTTP_BYTES: usize = 256 * 1024;
+const MAX_POOL_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_POOL_REST_HISTORY_POINTS: usize = 240;
+const MAX_POOL_REST_WORKERS: usize = 128;
+const MAX_POOL_REST_AGENTS: usize = 32;
+const MAX_POOL_REST_HIGH_SCORES: usize = 25;
+const MAX_POOL_REST_BLOCKS: usize = 20;
+const MAX_POOL_REST_PAYOUTS: usize = 20;
 const POOL_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const POOL_HTTP_SLICE_TIMEOUT: Duration = Duration::from_millis(250);
+const POOL_HTTP_OVERVIEW_DEADLINE: Duration = Duration::from_secs(6);
+
+/// Strip ASCII control characters, newlines, and Unicode bidi controls from an untrusted
+/// remote pool string and truncate cleanly at `max_chars` characters.
+pub fn sanitize_pool_display_str(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let filtered: String = raw
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let trimmed = filtered.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else if max_chars == 1 {
+        trimmed.chars().take(1).collect()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Guard against `NaN`/`±inf` or negative/runaway remote pool percentage floats.
+pub fn clamp_pool_pct(v: f64, max: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
+fn strip_ascii_ci_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    if s.len() >= suffix.len() {
+        let split = s.len() - suffix.len();
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+            return Some(&s[..split]);
+        }
+    }
+    None
+}
 
 /// Parse a `ws://`, `wss://`, `http://`, or `https://` pool URL into
 /// `(use_tls, host, port, base_prefix)` suitable for `/api/v1/*` requests.
 pub fn derive_pool_http_endpoint(pool_ws_url: &str) -> Result<(bool, String, u16, String), String> {
     let trimmed = pool_ws_url.trim();
-    let (use_tls, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("ws://") {
-        (false, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
+    if trimmed.is_empty() {
+        return Err("pool URL cannot be empty".into());
+    }
+    if !trimmed.is_ascii()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x1f || b == 0x7f || b.is_ascii_whitespace())
+    {
         return Err(format!(
-            "unsupported pool URL scheme in {trimmed:?}: expected ws://, wss://, http://, or https://"
+            "invalid pool URL {trimmed:?}: control, whitespace, and non-ASCII characters are not allowed"
         ));
+    }
+
+    let without_frag = trimmed.split('#').next().unwrap_or("");
+    let uri: Uri = without_frag
+        .parse()
+        .map_err(|e| format!("invalid pool URL {trimmed:?}: {e}"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| {
+            format!("unsupported pool URL scheme in {trimmed:?}: expected ws://, wss://, http://, or https://")
+        })?
+        .to_ascii_lowercase();
+    let use_tls = match scheme.as_str() {
+        "wss" | "https" => true,
+        "ws" | "http" => false,
+        _ => {
+            return Err(format!(
+                "unsupported pool URL scheme in {trimmed:?}: expected ws://, wss://, http://, or https://"
+            ));
+        }
     };
 
-    let (authority, raw_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let authority = authority.split('?').next().unwrap_or(authority).trim();
-    if authority.is_empty() {
+    let auth = uri
+        .authority()
+        .ok_or_else(|| "pool URL is missing host".to_string())?;
+    let auth_str = auth.as_str();
+    if auth_str.is_empty() {
         return Err("pool URL is missing host".into());
+    }
+    if auth_str.contains('@') {
+        return Err("pool URL must not include userinfo".into());
     }
 
     let default_port = if use_tls { 443 } else { 80 };
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(bracketed) = auth_str.strip_prefix('[') {
         let end_bracket = bracketed
             .find(']')
-            .ok_or_else(|| format!("malformed IPv6 host in {authority:?}"))?;
+            .ok_or_else(|| format!("malformed IPv6 host in {auth_str:?}"))?;
         let h = &bracketed[..end_bracket];
         let after = &bracketed[end_bracket + 1..];
         let p = if after.is_empty() {
@@ -458,33 +534,43 @@ pub fn derive_pool_http_endpoint(pool_ws_url: &str) -> Result<(bool, String, u16
         } else if let Some(port_str) = after.strip_prefix(':') {
             port_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid port in {authority:?}"))?
+                .map_err(|_| format!("invalid port in {auth_str:?}"))?
         } else {
-            return Err(format!("malformed IPv6 authority {authority:?}"));
+            return Err(format!("malformed IPv6 authority {auth_str:?}"));
         };
         (h.to_string(), p)
-    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+    } else if let Some((h, port_str)) = auth_str.rsplit_once(':') {
         let p = port_str
             .parse::<u16>()
-            .map_err(|_| format!("invalid port in {authority:?}"))?;
+            .map_err(|_| format!("invalid port in {auth_str:?}"))?;
         (h.to_string(), p)
     } else {
-        (authority.to_string(), default_port)
+        (auth_str.to_string(), default_port)
     };
     if host.is_empty() {
         return Err("pool URL host cannot be empty".into());
     }
+    if port == 0 {
+        return Err("pool URL port cannot be 0".into());
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return Err(format!("invalid characters in pool host {host:?}"));
+    }
 
-    let path_no_query = raw_path
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('/');
-    let stripped = path_no_query
-        .strip_suffix("/ws/pool")
-        .or_else(|| path_no_query.strip_suffix("/ws"))
+    let path_no_query = uri.path().trim_end_matches('/');
+    let stripped = strip_ascii_ci_suffix(path_no_query, "/ws/pool")
+        .or_else(|| strip_ascii_ci_suffix(path_no_query, "/ws"))
         .unwrap_or(path_no_query)
         .trim_end_matches('/');
+    if stripped
+        .bytes()
+        .any(|b| b <= 0x1f || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err("invalid characters in pool URL path".into());
+    }
     let base_prefix = if stripped.is_empty() {
         String::new()
     } else if stripped.starts_with('/') {
@@ -530,32 +616,111 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| "truncated chunked HTTP response".to_string())?;
-        let line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+        let line_end = pos
+            .checked_add(rel_crlf)
+            .ok_or_else(|| "HTTP chunk line overflow".to_string())?;
+        let line = std::str::from_utf8(&raw[pos..line_end])
             .map_err(|_| "non-UTF8 HTTP chunk size".to_string())?;
         let hex_len = line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_len, 16)
             .map_err(|_| format!("invalid HTTP chunk size {hex_len:?}"))?;
-        pos += rel_crlf + 2;
+        let data_start = line_end
+            .checked_add(2)
+            .ok_or_else(|| "HTTP chunk offset overflow".to_string())?;
         if chunk_len == 0 {
-            return Ok(out);
+            let tail = &raw[data_start..];
+            if tail == b"\r\n"
+                || tail.starts_with(b"\r\n")
+                || tail.windows(4).any(|w| w == b"\r\n\r\n")
+            {
+                return Ok(out);
+            }
+            return Err("incomplete HTTP zero-chunk terminator".into());
         }
-        if pos + chunk_len > raw.len() {
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| "HTTP chunk size overflow".to_string())?;
+        if data_end > raw.len() {
             return Err("incomplete HTTP chunk payload".into());
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if raw.get(pos..pos + 2) != Some(b"\r\n") {
+        let next_pos = data_end
+            .checked_add(2)
+            .ok_or_else(|| "HTTP chunk end overflow".to_string())?;
+        if next_pos > raw.len() || &raw[data_end..next_pos] != b"\r\n" {
             return Err("missing CRLF after HTTP chunk".into());
         }
-        pos += 2;
+        let next_out_len = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| "HTTP chunk output size overflow".to_string())?;
+        if next_out_len > MAX_POOL_HTTP_BYTES {
+            return Err("chunked pool HTTP body exceeded 256 KiB cap".into());
+        }
+        out.extend_from_slice(&raw[data_start..data_end]);
+        pos = next_pos;
     }
-    Ok(out)
+    Err("missing terminating zero-length HTTP chunk".into())
 }
 
-fn read_http_response<R: Read>(reader: &mut R) -> Result<(u16, Vec<u8>), String> {
+fn parse_http_headers(hdr_txt: &str) -> Result<(u16, bool, Option<usize>), String> {
+    let mut lines = hdr_txt.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("bad HTTP status line {status_line:?}"))?;
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                let parsed = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid HTTP Content-Length {v:?}"))?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err("conflicting Content-Length HTTP headers".into());
+                    }
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+    if is_chunked && content_length.is_some() {
+        return Err("HTTP response combined Transfer-Encoding: chunked with Content-Length".into());
+    }
+    if let Some(cl) = content_length {
+        if cl > MAX_POOL_HTTP_BYTES {
+            return Err("pool HTTP Content-Length exceeded 256 KiB cap".into());
+        }
+    }
+    Ok((status, is_chunked, content_length))
+}
+
+fn read_http_response<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Result<(u16, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(8 * 1024);
     let mut tmp = [0u8; 4096];
+    let mut parsed_hdr: Option<(usize, u16, bool, Option<usize>)> = None;
+
     loop {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err("pool HTTP request cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("pool HTTP response timed out".into());
+        }
+
         match reader.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
@@ -563,6 +728,44 @@ fn read_http_response<R: Read>(reader: &mut R) -> Result<(u16, Vec<u8>), String>
                     return Err("pool HTTP response exceeded 256 KiB cap".into());
                 }
                 buf.extend_from_slice(&tmp[..n]);
+
+                if parsed_hdr.is_none() {
+                    if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_txt = std::str::from_utf8(&buf[..hdr_end])
+                            .map_err(|_| "non-UTF8 HTTP headers".to_string())?;
+                        let (status, is_chunked, content_len) = parse_http_headers(hdr_txt)?;
+                        parsed_hdr = Some((hdr_end + 4, status, is_chunked, content_len));
+                    } else if buf.len() > MAX_POOL_HTTP_HEADER_BYTES {
+                        return Err("pool HTTP headers exceeded 16 KiB cap".into());
+                    }
+                }
+
+                if let Some((body_off, status, is_chunked, content_len)) = parsed_hdr {
+                    if let Some(cl) = content_len {
+                        let have = buf.len().saturating_sub(body_off);
+                        if have >= cl {
+                            return Ok((status, buf[body_off..body_off + cl].to_vec()));
+                        }
+                    } else if is_chunked && buf[body_off..].ends_with(b"\r\n") {
+                        if let Ok(decoded) = decode_chunked_body(&buf[body_off..]) {
+                            return Ok((status, decoded));
+                        }
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err("pool HTTP request cancelled".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("pool HTTP response timed out".into());
+                }
+                continue;
             }
             Err(e)
                 if matches!(
@@ -578,33 +781,31 @@ fn read_http_response<R: Read>(reader: &mut R) -> Result<(u16, Vec<u8>), String>
         }
     }
 
-    let hdr_end = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "malformed pool HTTP response (no header terminator)".to_string())?;
-    let hdr_txt =
-        std::str::from_utf8(&buf[..hdr_end]).map_err(|_| "non-UTF8 HTTP headers".to_string())?;
-    let mut lines = hdr_txt.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| format!("bad HTTP status line {status_line:?}"))?;
-    let is_chunked = lines.any(|line| {
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        })
-    });
-
-    let raw_body = &buf[hdr_end + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(raw_body)?
-    } else {
-        raw_body.to_vec()
+    let (body_off, status, is_chunked, content_len) = match parsed_hdr {
+        Some(v) => v,
+        None => {
+            let hdr_end = buf
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| "malformed pool HTTP response (no header terminator)".to_string())?;
+            let hdr_txt = std::str::from_utf8(&buf[..hdr_end])
+                .map_err(|_| "non-UTF8 HTTP headers".to_string())?;
+            let (status, is_chunked, content_len) = parse_http_headers(hdr_txt)?;
+            (hdr_end + 4, status, is_chunked, content_len)
+        }
     };
-    Ok((status, body))
+
+    let raw_body = &buf[body_off..];
+    if let Some(cl) = content_len {
+        if raw_body.len() < cl {
+            return Err("truncated HTTP Content-Length response".into());
+        }
+        Ok((status, raw_body[..cl].to_vec()))
+    } else if is_chunked {
+        Ok((status, decode_chunked_body(raw_body)?))
+    } else {
+        Ok((status, raw_body.to_vec()))
+    }
 }
 
 fn http_get_json<T: serde::de::DeserializeOwned>(
@@ -612,7 +813,17 @@ fn http_get_json<T: serde::de::DeserializeOwned>(
     host: &str,
     port: u16,
     path: &str,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
 ) -> Result<T, String> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err("pool HTTP request cancelled".into());
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("pool HTTP request deadline elapsed".into());
+    }
+
     let connect_target = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -625,7 +836,16 @@ fn http_get_json<T: serde::de::DeserializeOwned>(
     let mut last_err = None;
     let mut tcp_opt = None;
     for sa in addrs {
-        match TcpStream::connect_timeout(&sa, POOL_HTTP_TIMEOUT) {
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err("pool HTTP request cancelled".into());
+        }
+        let step_to = deadline
+            .saturating_duration_since(Instant::now())
+            .min(POOL_HTTP_TIMEOUT);
+        if step_to.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&sa, step_to) {
             Ok(s) => {
                 tcp_opt = Some(s);
                 break;
@@ -638,11 +858,16 @@ fn http_get_json<T: serde::de::DeserializeOwned>(
             "connect {connect_target}: {}",
             last_err
                 .map(|e| e.to_string())
-                .unwrap_or_else(|| "no addresses".into())
+                .unwrap_or_else(|| "timed out or unreachable".into())
         )
     })?;
-    let _ = tcp.set_read_timeout(Some(POOL_HTTP_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(POOL_HTTP_TIMEOUT));
+    let _ = tcp.set_read_timeout(Some(POOL_HTTP_SLICE_TIMEOUT));
+    let _ = tcp.set_write_timeout(Some(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(POOL_HTTP_TIMEOUT)
+            .max(POOL_HTTP_SLICE_TIMEOUT),
+    ));
 
     let host_hdr = format_http_host_header(host, port, use_tls);
     let req = format!(
@@ -658,13 +883,13 @@ fn http_get_json<T: serde::de::DeserializeOwned>(
         tls.write_all(req.as_bytes())
             .map_err(|e| format!("TLS write failed: {e}"))?;
         tls.flush().map_err(|e| format!("TLS flush failed: {e}"))?;
-        read_http_response(&mut tls)?
+        read_http_response(&mut tls, deadline, stop)?
     } else {
         let mut tcp = tcp;
         tcp.write_all(req.as_bytes())
             .map_err(|e| format!("HTTP write failed: {e}"))?;
         tcp.flush().map_err(|e| format!("HTTP flush failed: {e}"))?;
-        read_http_response(&mut tcp)?
+        read_http_response(&mut tcp, deadline, stop)?
     };
 
     if status != 200 {
@@ -725,15 +950,63 @@ struct RestPayoutPayload {
     timestamp: u64,
 }
 
+fn sanitize_worker_summary(mut w: PoolWorkerSummary) -> PoolWorkerSummary {
+    w.worker_id = sanitize_pool_display_str(&w.worker_id, 32);
+    w.address_short = sanitize_pool_display_str(&w.address_short, 28);
+    w.worker_name = sanitize_pool_display_str(&w.worker_name, 32);
+    w.agent = sanitize_pool_display_str(&w.agent, 32);
+    w
+}
+
 /// Fetch live pool stats + optional miner account lookup over HTTP/HTTPS from a `scruple-pool` URL.
 pub fn fetch_pool_rest_overview(
     pool_ws_url: &str,
     payout_address: Option<&str>,
     network: Network,
 ) -> Result<PoolRestOverview, String> {
+    let never_stop = AtomicBool::new(false);
+    fetch_pool_rest_overview_cancellable(pool_ws_url, payout_address, network, &never_stop)
+}
+
+/// Cancellable variant of [`fetch_pool_rest_overview`] honoring `stop` between and during HTTP requests.
+pub fn fetch_pool_rest_overview_cancellable(
+    pool_ws_url: &str,
+    payout_address: Option<&str>,
+    network: Network,
+    stop: &AtomicBool,
+) -> Result<PoolRestOverview, String> {
     let (use_tls, host, port, base_prefix) = derive_pool_http_endpoint(pool_ws_url)?;
+    let overall_deadline = Instant::now() + POOL_HTTP_OVERVIEW_DEADLINE;
+    let next_deadline = || (Instant::now() + POOL_HTTP_TIMEOUT).min(overall_deadline);
+
     let stats_path = format!("{base_prefix}/api/v1/stats");
-    let stats: RestStatsPayload = http_get_json(use_tls, &host, port, &stats_path)?;
+    let stats: RestStatsPayload = http_get_json(
+        use_tls,
+        &host,
+        port,
+        &stats_path,
+        next_deadline(),
+        Some(stop),
+    )?;
+
+    if !stats.network.trim().is_empty() {
+        match parse_network_name(&stats.network) {
+            Some(pool_net) if pool_net != network => {
+                return Err(format!(
+                    "pool network mismatch: pool is on `{}`, node is on `{}`",
+                    sanitize_pool_display_str(&stats.network, 24),
+                    network_name(network)
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "pool reported unrecognized network `{}`",
+                    sanitize_pool_display_str(&stats.network, 24)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
 
     let mut miner_found = false;
     let mut miner_account: Option<PoolAccountSummary> = None;
@@ -753,16 +1026,32 @@ pub fn fetch_pool_rest_overview(
             }
         }
         for candidate in candidates {
+            if stop.load(Ordering::Relaxed) || Instant::now() >= overall_deadline {
+                break;
+            }
             let path = format!(
                 "{base_prefix}/api/v1/miner/{}",
                 pct_encode_path_segment(&candidate)
             );
-            if let Ok(resp) = http_get_json::<RestMinerLookupPayload>(use_tls, &host, port, &path) {
+            if let Ok(resp) = http_get_json::<RestMinerLookupPayload>(
+                use_tls,
+                &host,
+                port,
+                &path,
+                next_deadline(),
+                Some(stop),
+            ) {
                 if resp.found || !resp.active_workers.is_empty() || miner_account.is_none() {
                     miner_found = resp.found;
                     miner_account = Some(resp.account);
-                    miner_workers = resp.active_workers;
-                    estimated_pplns_share_pct = resp.estimated_pplns_share_pct;
+                    miner_workers = resp
+                        .active_workers
+                        .into_iter()
+                        .take(MAX_POOL_REST_WORKERS)
+                        .map(sanitize_worker_summary)
+                        .collect();
+                    estimated_pplns_share_pct =
+                        clamp_pool_pct(resp.estimated_pplns_share_pct, 100.0);
                     estimated_next_block_grains = resp.estimated_next_block_grains;
                 }
                 if resp.found {
@@ -772,39 +1061,111 @@ pub fn fetch_pool_rest_overview(
         }
     }
 
-    let blocks_path = format!("{base_prefix}/api/v1/blocks");
-    let mut recent_blocks: Vec<PoolBlockSummary> =
-        http_get_json(use_tls, &host, port, &blocks_path).unwrap_or_default();
-    recent_blocks.truncate(15);
+    let recent_blocks: Vec<PoolBlockSummary> =
+        if stop.load(Ordering::Relaxed) || Instant::now() >= overall_deadline {
+            Vec::new()
+        } else {
+            let blocks_path = format!("{base_prefix}/api/v1/blocks");
+            http_get_json::<Vec<PoolBlockSummary>>(
+                use_tls,
+                &host,
+                port,
+                &blocks_path,
+                next_deadline(),
+                Some(stop),
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .take(MAX_POOL_REST_BLOCKS)
+            .map(|mut b| {
+                b.status = sanitize_pool_display_str(&b.status, 20);
+                b.hash_hex = sanitize_pool_display_str(&b.hash_hex, 64);
+                b.effort_pct = clamp_pool_pct(b.effort_pct, 9_999.9);
+                b
+            })
+            .collect()
+        };
 
-    let payouts_path = format!("{base_prefix}/api/v1/payouts");
-    let raw_payouts: Vec<RestPayoutPayload> =
-        http_get_json(use_tls, &host, port, &payouts_path).unwrap_or_default();
-    let recent_payouts: Vec<PoolPayoutSummary> = raw_payouts
+    let recent_payouts: Vec<PoolPayoutSummary> =
+        if stop.load(Ordering::Relaxed) || Instant::now() >= overall_deadline {
+            Vec::new()
+        } else {
+            let payouts_path = format!("{base_prefix}/api/v1/payouts");
+            let raw_payouts: Vec<RestPayoutPayload> = http_get_json(
+                use_tls,
+                &host,
+                port,
+                &payouts_path,
+                next_deadline(),
+                Some(stop),
+            )
+            .unwrap_or_default();
+            raw_payouts
+                .into_iter()
+                .take(MAX_POOL_REST_PAYOUTS)
+                .map(|p| PoolPayoutSummary {
+                    id: p.id,
+                    txid_hex: sanitize_pool_display_str(&p.txid_hex, 68),
+                    total_grains: p.total_grains,
+                    fee_paid_grains: p.fee_paid_grains,
+                    recipient_count: if p.recipient_count > 0 {
+                        p.recipient_count
+                    } else {
+                        p.recipients.len()
+                    },
+                    timestamp: p.timestamp,
+                })
+                .collect()
+        };
+
+    let mut raw_hist = stats.hashrate_history;
+    raw_hist.sort_by_key(|pt| pt.timestamp);
+    let hashrate_history: Vec<PoolHashratePoint> = if raw_hist.len() > MAX_POOL_REST_HISTORY_POINTS
+    {
+        let len = raw_hist.len();
+        (0..MAX_POOL_REST_HISTORY_POINTS)
+            .map(|i| {
+                let idx = i * (len - 1) / (MAX_POOL_REST_HISTORY_POINTS - 1);
+                raw_hist[idx].clone()
+            })
+            .collect()
+    } else {
+        raw_hist
+    };
+
+    let active_worker_list = stats
+        .active_worker_list
         .into_iter()
-        .take(15)
-        .map(|p| PoolPayoutSummary {
-            id: p.id,
-            txid_hex: p.txid_hex,
-            total_grains: p.total_grains,
-            fee_paid_grains: p.fee_paid_grains,
-            recipient_count: if p.recipient_count > 0 {
-                p.recipient_count
-            } else {
-                p.recipients.len()
-            },
-            timestamp: p.timestamp,
+        .take(MAX_POOL_REST_WORKERS)
+        .map(sanitize_worker_summary)
+        .collect();
+    let client_agents = stats
+        .client_agents
+        .into_iter()
+        .take(MAX_POOL_REST_AGENTS)
+        .map(|mut a| {
+            a.agent = sanitize_pool_display_str(&a.agent, 32);
+            a
+        })
+        .collect();
+    let high_scores = stats
+        .high_scores
+        .into_iter()
+        .take(MAX_POOL_REST_HIGH_SCORES)
+        .map(|mut h| {
+            h.agent = sanitize_pool_display_str(&h.agent, 32);
+            h
         })
         .collect();
 
     Ok(PoolRestOverview {
-        pool_name: stats.pool_name,
-        network: stats.network,
+        pool_name: sanitize_pool_display_str(&stats.pool_name, 36),
+        network: sanitize_pool_display_str(&stats.network, 16),
         fee_bps: stats.fee_bps,
         coinbase_maturity: stats.coinbase_maturity,
         min_payout_grains: stats.min_payout_grains,
         height: stats.height,
-        network_target_bits: stats.network_target_bits,
+        network_target_bits: sanitize_pool_display_str(&stats.network_target_bits, 18),
         active_workers: stats.active_workers,
         unique_miners_connected: stats.unique_miners_connected,
         pool_hashrate_hps: stats.pool_hashrate_hps,
@@ -813,16 +1174,16 @@ pub fn fetch_pool_rest_overview(
         round_shares: stats.round_shares,
         pool_round_shares: stats.pool_round_shares,
         pool_round_work: stats.pool_round_work,
-        current_effort_pct: stats.current_effort_pct,
+        current_effort_pct: clamp_pool_pct(stats.current_effort_pct, 9_999.9),
         expected_block_eta_secs: stats.expected_block_eta_secs,
-        pool_network_share_pct: stats.pool_network_share_pct,
+        pool_network_share_pct: clamp_pool_pct(stats.pool_network_share_pct, 100.0),
         blocks_found: stats.blocks_found,
         blocks_confirmed: stats.blocks_confirmed,
         total_paid_grains: stats.total_paid_grains,
-        active_worker_list: stats.active_worker_list,
-        client_agents: stats.client_agents,
-        high_scores: stats.high_scores,
-        hashrate_history: stats.hashrate_history,
+        active_worker_list,
+        client_agents,
+        high_scores,
+        hashrate_history,
         miner_found,
         miner_account,
         miner_workers,
@@ -840,10 +1201,16 @@ pub fn validate_pool_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("pool URL cannot be empty".into());
     }
-    if trimmed.chars().any(char::is_whitespace) || !trimmed.is_ascii() {
+    if trimmed.chars().any(char::is_whitespace)
+        || !trimmed.is_ascii()
+        || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
         return Err(format!(
-            "invalid pool URL {trimmed:?}: whitespace and non-ASCII characters are not allowed"
+            "invalid pool URL {trimmed:?}: control, whitespace, and non-ASCII characters are not allowed"
         ));
+    }
+    if trimmed.contains('#') {
+        return Err(format!("pool URL {trimmed:?} must not include a #fragment"));
     }
     let uri: Uri = trimmed
         .parse()
@@ -857,23 +1224,7 @@ pub fn validate_pool_url(raw: &str) -> Result<String, String> {
             "unsupported pool URL scheme in {trimmed:?}: expected ws:// or wss://"
         ));
     }
-    let auth = uri
-        .authority()
-        .ok_or_else(|| format!("pool URL {trimmed:?} is missing a host"))?;
-    let host = auth.host().trim_matches(|c| c == '[' || c == ']');
-    if host.is_empty() {
-        return Err(format!("pool URL {trimmed:?} host cannot be empty"));
-    }
-    // Catch malformed ports like `wss://pool.example:abc/ws` if `Authority` left a `:suffix` unparsed.
-    if let Some(after_host) = auth.as_str().rsplit_once(']').map(|(_, tail)| tail) {
-        if let Some(port_s) = after_host.strip_prefix(':') {
-            port_s
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in pool URL {trimmed:?}"))?;
-        } else if !after_host.is_empty() {
-            return Err(format!("malformed IPv6 authority in pool URL {trimmed:?}"));
-        }
-    }
+    let _ = derive_pool_http_endpoint(trimmed)?;
     Ok(trimmed.to_string())
 }
 
@@ -1460,7 +1811,7 @@ pub fn run_pool_miner_with_telemetry(
                                 );
                                 telemetry.update(|s| {
                                     s.connected = true;
-                                    s.pool_name = pool_name;
+                                    s.pool_name = sanitize_pool_display_str(&pool_name, 36);
                                     s.network = network;
                                     s.fee_bps = fee_bps;
                                     s.maturity = maturity;
@@ -1574,9 +1925,11 @@ pub fn run_pool_miner_with_telemetry(
                                     }
                                     if let Some(p) = pending_grains {
                                         s.pending_grains = p;
+                                        s.has_pending_grains = true;
                                     }
                                     if let Some(pd) = paid_grains {
                                         s.paid_grains = pd;
+                                        s.has_paid_grains = true;
                                     }
                                     match accepted_shares {
                                         Some(acc) => s.accepted_shares = acc,
@@ -1596,7 +1949,9 @@ pub fn run_pool_miner_with_telemetry(
                                         s.blocks_found = s.blocks_found.saturating_add(1);
                                     }
                                     if !accepted {
-                                        s.last_error = reason;
+                                        s.last_error = reason
+                                            .as_deref()
+                                            .map(|r| sanitize_pool_display_str(r, 160));
                                     }
                                 });
                             }
@@ -1618,13 +1973,18 @@ pub fn run_pool_miner_with_telemetry(
                                     }
                                     if let Some(p) = pending_grains {
                                         s.pending_grains = p;
+                                        s.has_pending_grains = true;
                                     }
                                 });
                             }
                             Ok(PoolServerMsg::Error { code, message }) => {
                                 eprintln!("[pool-miner] server error ({code}): {message}");
-                                telemetry
-                                    .update(|s| s.last_error = Some(format!("{code}: {message}")));
+                                telemetry.update(|s| {
+                                    s.last_error = Some(sanitize_pool_display_str(
+                                        &format!("{code}: {message}"),
+                                        160,
+                                    ));
+                                });
                             }
                             Err(e) => {
                                 eprintln!("[pool-miner] malformed pool frame: {e}");
@@ -2648,5 +3008,127 @@ mod tests {
             !leaked_submit.load(Ordering::SeqCst),
             "client must not submit shares for a Job received before Welcome"
         );
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_overflow_and_missing_terminator() {
+        let overflow_err = decode_chunked_body(b"fffffffffffffffe\r\nabc").unwrap_err();
+        assert!(overflow_err.contains("overflow"), "got: {overflow_err}");
+
+        let unterm_err = decode_chunked_body(b"5\r\nhello\r\n").unwrap_err();
+        assert!(unterm_err.contains("terminating"), "got: {unterm_err}");
+
+        let ok = decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n").unwrap();
+        assert_eq!(ok, b"hello");
+    }
+
+    #[test]
+    fn derive_pool_http_endpoint_rejects_injection_and_handles_uppercase_and_fragment() {
+        assert!(derive_pool_http_endpoint("wss://pool.example/ws HTTP/1.1\r\nX: y").is_err());
+        assert!(derive_pool_http_endpoint("wss://user:pass@pool.example/ws").is_err());
+        assert_eq!(
+            derive_pool_http_endpoint("WSS://Pool.Example.com/WS#frag").unwrap(),
+            (true, "Pool.Example.com".into(), 443, String::new())
+        );
+    }
+
+    #[test]
+    fn read_http_response_returns_immediately_on_keepalive_content_length_and_chunked() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+
+        let srv = thread::spawn(move || {
+            for i in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let resp = if i == 0 {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\n{\"a\":1}".to_vec()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n7\r\n{\"b\":2}\r\n0\r\n\r\n".to_vec()
+                };
+                s.write_all(&resp).unwrap();
+                s.flush().unwrap();
+                let _ = hold_rx.recv_timeout(Duration::from_secs(2));
+            }
+        });
+
+        for expected in [b"{\"a\":1}".as_slice(), b"{\"b\":2}".as_slice()] {
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(POOL_HTTP_SLICE_TIMEOUT)).unwrap();
+            let started = Instant::now();
+            let (status, body) =
+                read_http_response(&mut tcp, started + Duration::from_secs(3), None).unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body, expected);
+            assert!(started.elapsed() < Duration::from_millis(1200));
+            let _ = hold_tx.send(());
+        }
+        let _ = hold_tx.send(());
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_pool_rest_overview_checks_network_caps_history_and_clamps_floats() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let huge_hist: Vec<serde_json::Value> = (0..600)
+            .map(|i| {
+                serde_json::json!({
+                    "timestamp": 1_796_700_000u64 + (600 - i) as u64,
+                    "hashrate_hps": 1000 + i,
+                    "active_workers": 1
+                })
+            })
+            .collect();
+
+        let srv = thread::spawn(move || {
+            for idx in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let body = if idx == 0 {
+                    // Mismatched testnet response for a Mainnet caller.
+                    serde_json::json!({ "pool_name": "Wrong\nNet", "network": "testnet" })
+                        .to_string()
+                } else if idx == 1 {
+                    serde_json::json!({
+                        "pool_name": "Big\r\nPool\u{202E}",
+                        "network": "mainnet",
+                        "current_effort_pct": 1e300_f64,
+                        "pool_network_share_pct": -45.0,
+                        "hashrate_history": huge_hist
+                    })
+                    .to_string()
+                } else {
+                    "[]".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let err = fetch_pool_rest_overview(&url, None, Network::Mainnet).unwrap_err();
+        assert!(err.contains("network mismatch"), "got: {err}");
+
+        let ok = fetch_pool_rest_overview(&url, None, Network::Mainnet).unwrap();
+        assert_eq!(ok.pool_name, "BigPool");
+        assert_eq!(ok.hashrate_history.len(), MAX_POOL_REST_HISTORY_POINTS);
+        assert_eq!(
+            ok.hashrate_history.first().unwrap().timestamp,
+            1_796_700_001
+        );
+        assert_eq!(ok.hashrate_history.last().unwrap().timestamp, 1_796_700_600);
+        assert!((ok.current_effort_pct - 9_999.9).abs() < 1e-6);
+        assert!((ok.pool_network_share_pct - 0.0).abs() < 1e-6);
+
+        srv.join().unwrap();
     }
 }

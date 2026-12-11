@@ -2235,6 +2235,57 @@ impl NodeContext {
         Ok(())
     }
 
+    /// Queue an asynchronous outbound dial to a saved / gossiped peer-book address without
+    /// promoting it into `explicit_peers` / `explicit_peer_ips` or setting `is_seed = true`.
+    /// Preserves `/16` IPv4 and `/32` IPv6 anti-eclipse subnet diversity and resolves DNS
+    /// off the caller thread. Returns `Ok(true)` if a background dial was queued, `Ok(false)`
+    /// if skipped due to existing connection, in-flight dial, slot cap, or subnet diversity.
+    pub fn dial_saved_peer(self: &Arc<Self>, peer: &str) -> Result<bool, String> {
+        let addr = peer.trim().to_string();
+        if addr.is_empty() || addr.len() > MAX_ADVERTISED_ADDR_LEN {
+            return Err("invalid peer address".into());
+        }
+        let parsed_sock = addr.parse::<SocketAddr>().ok();
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.is_self_target(&addr, parsed_sock) {
+                return Err("cannot connect to self".into());
+            }
+            if let Some(sock) = parsed_sock {
+                if st.is_banned(sock.ip()) {
+                    return Err(format!("peer IP {} is currently banned", sock.ip()));
+                }
+                if st.is_already_connected(&addr, Some(sock)) {
+                    return Ok(false);
+                }
+                if !st.can_add_outbound(None, sock.ip()) {
+                    return Ok(false);
+                }
+                if let Some(target_sub) = peer_subnet_key(sock.ip()) {
+                    let inflight_clash = st.connecting_addrs.iter().any(|c| {
+                        c.parse::<SocketAddr>()
+                            .ok()
+                            .and_then(|sa| peer_subnet_key(sa.ip()))
+                            == Some(target_sub)
+                    });
+                    if inflight_clash {
+                        return Ok(false);
+                    }
+                }
+            } else if st.outbound_count() >= MAX_OUTBOUND || st.is_already_connected(&addr, None) {
+                return Ok(false);
+            }
+            if st.connecting_addrs.contains(&addr)
+                || st.connecting_addrs.len() >= MAX_CONNECTING_ADDRS
+            {
+                return Ok(false);
+            }
+            st.add_known_addr(addr.clone(), false);
+        }
+        self.spawn_outbound_connect(addr);
+        Ok(true)
+    }
+
     /// Add a misbehavior penalty to an IP. Returns `true` if the IP is now banned.
     pub fn record_misbehavior(&self, ip: IpAddr, delta: u32, reason: &str) -> bool {
         let ip = canonical_ip(ip);
@@ -7800,5 +7851,39 @@ mod tests {
 
         ctx.shutdown();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn dial_saved_peer_preserves_subnet_diversity_and_does_not_promote_explicit() {
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+
+        assert!(ctx.dial_saved_peer(&peer_addr).unwrap());
+        {
+            let mut st = ctx.state.lock().unwrap();
+            assert!(
+                st.explicit_peers.is_empty() && st.explicit_peer_ips.is_empty(),
+                "dial_saved_peer must not add explicit_peers or explicit_peer_ips"
+            );
+            assert!(
+                !st.known_addrs
+                    .get(&peer_addr)
+                    .map(|k| k.is_seed)
+                    .unwrap_or(true),
+                "dial_saved_peer must not mark saved peer as is_seed"
+            );
+            st.connecting_addrs.insert("198.51.100.1:19444".to_string());
+        }
+
+        assert!(
+            !ctx.dial_saved_peer("198.51.200.2:19444").unwrap(),
+            "second peer in same /16 subnet must be skipped while first is in flight"
+        );
+
+        drop(listener);
+        ctx.shutdown();
     }
 }
