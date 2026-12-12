@@ -425,6 +425,20 @@ fn ip_ban_key(ip: IpAddr) -> IpBanKey {
     }
 }
 
+/// Parse either a plain IP address (IPv4/IPv6) or a formatted IPv6 `/64` ban key from [`BanInfo::ip`].
+fn parse_ban_key(entry: &str) -> Option<IpBanKey> {
+    let s = entry.trim();
+    if let Some(prefix_str) = s.strip_suffix("/64") {
+        let v6: Ipv6Addr = prefix_str.parse().ok()?;
+        let b = v6.octets();
+        return Some(IpBanKey::V6Prefix64([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]));
+    }
+    let ip: IpAddr = s.parse().ok()?;
+    Some(ip_ban_key(ip))
+}
+
 fn canonical_sock_addr(sa: SocketAddr) -> SocketAddr {
     SocketAddr::new(canonical_ip(sa.ip()), sa.port())
 }
@@ -950,16 +964,19 @@ impl PeerSession {
         Self::allow_in_window(&mut self.get_block_window, MAX_GET_BLOCK_PER_WINDOW)
     }
 
-    fn consume_get_block_bytes(&mut self, hash: &Hash32, bytes: usize) -> bool {
+    fn remaining_send_capacity_bytes(&self) -> usize {
+        MAX_PEER_QUEUED_BYTES.saturating_sub(self.queued_bytes.load(Ordering::Acquire))
+    }
+
+    fn remaining_get_block_budget(&mut self) -> usize {
         let now = Instant::now();
         if now.duration_since(self.get_block_bytes_window.0) >= RATE_LIMIT_WINDOW {
             self.get_block_bytes_window = (now, 0);
         }
-        let next = self.get_block_bytes_window.1.saturating_add(bytes);
-        if next > MAX_GET_BLOCK_BYTES_PER_WINDOW {
-            return false;
-        }
-        self.get_block_bytes_window.1 = next;
+        MAX_GET_BLOCK_BYTES_PER_WINDOW.saturating_sub(self.get_block_bytes_window.1)
+    }
+
+    fn record_recent_served_block(&mut self, hash: &Hash32, now: Instant) {
         if self.recent_served_blocks.len() >= MAX_RECENT_SERVED_BLOCK_HASHES
             && !self.recent_served_blocks.contains_key(hash)
         {
@@ -977,6 +994,22 @@ impl PeerSession {
             }
         }
         self.recent_served_blocks.insert(*hash, now);
+    }
+
+    fn consume_get_block_bytes(&mut self, hash: &Hash32, bytes: usize) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.get_block_bytes_window.0) >= RATE_LIMIT_WINDOW {
+            self.get_block_bytes_window = (now, 0);
+        }
+        let next = self.get_block_bytes_window.1.saturating_add(bytes);
+        if next > MAX_GET_BLOCK_BYTES_PER_WINDOW {
+            // Throttle repeat requests for the same over-budget hash for the remainder of the
+            // window so a peer cannot force repeated DB reads for a block it cannot afford.
+            self.record_recent_served_block(hash, now);
+            return false;
+        }
+        self.get_block_bytes_window.1 = next;
+        self.record_recent_served_block(hash, now);
         true
     }
 
@@ -2567,6 +2600,17 @@ impl NodeContext {
         st.banned_ips.remove(&key).is_some()
     }
 
+    /// Unban an entry by its [`BanInfo::ip`] string (supports plain IPv4/IPv6 addresses as well
+    /// as IPv6 `/64` subnet ban keys such as `"2001:db8:1:2::/64"`).
+    pub fn unban_key(&self, entry: &str) -> bool {
+        let Some(key) = parse_ban_key(entry) else {
+            return false;
+        };
+        let mut st = self.state.lock().unwrap();
+        st.ip_scores.remove(&key);
+        st.banned_ips.remove(&key).is_some()
+    }
+
     pub fn set_ban_duration(&self, duration: Duration) {
         self.state.lock().unwrap().ban_duration = duration;
     }
@@ -4063,6 +4107,18 @@ fn handle_frame(
                 ctx.record_misbehavior(remote_ip, SCORE_MALFORMED_PAYLOAD, "malformed HELLO");
                 return;
             };
+            // Reject duplicate HELLO frames BEFORE acquiring the global chain lock / redb read
+            // so a connected peer cannot spam HELLO to contend on `ctx.chain`.
+            let already_hello = {
+                let st = ctx.state.lock().unwrap();
+                st.sessions
+                    .get(&session_id)
+                    .map(|s| s.hello_received)
+                    .unwrap_or(true)
+            };
+            if already_hello {
+                return;
+            }
             // Verify whether `peer_tip` matches a known non-genesis PoW-validated header in our
             // chain at the exact advertised `peer_height` (never trust arbitrary `u64::MAX` claims).
             let (my_height, verified_hello_height) = {
@@ -4468,33 +4524,55 @@ fn handle_frame(
             let hash: Hash32 = payload.try_into().unwrap();
             // Check per-peer request rate limit, rolling byte budget, duplicate hash throttle,
             // and send-queue backpressure BEFORE acquiring the global chain lock.
-            let allowed = {
+            let max_serve_bytes = {
                 let mut st = ctx.state.lock().unwrap();
-                st.sessions
-                    .get_mut(&session_id)
-                    .map(|sess| sess.allow_get_block_request(&hash))
-                    .unwrap_or(false)
-            };
-            if !allowed {
-                return;
-            }
-            // Zero-decode raw lookup directly from BLOCKS_TABLE under brief chain lock.
-            let maybe_raw = {
-                let chain = ctx.chain.lock().unwrap();
-                chain.get_block_raw(&hash)
-            };
-            if let Some(raw) = maybe_raw {
-                let raw_len = raw.len();
-                let mut st = ctx.state.lock().unwrap();
-                if let Some(sess) = st.sessions.get_mut(&session_id) {
-                    if !sess.consume_get_block_bytes(&hash, raw_len)
-                        || !sess.has_send_capacity_for(raw_len)
-                    {
-                        return;
+                st.sessions.get_mut(&session_id).and_then(|sess| {
+                    if !sess.allow_get_block_request(&hash) {
+                        return None;
                     }
-                    sess.last_sync_served = Some(Instant::now());
-                    let _ = sess.send(MSG_BLOCK, raw);
+                    Some(
+                        sess.remaining_get_block_budget()
+                            .min(sess.remaining_send_capacity_bytes()),
+                    )
+                })
+            };
+            let Some(max_serve_bytes) = max_serve_bytes else {
+                return;
+            };
+            // Zero-decode raw lookup directly from BLOCKS_TABLE under brief chain lock; skips
+            // copying into a Vec if the stored block exceeds the session's current byte budget
+            // or send-queue headroom.
+            let lookup = {
+                let chain = ctx.chain.lock().unwrap();
+                chain.get_block_raw_within(&hash, max_serve_bytes)
+            };
+            match lookup {
+                Some(Ok(raw)) => {
+                    let raw_len = raw.len();
+                    let mut st = ctx.state.lock().unwrap();
+                    if let Some(sess) = st.sessions.get_mut(&session_id) {
+                        // Check send-queue capacity BEFORE consuming the rolling byte budget so a
+                        // response dropped for transient backpressure isn't charged or throttled.
+                        if !sess.has_send_capacity_for(raw_len)
+                            || !sess.consume_get_block_bytes(&hash, raw_len)
+                        {
+                            return;
+                        }
+                        sess.last_sync_served = Some(Instant::now());
+                        let _ = sess.send(MSG_BLOCK, raw);
+                    }
                 }
+                Some(Err(actual_len)) => {
+                    let mut st = ctx.state.lock().unwrap();
+                    if let Some(sess) = st.sessions.get_mut(&session_id) {
+                        // If the block didn't fit in the rolling byte budget (not merely transient
+                        // send-queue backpressure), throttle repeat requests for this hash.
+                        if actual_len > sess.remaining_get_block_budget() {
+                            sess.record_recent_served_block(&hash, Instant::now());
+                        }
+                    }
+                }
+                None => {}
             }
         }
 
@@ -8727,6 +8805,19 @@ mod tests {
         assert!(sess.allow_get_block_request(&h_over));
         assert!(sess.consume_get_block_bytes(&h_over, 1024 * 1024));
 
+        // 3b. Partial remaining budget + over-budget block throttles repeat requests for that hash.
+        sess.get_block_bytes_window.1 = MAX_GET_BLOCK_BYTES_PER_WINDOW - 512;
+        let h_too_big = [0xCC; 32];
+        assert!(sess.allow_get_block_request(&h_too_big));
+        assert!(
+            !sess.consume_get_block_bytes(&h_too_big, 4096),
+            "block exceeding remaining byte budget must be rejected"
+        );
+        assert!(
+            !sess.allow_get_block_request(&h_too_big),
+            "rejected over-budget hash must be throttled for the remainder of the window"
+        );
+
         // 4. Unsolicited MSG_BLOCK per-session rate limit caps at MAX_UNSOLICITED_BLOCKS_PER_WINDOW.
         for _ in 0..MAX_UNSOLICITED_BLOCKS_PER_WINDOW {
             assert!(sess.allow_unsolicited_block());
@@ -8734,5 +8825,40 @@ mod tests {
         assert!(!sess.allow_unsolicited_block());
         sess.unsolicited_block_window.0 = Instant::now() - RATE_LIMIT_WINDOW;
         assert!(sess.allow_unsolicited_block());
+    }
+
+    #[test]
+    fn sec07_unban_key_handles_ipv6_prefix64_ipv4_and_loopback() {
+        let chain = ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet));
+        let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
+
+        let v6_a: IpAddr = "2001:db8:1:2::11".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:1:2::99".parse().unwrap();
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let lo6: IpAddr = "::1".parse().unwrap();
+
+        assert!(ctx.record_misbehavior(v6_a, BAN_THRESHOLD, "v6 ban"));
+        assert!(ctx.record_misbehavior(v4, BAN_THRESHOLD, "v4 ban"));
+        assert!(ctx.record_misbehavior(lo6, BAN_THRESHOLD, "loopback ban"));
+        assert!(ctx.is_banned(v6_b));
+
+        let bans = ctx.ban_list();
+        assert_eq!(bans.len(), 3);
+        let v6_entry = bans
+            .iter()
+            .find(|b| b.ip.ends_with("/64"))
+            .expect("expected formatted IPv6 /64 ban entry");
+        assert_eq!(v6_entry.ip, "2001:db8:1:2::/64");
+
+        // Unbanning every entry using its exact BanInfo::ip string must succeed (as the GUI does).
+        for b in &bans {
+            assert!(ctx.unban_key(&b.ip), "unban_key failed for {}", b.ip);
+        }
+        assert!(!ctx.is_banned(v6_a));
+        assert!(!ctx.is_banned(v6_b));
+        assert!(!ctx.is_banned(v4));
+        assert!(!ctx.is_banned(lo6));
+        assert!(ctx.ban_list().is_empty());
+        assert!(!ctx.unban_key("not-an-ip"));
     }
 }

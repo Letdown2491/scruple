@@ -18,8 +18,12 @@ use crate::crypto::{
     parse_address_with_network, Hash32,
 };
 use crate::p2p::{NodeContext, MAX_TX_BUMP_LEN};
-use crate::params::{BLOCK_REWARD, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE};
-use crate::pow::{random_start_nonce, work_from_bits, RandomXMiner, RandomXMode, U256};
+use crate::params::{
+    NetworkParams, BLOCK_REWARD, BLOCK_VERSION, DUST_FLOOR, MAX_BLOCK_SIZE, MAX_TX_SIZE,
+};
+use crate::pow::{
+    bits_to_target, random_start_nonce, work_from_bits, RandomXMiner, RandomXMode, U256,
+};
 use crate::types::{Block, OutPoint, Output, Transaction, TxBump, Utxo};
 
 pub const RPC_COOKIE_FILENAME: &str = ".cookie";
@@ -2379,6 +2383,25 @@ fn verify_block_template(
     let block = Block::from_bytes(&block_raw)
         .map_err(|e| format!("failed to decode template block: {e}"))?;
 
+    if block.header.version != BLOCK_VERSION {
+        return Err(format!(
+            "template header version {} does not match BLOCK_VERSION ({BLOCK_VERSION})",
+            block.header.version
+        ));
+    }
+    let target = bits_to_target(block.header.target_bits)
+        .map_err(|e| format!("template has invalid target_bits: {e}"))?;
+    if let Some(net) = expected_net {
+        let max_target = bits_to_target(NetworkParams::for_network(net).max_target_bits)
+            .expect("valid max_target_bits");
+        if target > max_target {
+            return Err(format!(
+                "template target_bits 0x{:08x} exceeds network max_target_bits",
+                block.header.target_bits
+            ));
+        }
+    }
+
     if block.header.prev_hash != prev_hash {
         return Err(format!(
             "template prev_hash mismatch: JSON {} != header {}",
@@ -4100,6 +4123,21 @@ mod tests {
         // (d) Mismatched prev_hash between JSON and block header.
         let wrong_prev_hex = hex::encode([0xabu8; 32]);
         let tpl_bad_prev = build_template_json(&base_block, seed, height, &wrong_prev_hex);
+
+        // (e) Unsupported header version and invalid target_bits fail fast before RandomX init.
+        let mut bad_ver_block = base_block.clone();
+        bad_ver_block.header.version = BLOCK_VERSION.wrapping_add(1);
+        let tpl_bad_ver = build_template_json(&bad_ver_block, seed, height, &valid_prev_hex);
+        assert!(verify_block_template(&tpl_bad_ver, &miner_addr)
+            .unwrap_err()
+            .contains("header version"));
+
+        let mut bad_bits_block = base_block.clone();
+        bad_bits_block.header.target_bits = 0;
+        let tpl_bad_bits = build_template_json(&bad_bits_block, seed, height, &valid_prev_hex);
+        assert!(verify_block_template(&tpl_bad_bits, &miner_addr)
+            .unwrap_err()
+            .contains("invalid target_bits"));
 
         let cases = [
             ("swapped_coinbase", tpl_swapped, "payout address mismatch"),

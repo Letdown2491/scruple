@@ -4977,6 +4977,12 @@ impl PartialTx {
 
     /// Validate all structural, canonical-ordering, value, descriptor, and size invariants.
     pub fn validate(&self) -> Result<(), WalletError> {
+        self.validate_and_measure().map(|_| ())
+    }
+
+    /// Validate all invariants and return the exact serialized byte size of the finalized
+    /// transaction (shared by [`Self::validate`] and [`Self::estimated_final_tx_bytes`]).
+    fn validate_and_measure(&self) -> Result<usize, WalletError> {
         if self.spent_inputs.is_empty() || self.spent_inputs.len() > MAX_TX_IO {
             return Err(WalletError::Msg(format!(
                 "input count {} out of range 1..={MAX_TX_IO}",
@@ -5109,40 +5115,13 @@ impl PartialTx {
                 "transaction size {exact_size} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
             )));
         }
-        Ok(())
+        Ok(exact_size)
     }
 
     /// Compute the exact serialized byte size of the finalized transaction represented by this
     /// `PartialTx` (exact because SQIsign Level 1 public keys and signatures are fixed-length).
     pub fn estimated_final_tx_bytes(&self) -> Result<usize, WalletError> {
-        self.validate()?;
-        let mut desc_map: BTreeMap<Hash32, &MultisigDescriptor> = BTreeMap::new();
-        for desc in &self.multisig_descriptors {
-            desc_map.insert(desc.addr_hash()?, desc);
-        }
-        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
-        for inp in &self.spent_inputs {
-            required_addrs.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
-        }
-        let mut auth_bytes: usize = 0;
-        for &(ver, hash) in &required_addrs {
-            if ver == ADDR_VERSION_SQISIGN_L1 {
-                auth_bytes = auth_bytes.saturating_add(MIN_TX_AUTH_BYTES);
-            } else {
-                let desc = desc_map.get(&hash).ok_or_else(|| {
-                    WalletError::Msg(format!(
-                        "missing multisig descriptor for {}",
-                        format_address(ver, &hash)
-                    ))
-                })?;
-                auth_bytes = auth_bytes.saturating_add(desc.auth_encoded_len());
-            }
-        }
-        let unsigned = self.unsigned_tx();
-        let mut enc = Encoder::with_capacity(256);
-        unsigned.encode_body(&mut enc);
-        enc.write_varint(required_addrs.len() as u64);
-        Ok(enc.as_slice().len().saturating_add(auth_bytes))
+        self.validate_and_measure()
     }
 
     /// Retain only decodable signature entries whose `(addr_hash, pubkey)` belongs to an expected

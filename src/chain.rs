@@ -260,26 +260,6 @@ pub fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn u256_saturating_sub(a: U256, b: U256) -> U256 {
-    if a <= b {
-        return U256::ZERO;
-    }
-    let mut out = [0u64; 4];
-    let mut borrow = 0u128;
-    for (i, slot) in out.iter_mut().enumerate() {
-        let lhs = a.0[i] as u128;
-        let rhs = b.0[i] as u128 + borrow;
-        if lhs >= rhs {
-            *slot = (lhs - rhs) as u64;
-            borrow = 0;
-        } else {
-            *slot = ((1u128 << 64) + lhs - rhs) as u64;
-            borrow = 1;
-        }
-    }
-    U256(out)
-}
-
 /// Cryptographic commitment to the network genesis seed and genesis timestamp.
 pub fn genesis_commitment(params: &NetworkParams) -> Hash32 {
     let mut data = Vec::with_capacity(params.genesis_seed.len() + 8);
@@ -940,6 +920,23 @@ impl ChainState {
             return None;
         }
         self.store.get_block_raw(hash).ok().flatten()
+    }
+
+    /// Budget-checked raw lookup in `BLOCKS_TABLE` that avoids allocating/copying when the stored
+    /// block exceeds `max_bytes`. Returns `None` if absent/unvalidated, `Some(Ok(bytes))` if it
+    /// fits within `max_bytes`, or `Some(Err(actual_len))` if larger than `max_bytes`.
+    pub fn get_block_raw_within(
+        &self,
+        hash: &Hash32,
+        max_bytes: usize,
+    ) -> Option<Result<Vec<u8>, usize>> {
+        if !self.has_block(hash) {
+            return None;
+        }
+        self.store
+            .get_block_raw_within(hash, max_bytes)
+            .ok()
+            .flatten()
     }
 
     /// Number of raw block bodies currently stored in `BLOCKS_TABLE`.
@@ -3470,8 +3467,8 @@ impl ChainState {
                         .and_then(|ah| self.store.get_header_entry(&ah).ok().flatten())
                         .map(|e| e.cum_work)
                         .unwrap_or(self.tip_entry.cum_work);
-                    let active_work_since_fork = u256_saturating_sub(active_cmp_work, fork_work);
-                    let side_work_since_fork = u256_saturating_sub(cum_work, fork_work);
+                    let active_work_since_fork = active_cmp_work.saturating_sub(fork_work);
+                    let side_work_since_fork = cum_work.saturating_sub(fork_work);
                     let competitive_work = side_work_since_fork
                         .saturating_add(side_work_since_fork)
                         >= active_work_since_fork;

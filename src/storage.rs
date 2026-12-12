@@ -381,6 +381,26 @@ impl ChainStore {
         Ok(tbl.get(hash)?.map(|guard| guard.value().to_vec()))
     }
 
+    /// Direct raw-bytes lookup in `BLOCKS_TABLE` that checks the stored byte length BEFORE
+    /// copying into a `Vec<u8>`. Returns `Ok(None)` if absent, `Ok(Some(Ok(bytes)))` if the
+    /// block fits within `max_bytes`, or `Ok(Some(Err(actual_len)))` if it exceeds `max_bytes`.
+    pub fn get_block_raw_within(
+        &self,
+        hash: &Hash32,
+        max_bytes: usize,
+    ) -> Result<Option<Result<Vec<u8>, usize>>, StorageError> {
+        let r = self.db.begin_read()?;
+        let tbl = r.open_table(BLOCKS_TABLE)?;
+        Ok(tbl.get(hash)?.map(|guard| {
+            let slice = guard.value();
+            if slice.len() > max_bytes {
+                Err(slice.len())
+            } else {
+                Ok(slice.to_vec())
+            }
+        }))
+    }
+
     /// Number of block bodies currently persisted in `BLOCKS_TABLE`.
     pub fn stored_block_count(&self) -> Result<usize, StorageError> {
         let r = self.db.begin_read()?;

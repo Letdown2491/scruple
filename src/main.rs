@@ -521,6 +521,12 @@ enum MultisigAction {
         /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
         #[arg(long, alias = "rpc-cookie")]
         cookie: Option<String>,
+        /// Optional wallet file to also recognize rotated vault change addresses from saved vaults when broadcasting
+        #[arg(long)]
+        wallet: Option<PathBuf>,
+        /// Wallet passphrase (only used if --wallet points to an encrypted wallet)
+        #[arg(long)]
+        passphrase: Option<String>,
         /// Confirm broadcasting non-interactively after printing the full inspection summary
         #[arg(long, default_value_t = false)]
         yes: bool,
@@ -1971,6 +1977,8 @@ fn run() -> Result<(), String> {
                 rpc,
                 data_dir,
                 cookie,
+                wallet,
+                passphrase,
                 yes,
             } => {
                 let partial = PartialTx::load(&input).map_err(|e| e.to_string())?;
@@ -1978,9 +1986,16 @@ fn run() -> Result<(), String> {
                 let raw = tx.to_bytes();
                 let tx_hex = hex::encode(&raw);
                 if broadcast {
+                    let extra_vaults = match wallet {
+                        Some(wp) => {
+                            let (w, _, _) = load_existing_wallet(&wp, passphrase)?;
+                            Some(w.all_saved_vault_addr_hashes())
+                        }
+                        None => None,
+                    };
                     let display_network = network.unwrap_or(Network::Mainnet);
                     let summary = partial
-                        .format_inspection_summary(display_network, None)
+                        .format_inspection_summary(display_network, extra_vaults.as_ref())
                         .map_err(|e| e.to_string())?;
                     println!("{summary}");
                     confirm_multisig_action("broadcast this finalized multisig transaction", yes)?;
@@ -4001,14 +4016,23 @@ mod tests {
             "--in",
             "partial.json",
             "--broadcast",
+            "--wallet",
+            "vault.json",
             "--yes",
         ])
         .unwrap();
         match cli_fin_yes.command {
             Commands::Multisig {
-                action: MultisigAction::Finalize { broadcast, yes, .. },
+                action:
+                    MultisigAction::Finalize {
+                        broadcast,
+                        wallet,
+                        yes,
+                        ..
+                    },
             } => {
                 assert!(broadcast);
+                assert_eq!(wallet, Some(PathBuf::from("vault.json")));
                 assert!(yes);
             }
             _ => panic!("expected Multisig Finalize"),

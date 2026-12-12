@@ -591,12 +591,23 @@ fn sec10_get_block_raw_and_live_msg_get_block_duplicate_throttling() {
     let b1_hash = b1.header.block_hash();
     let expected_raw = b1.to_bytes();
 
-    // `get_block_raw` returns exact serialized bytes (and None for unknown hash).
+    // `get_block_raw` and `get_block_raw_within` return exact serialized bytes (and reject over-budget without copying).
     assert_eq!(
         chain.get_block_raw(&b1_hash).as_deref(),
         Some(expected_raw.as_slice())
     );
+    assert_eq!(
+        chain.get_block_raw_within(&b1_hash, expected_raw.len()),
+        Some(Ok(expected_raw.clone()))
+    );
+    assert_eq!(
+        chain.get_block_raw_within(&b1_hash, expected_raw.len().saturating_sub(1)),
+        Some(Err(expected_raw.len()))
+    );
     assert!(chain.get_block_raw(&[0xff; 32]).is_none());
+    assert!(chain
+        .get_block_raw_within(&[0xff; 32], usize::MAX)
+        .is_none());
 
     let gen = chain.genesis_hash();
     let ctx = NodeContext::new(chain, "127.0.0.1:0".into(), vec![]);
