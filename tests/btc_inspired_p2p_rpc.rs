@@ -846,17 +846,18 @@ fn btc_p2p_get_peers_get_headers_rate_limits_and_per_session_gossip_cap() {
     let mut s = connect_and_handshake(addr, magic, 0, gen, "");
 
     // 1. Per-session MSG_PEERS gossip cap (MAX_PEERS_RECV_PER_SESSION = 128):
-    //    Send 3 batches of 64 unique valid public peers (192 total) on one session.
+    //    Send 3 batches of 64 unique valid public peers (192 total) across distinct `/16`
+    //    subnets (staying within SEC-20's per-`/16` bucket cap) on one session.
     for batch in 0..3u8 {
         let peers: Vec<String> = (0..MAX_PEERS_PER_MSG)
-            .map(|i| format!("198.51.{}.{}:28333", batch + 1, i + 1))
+            .map(|i| format!("198.{}.{}.1:28333", 50 + i, batch + 1))
             .collect();
         write_frame_with_magic(&mut s, magic, MSG_PEERS, &encode_peers(&peers)).unwrap();
     }
     let _ = ping_fence(&mut s, magic, 601);
 
     let known = ctx.peer_list();
-    let learned_from_gossip = known.iter().filter(|a| a.starts_with("198.51.")).count();
+    let learned_from_gossip = known.iter().filter(|a| a.starts_with("198.")).count();
     assert_eq!(
         learned_from_gossip,
         MAX_PEERS_PER_MSG * 2,

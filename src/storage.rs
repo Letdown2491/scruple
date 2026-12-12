@@ -184,6 +184,18 @@ pub struct ChainStore {
 }
 
 impl ChainStore {
+    /// Test-only helper to delete a block body from `BLOCKS_TABLE` (simulating DB corruption
+    /// while leaving headers/undo intact) for `SEC-16` / `SEC-29` fail-closed tests.
+    #[cfg(test)]
+    pub(crate) fn test_delete_block_body(&self, hash: &Hash32) {
+        let w = self.db.begin_write().unwrap();
+        {
+            let mut blk_tbl = w.open_table(BLOCKS_TABLE).unwrap();
+            blk_tbl.remove(hash).unwrap();
+        }
+        w.commit().unwrap();
+    }
+
     /// Open or create a persistent `redb` database file on disk.
     pub fn open_file(path: &Path) -> Result<Self, StorageError> {
         let db = Database::create(path)?;
@@ -314,7 +326,32 @@ impl ChainStore {
             let mut active_tbl = w.open_table(ACTIVE_HEIGHT_TABLE)?;
             let mut best_hdr_tbl = w.open_table(BEST_HEADER_HEIGHT_TABLE)?;
             let mut blk_tbl = w.open_table(BLOCKS_TABLE)?;
+            let utxo_tbl = w.open_table(UTXOS_TABLE)?;
+            let addr_tbl = w.open_table(ADDR_UTXOS_TABLE)?;
             let mut undo_tbl = w.open_table(UNDO_TABLE)?;
+            let tx_tbl = w.open_table(TX_INDEX_TABLE)?;
+            let invalid_tbl = w.open_table(INVALID_HEADERS_TABLE)?;
+            let seen_tbl = w.open_table(SEEN_ADDRS_TABLE)?;
+
+            // Fail closed on partial/logical DB corruption: if `META_GENESIS_HASH` is absent,
+            // every table must be empty before seeding a fresh genesis database.
+            if !meta_tbl.is_empty()?
+                || !hdr_tbl.is_empty()?
+                || !active_tbl.is_empty()?
+                || !best_hdr_tbl.is_empty()?
+                || !blk_tbl.is_empty()?
+                || !utxo_tbl.is_empty()?
+                || !addr_tbl.is_empty()?
+                || !undo_tbl.is_empty()?
+                || !tx_tbl.is_empty()?
+                || !invalid_tbl.is_empty()?
+                || !seen_tbl.is_empty()?
+            {
+                return Err(StorageError::Corrupt(
+                    "missing genesis_hash metadata in non-empty database".into(),
+                ));
+            }
+            drop((utxo_tbl, addr_tbl, tx_tbl, invalid_tbl, seen_tbl));
 
             hdr_tbl.insert(&expected_hash, encoded_entry.as_slice())?;
             active_tbl.insert(0u64, &expected_hash)?;
@@ -700,17 +737,22 @@ impl ChainStore {
                 }
             }
 
-            // Scan all available active blocks (skipping unspendable height-0 genesis burn).
+            // Scan all unpruned active blocks (skipping unspendable height-0 genesis burn).
+            // Fail closed with `StorageError::Corrupt` if any unpruned active height or block
+            // body is missing rather than silently skipping it and marking the tip synced.
             let start_h = meta.pruned_below_height.max(1);
             if meta.tip_height >= start_h {
                 for h in start_h..=meta.tip_height {
-                    let Some(hash_guard) = active_tbl.get(h)? else {
-                        continue;
-                    };
-                    let hash = *hash_guard.value();
-                    let Some(raw) = blk_tbl.get(&hash)? else {
-                        continue;
-                    };
+                    let hash = active_tbl.get(h)?.map(|g| *g.value()).ok_or_else(|| {
+                        StorageError::Corrupt(format!(
+                            "missing active hash at height {h} while syncing seen_addrs"
+                        ))
+                    })?;
+                    let raw = blk_tbl.get(&hash)?.ok_or_else(|| {
+                        StorageError::Corrupt(format!(
+                            "missing unpruned active block body at height {h} while syncing seen_addrs"
+                        ))
+                    })?;
                     let block = Block::from_bytes(raw.value()).map_err(|e| {
                         StorageError::Corrupt(format!("block decode at height {h}: {e}"))
                     })?;
@@ -1819,5 +1861,124 @@ mod tests {
         assert_eq!(meta.best_header_height, 2);
         assert_eq!(store.get_best_header_hash_at(2).unwrap(), Some(ea2.hash));
         assert_eq!(store.get_best_header_hash_at(3).unwrap(), None);
+    }
+
+    #[test]
+    fn sec16_ensure_seen_addrs_synced_errors_corrupt_on_missing_unpruned_block_body() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let genesis = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&genesis).unwrap();
+
+        let addr1 = [0xA1; 32];
+        let cb1 = crate::types::Transaction::new_coinbase(1, addr1, 100_000_000);
+        let mut hdr1 = genesis.header.clone();
+        hdr1.prev_hash = genesis.header.block_hash();
+        hdr1.merkle_root = Block::compute_merkle_root(std::slice::from_ref(&cb1));
+        hdr1.timestamp += 300;
+        let b1 = Block {
+            header: hdr1,
+            transactions: vec![cb1],
+        };
+        let h1 = b1.header.block_hash();
+        let raw1 = b1.to_bytes();
+        let entry1 = StoredHeaderEntry {
+            height: 1,
+            hash: h1,
+            cum_work: U256::from_u64(10),
+            header: b1.header.clone(),
+            flags: FLAG_HAS_BODY | FLAG_BODY_VALIDATED,
+        };
+        store
+            .commit_block(BlockCommit {
+                hash: h1,
+                entry: entry1,
+                raw_block: &raw1,
+                best_header_update: Some((0, vec![(1, h1)], h1, 1)),
+                active_update: Some(ActiveChainUpdate {
+                    old_tip_height: 0,
+                    new_tip_hash: h1,
+                    new_tip_height: 1,
+                    active_height_updates: vec![(1, h1)],
+                    undo_entries: vec![(h1, BlockUndo::default())],
+                    utxos_removed: vec![],
+                    utxos_added: vec![],
+                    txindex_update: None,
+                    validated_side_hashes: vec![],
+                }),
+                prune_keep_blocks: None,
+            })
+            .unwrap();
+
+        // Corrupt the unpruned DB: remove block 1 body AND clear META_SEEN_ADDRS_TIP_HASH so
+        // `ensure_seen_addrs_synced` must scan unpruned active height 1.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_SEEN_ADDRS_TIP_HASH).unwrap();
+                let mut blk_tbl = w.open_table(BLOCKS_TABLE).unwrap();
+                blk_tbl.remove(&h1).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        let err = store
+            .ensure_seen_addrs_synced()
+            .expect_err("missing unpruned active block body must fail closed with Corrupt");
+        assert!(
+            matches!(err, StorageError::Corrupt(ref msg) if msg.contains("height 1")),
+            "expected StorageError::Corrupt mentioning height 1, got: {err:?}"
+        );
+
+        // Verify META_SEEN_ADDRS_TIP_HASH was NOT marked synced on failure.
+        let r = store.db.begin_read().unwrap();
+        let meta_tbl = r.open_table(META_TABLE).unwrap();
+        assert!(
+            meta_tbl.get(META_SEEN_ADDRS_TIP_HASH).unwrap().is_none(),
+            "failed seen_addrs sync must not mark tip synced"
+        );
+    }
+
+    #[test]
+    fn sec29_ensure_initialized_rejects_missing_genesis_meta_on_non_empty_db() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let genesis = genesis_block(&params);
+        let store = ChainStore::open_in_memory().unwrap();
+        store.ensure_initialized(&genesis).unwrap();
+
+        // Case 1: Delete META_GENESIS_HASH while other META_TABLE + data tables remain populated.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let mut meta_tbl = w.open_table(META_TABLE).unwrap();
+                meta_tbl.remove(META_GENESIS_HASH).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let err = store
+            .ensure_initialized(&genesis)
+            .expect_err("missing META_GENESIS_HASH on non-empty DB must return Corrupt");
+        assert!(
+            matches!(err, StorageError::Corrupt(_)),
+            "expected StorageError::Corrupt, got: {err:?}"
+        );
+
+        // Case 2: Clear the ENTIRE META_TABLE while leaving HEADERS_TABLE/BLOCKS_TABLE non-empty.
+        {
+            let w = store.db.begin_write().unwrap();
+            {
+                let _ = w.delete_table(META_TABLE).unwrap();
+                let _ = w.open_table(META_TABLE).unwrap();
+            }
+            w.commit().unwrap();
+        }
+        let err2 = store
+            .ensure_initialized(&genesis)
+            .expect_err("empty META_TABLE with populated chain tables must return Corrupt");
+        assert!(
+            matches!(err2, StorageError::Corrupt(_)),
+            "expected StorageError::Corrupt, got: {err2:?}"
+        );
     }
 }
