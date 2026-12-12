@@ -4644,10 +4644,9 @@ impl ScrupleApp {
                             }
                             _ => {
                                 if small_pill_button(ui, p, "Unban", None, Some(p.danger)).clicked()
+                                    && self.ctx.unban_key(&b.ip)
                                 {
-                                    if self.ctx.unban_key(&b.ip) {
-                                        self.set_ok(format!("Unbanned {}", b.ip));
-                                    }
+                                    self.set_ok(format!("Unbanned {}", b.ip));
                                 }
                             }
                         },
