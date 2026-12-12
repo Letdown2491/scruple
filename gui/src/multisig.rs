@@ -33,10 +33,14 @@ use scruple::wallet::{
 
 use crate::byoe::ByoeWizardState;
 use crate::pairing::{
-    fetch_response_from_phone, push_final_vault_to_phone, LanPairingServer, LanVaultSyncServer,
+    push_final_vault_to_phone, LanPairingServer, LanVaultSyncServer, PhoneFetchJob,
 };
 use crate::snapshot::{classify_tx_for_wallet, ChainTxHistoryRow};
 use crate::webcam_qr::{list_cameras, CameraDeviceInfo, WebcamQrScanner};
+
+/// Label returned by [`SetupWizardState::submit_pasted_device_code`] when a phone Wi-Fi
+/// handoff QR started a background fetch (result arrives via `poll_lan_pairing`).
+pub const PHONE_FETCH_PENDING_LABEL: &str = "phone (fetching over Wi-Fi\u{2026})";
 
 // ---------------------------------------------------------------------------
 // Guided "Create Shared Vault" Wizard Types
@@ -245,6 +249,9 @@ pub struct SetupWizardState {
     pub enable_lan_fast_pair: bool,
     pub lan_server: Option<LanPairingServer>,
     pub lan_vault_server: Option<LanVaultSyncServer>,
+    /// In-flight background fetch of a phone's pairing response over LAN (`xslms1:l:` handoff),
+    /// polled from [`SetupWizardState::poll_lan_pairing`] so the UI thread never blocks on I/O.
+    pub phone_fetch_job: Option<PhoneFetchJob>,
     /// Phone-hosted ephemeral LAN endpoints discovered via `xslms1:l:` handoff QR so Step 4 can
     /// push the Final Vault directly over an outbound PC -> Phone connection (zero PC firewall rules!).
     pub paired_phone_handoffs: Vec<LanHandoffPointer>,
@@ -297,6 +304,7 @@ impl Default for SetupWizardState {
             enable_lan_fast_pair: false,
             lan_server: None,
             lan_vault_server: None,
+            phone_fetch_job: None,
             paired_phone_handoffs: Vec::new(),
             lan_final_pushed_count: Arc::new(AtomicUsize::new(0)),
             lan_final_push_stop: Arc::new(AtomicBool::new(false)),
@@ -342,6 +350,8 @@ impl SetupWizardState {
         if let Some(mut srv) = self.lan_vault_server.take() {
             srv.shutdown();
         }
+        // Dropping the job signals cancellation without blocking the UI thread.
+        self.phone_fetch_job = None;
         self.lan_final_push_stop.store(true, Ordering::Relaxed);
         self.lan_final_pushed_count.store(0, Ordering::Relaxed);
         if let Ok(mut e) = self.lan_final_push_error.lock() {
@@ -830,6 +840,20 @@ impl SetupWizardState {
         if self.step != WizardStep::PairDevices {
             return Ok(None);
         }
+        if let Some(res) = self
+            .phone_fetch_job
+            .as_ref()
+            .and_then(PhoneFetchJob::try_take)
+        {
+            let ptr = self
+                .phone_fetch_job
+                .take()
+                .map(|job| job.ptr)
+                .ok_or_else(|| "phone fetch job vanished".to_string())?;
+            let fetched = res?;
+            let label = self.accept_fetched_phone_response(ptr, &fetched, repaint_ctx)?;
+            return Ok(Some(label));
+        }
         let maybe_resp = self
             .lan_server
             .as_ref()
@@ -894,6 +918,12 @@ impl SetupWizardState {
         match self.step {
             WizardStep::PairDevices => {
                 match self.submit_pasted_device_code(&qr_text, repaint_ctx) {
+                    Ok(_) if self.phone_fetch_job.is_some() => {
+                        // Wi-Fi handoff QR: the response is fetched in the background and
+                        // reported via `poll_lan_pairing` once verified.
+                        self.stop_webcam();
+                        Ok(None)
+                    }
                     Ok(label) => {
                         self.stop_webcam();
                         Ok(Some(label))
@@ -936,6 +966,10 @@ impl SetupWizardState {
     }
 
     /// Validate and accept a pasted `xslms1:r:...` or `xslms1:k:...` code (or raw 166-hex in Custom mode).
+    ///
+    /// For a phone Wi-Fi handoff QR (`xslms1:l:`) this starts a background [`PhoneFetchJob`]
+    /// and returns [`PHONE_FETCH_PENDING_LABEL`]; the verified result is delivered later by
+    /// [`Self::poll_lan_pairing`].
     pub fn submit_pasted_device_code(
         &mut self,
         raw: &str,
@@ -956,20 +990,16 @@ impl SetupWizardState {
                         .into(),
                 );
             }
-            let fetched = fetch_response_from_phone(&ptr)?;
-            let msg = MultisigQrMessage::decode(&fetched)
-                .map_err(|e| format!("Could not verify response fetched from phone: {e}"))?;
-            return match msg {
-                MultisigQrMessage::Response(resp) => {
-                    resp.verify_for_session(self.network, &self.session_id, &pc_pk)
-                        .map_err(|e| format!("Phone response verification failed: {e}"))?;
-                    if !self.paired_phone_handoffs.contains(&ptr) {
-                        self.paired_phone_handoffs.push(ptr);
-                    }
-                    self.accept_verified_response(resp, repaint_ctx)
-                }
-                _ => Err("Phone Wi-Fi endpoint did not return a valid pairing response.".into()),
-            };
+            if self.phone_fetch_job.is_some() {
+                return Err(
+                    "Already fetching a pairing response from your phone over Wi-Fi \u{2014} please wait."
+                        .into(),
+                );
+            }
+            // SEC-25: the outbound LAN fetch (up to ~4 s connect + 5 s I/O) runs on a
+            // background worker; `poll_lan_pairing` verifies and accepts the result.
+            self.phone_fetch_job = Some(PhoneFetchJob::spawn(ptr, repaint_ctx)?);
+            return Ok(PHONE_FETCH_PENDING_LABEL.into());
         }
 
         if trimmed.to_ascii_lowercase().starts_with("xslms1:") {
@@ -1014,6 +1044,29 @@ impl SetupWizardState {
             )
         } else {
             Err("Expected a Scruple pairing code starting with xslms1:r: or xslms1:k:.".into())
+        }
+    }
+
+    /// Verify and accept a pairing response fetched in the background from a phone handoff.
+    fn accept_fetched_phone_response(
+        &mut self,
+        ptr: LanHandoffPointer,
+        fetched: &str,
+        repaint_ctx: Option<eframe::egui::Context>,
+    ) -> Result<String, String> {
+        let pc_pk = self.local_pc_pubkey()?;
+        let msg = MultisigQrMessage::decode(fetched)
+            .map_err(|e| format!("Could not verify response fetched from phone: {e}"))?;
+        match msg {
+            MultisigQrMessage::Response(resp) => {
+                resp.verify_for_session(self.network, &self.session_id, &pc_pk)
+                    .map_err(|e| format!("Phone response verification failed: {e}"))?;
+                if !self.paired_phone_handoffs.contains(&ptr) {
+                    self.paired_phone_handoffs.push(ptr);
+                }
+                self.accept_verified_response(resp, repaint_ctx)
+            }
+            _ => Err("Phone Wi-Fi endpoint did not return a valid pairing response.".into()),
         }
     }
 

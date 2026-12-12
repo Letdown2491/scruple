@@ -251,7 +251,7 @@ impl ScrupleApp {
                                 if *enc {
                                     format!("{} (encrypted)", short(name, 12))
                                 } else {
-                                    short(name, 14)
+                                    format!("{} (unencrypted)", short(name, 10))
                                 }
                             }
                             None => "Select wallet to unlock…".to_string(),
@@ -279,7 +279,7 @@ impl ScrupleApp {
                                             format!("{} [locked]", short(&w.name, 14))
                                         }
                                     } else {
-                                        short(&w.name, 16)
+                                        format!("{} [unencrypted]", short(&w.name, 12))
                                     };
                                     if ui.selectable_label(is_open, entry_lbl).clicked() && !is_open {
                                         to_open = Some(i);
@@ -1017,6 +1017,23 @@ impl ScrupleApp {
                                             pill_badge(ui, p, wname, p.accent);
                                             if *enc {
                                                 pill_badge(ui, p, "Encrypted", p.info);
+                                            } else if small_pill_button(
+                                                ui,
+                                                p,
+                                                "Unencrypted \u{2014} Encrypt now",
+                                                Some(Icon::Lock),
+                                                Some(p.warning),
+                                            )
+                                            .on_hover_text(
+                                                "This wallet file is stored WITHOUT a passphrase: anyone who can read the file can spend your funds. Click to encrypt it with Argon2id + ChaCha20-Poly1305.",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.dialog = Some(Dialog::Encrypt {
+                                                    passphrase: String::new(),
+                                                    confirm: String::new(),
+                                                    error: None,
+                                                });
                                             }
                                         }
                                         if snap.unconfirmed_in_grains > 0 {
