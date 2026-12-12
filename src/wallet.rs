@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +27,8 @@ use crate::multisig_qr::{
 };
 use crate::params::{
     is_supported_addr_version, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
-    DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO, MAX_TX_SIZE,
-    MIN_RELAY_FEE_PER_BYTE,
+    DUST_FLOOR, GRAINS_PER_SCRUPLE, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, MAX_TX_IO,
+    MAX_TX_SIZE, MIN_RELAY_FEE_PER_BYTE, SYMBOL, TICKER,
 };
 use crate::types::{
     rbf_shrink_sighash, OutPoint, Output, RbfShrinkProof, Transaction, TxAuth, TxBump, Utxo,
@@ -48,6 +48,11 @@ type CoinControlPlan = (
 /// Result of [`Wallet::select_max_fitting_coins`]:
 /// `(selected_utxos, preview, remaining_skipped_utxos)`.
 pub type MaxFittingCoinsResult = (Vec<(OutPoint, Utxo)>, TxBuildPreview, usize);
+/// `(formatted_address, valid_distinct_signature_count, required_threshold)` for a spent input address.
+pub type SignatureProgressEntry = (String, usize, usize);
+/// Single-pass signature progress paired with the set of valid signer lowercase hex public keys.
+pub type SignatureProgressWithSigners = (Vec<SignatureProgressEntry>, HashSet<String>);
+type DetailedSignatureProgress = (Vec<(u8, Hash32, usize, usize)>, HashSet<String>);
 /// Default BIP-44-style HD address gap limit for recovery & UTXO rescan.
 pub const DEFAULT_GAP_LIMIT: u32 = 20;
 /// Default pre-derived address pool size for rotating multisig vaults
@@ -65,6 +70,14 @@ pub const VAULT_BACKUP_FORMAT_V1: &str = "scruple-vault-config-v1";
 /// Maximum number of already-used HD addresses skipped in a single `try_next_unused_*` call
 /// to prevent an adversarial or buggy predicate from looping unboundedly.
 pub const MAX_UNUSED_SKIP: u32 = 1000;
+/// Maximum accepted byte size of a `PartialTx` JSON file loaded from disk (4 MiB).
+pub const MAX_PARTIAL_TX_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Hard upper bound on candidate signatures permitted inside a single `PartialTx`.
+pub const MAX_PARTIAL_TX_SIGNATURES: usize = 512;
+/// Absolute fee threshold above which multisig inspection emits a loud high-fee warning (0.01 XSL).
+pub const HIGH_FEE_WARNING_GRAINS: u64 = GRAINS_PER_SCRUPLE / 100;
+/// Percentage-of-spend fee threshold above which multisig inspection emits a loud high-fee warning.
+pub const HIGH_FEE_WARNING_PCT: u64 = 5;
 
 /// Minimum fair 6-sided dice rolls required for pure Bring-Your-Own-Entropy (BYOE) 256-bit seeds
 /// (`99 * log2(6) ≈ 255.91 bits`).
@@ -934,6 +947,22 @@ impl Wallet {
         let before = self.multisig_vaults.len();
         self.multisig_vaults.retain(|v| v.id != id);
         self.multisig_vaults.len() != before
+    }
+
+    /// Collect all multisig address hashes belonging to every saved `MultisigVault` in this wallet
+    /// (including all pre-derived rotating pool addresses) for vault-change identification.
+    pub fn all_saved_vault_addr_hashes(&self) -> HashSet<Hash32> {
+        let mut hashes = HashSet::new();
+        for vault in &self.multisig_vaults {
+            if let Ok(descs) = vault.all_descriptors_up_to(vault.pool_size()) {
+                for (_, h, _) in descs {
+                    hashes.insert(h);
+                }
+            } else if let Ok(h) = vault.addr_hash() {
+                hashes.insert(h);
+            }
+        }
+        hashes
     }
 
     /// Deterministically derive the SQIsign keypair at HD `index` without mutating the wallet.
@@ -4948,6 +4977,12 @@ impl PartialTx {
 
     /// Validate all structural, canonical-ordering, value, descriptor, and size invariants.
     pub fn validate(&self) -> Result<(), WalletError> {
+        self.validate_and_measure().map(|_| ())
+    }
+
+    /// Validate all invariants and return the exact serialized byte size of the finalized
+    /// transaction (shared by [`Self::validate`] and [`Self::estimated_final_tx_bytes`]).
+    fn validate_and_measure(&self) -> Result<usize, WalletError> {
         if self.spent_inputs.is_empty() || self.spent_inputs.len() > MAX_TX_IO {
             return Err(WalletError::Msg(format!(
                 "input count {} out of range 1..={MAX_TX_IO}",
@@ -5030,9 +5065,11 @@ impl PartialTx {
         }
 
         let mut auth_bytes: usize = 0;
+        let mut required_signer_slots: usize = 0;
         for &(ver, hash) in &required_addrs {
             if ver == ADDR_VERSION_SQISIGN_L1 {
                 auth_bytes = auth_bytes.saturating_add(MIN_TX_AUTH_BYTES);
+                required_signer_slots = required_signer_slots.saturating_add(1);
             } else {
                 let desc = desc_map.get(&hash).ok_or_else(|| {
                     WalletError::Msg(format!(
@@ -5041,6 +5078,30 @@ impl PartialTx {
                     ))
                 })?;
                 auth_bytes = auth_bytes.saturating_add(desc.auth_encoded_len());
+                required_signer_slots = required_signer_slots.saturating_add(desc.pubkeys.len());
+            }
+        }
+
+        let max_signatures = required_signer_slots.min(MAX_PARTIAL_TX_SIGNATURES);
+        if self.signatures.len() > max_signatures {
+            return Err(WalletError::Msg(format!(
+                "PartialTx signature count {} exceeds maximum allowed {} for this transaction",
+                self.signatures.len(),
+                max_signatures
+            )));
+        }
+        let mut seen_sig_keys: HashSet<(String, String)> =
+            HashSet::with_capacity(self.signatures.len());
+        for ps in &self.signatures {
+            let key = (
+                ps.addr_hash_hex.trim().to_ascii_lowercase(),
+                ps.pubkey_hex.trim().to_ascii_lowercase(),
+            );
+            if !seen_sig_keys.insert(key) {
+                return Err(WalletError::Msg(
+                    "PartialTx contains duplicate (addr_hash_hex, pubkey_hex) signature entry"
+                        .into(),
+                ));
             }
         }
 
@@ -5054,7 +5115,43 @@ impl PartialTx {
                 "transaction size {exact_size} bytes exceeds MAX_TX_SIZE ({MAX_TX_SIZE})"
             )));
         }
-        Ok(())
+        Ok(exact_size)
+    }
+
+    /// Compute the exact serialized byte size of the finalized transaction represented by this
+    /// `PartialTx` (exact because SQIsign Level 1 public keys and signatures are fixed-length).
+    pub fn estimated_final_tx_bytes(&self) -> Result<usize, WalletError> {
+        self.validate_and_measure()
+    }
+
+    /// Retain only decodable signature entries whose `(addr_hash, pubkey)` belongs to an expected
+    /// signer of this `PartialTx`, guaranteeing subsequent pushes cannot exceed `required_signer_slots`.
+    fn prune_extraneous_partial_sigs(&mut self) {
+        let mut required_v1: BTreeSet<Hash32> = BTreeSet::new();
+        let mut required_v2: BTreeSet<Hash32> = BTreeSet::new();
+        for inp in &self.spent_inputs {
+            if inp.utxo.output.addr_version == ADDR_VERSION_SQISIGN_L1 {
+                required_v1.insert(inp.utxo.output.addr_hash);
+            } else if inp.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                required_v2.insert(inp.utxo.output.addr_hash);
+            }
+        }
+        let mut desc_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
+        for d in &self.multisig_descriptors {
+            if let Ok(h) = d.addr_hash() {
+                desc_map.insert(h, d.clone());
+            }
+        }
+        self.signatures.retain(|s| {
+            let Some((ah, pk, _)) = decode_partial_sig(s) else {
+                return false;
+            };
+            (required_v1.contains(&ah) && address_hash_from_pubkey(&pk) == ah)
+                || (required_v2.contains(&ah)
+                    && desc_map
+                        .get(&ah)
+                        .is_some_and(|d| d.pubkeys.binary_search(&pk).is_ok()))
+        });
     }
 
     /// Propose a canonical spend from a single `xsl2:` multisig vault, selecting mature UTXOs
@@ -5920,6 +6017,7 @@ impl PartialTx {
                     let pk = rec.pubkey_bytes()?;
                     if !has_valid_partial_sig(&self.signatures, &addr_hash, &pk, &sighash) {
                         let pk_hex = hex::encode(pk);
+                        self.prune_extraneous_partial_sigs();
                         self.signatures.retain(|s| {
                             !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
                                 && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
@@ -5940,6 +6038,7 @@ impl PartialTx {
                         if let Some(rec) = pk_map.get(pk) {
                             if !has_valid_partial_sig(&self.signatures, &addr_hash, pk, &sighash) {
                                 let pk_hex = hex::encode(pk);
+                                self.prune_extraneous_partial_sigs();
                                 self.signatures.retain(|s| {
                                     !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
                                         && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
@@ -5960,6 +6059,7 @@ impl PartialTx {
                                 let (derived_pk, sk) = derive_multisig_keypair(seed, account, idx);
                                 if &derived_pk == pk {
                                     let pk_hex = hex::encode(pk);
+                                    self.prune_extraneous_partial_sigs();
                                     self.signatures.retain(|s| {
                                         !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
                                             && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
@@ -6051,6 +6151,7 @@ impl PartialTx {
                             )));
                         }
                         let pk_hex = hex::encode(pk);
+                        self.prune_extraneous_partial_sigs();
                         self.signatures.retain(|s| {
                             !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
                                 && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
@@ -6079,11 +6180,34 @@ impl PartialTx {
                 "cannot merge signatures from a different PartialTx".into(),
             ));
         }
+        let mut required_v1: BTreeSet<Hash32> = BTreeSet::new();
+        let mut required_v2: BTreeSet<Hash32> = BTreeSet::new();
+        for inp in &self.spent_inputs {
+            if inp.utxo.output.addr_version == ADDR_VERSION_SQISIGN_L1 {
+                required_v1.insert(inp.utxo.output.addr_hash);
+            } else if inp.utxo.output.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                required_v2.insert(inp.utxo.output.addr_hash);
+            }
+        }
+        let mut desc_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
+        for d in &self.multisig_descriptors {
+            d.validate()?;
+            desc_map.insert(d.addr_hash()?, d.clone());
+        }
         let mut added = 0usize;
         for ps in &other.signatures {
             let Some((ah, pk, sig)) = decode_partial_sig(ps) else {
                 continue;
             };
+            let is_expected_signer = (required_v1.contains(&ah)
+                && address_hash_from_pubkey(&pk) == ah)
+                || (required_v2.contains(&ah)
+                    && desc_map
+                        .get(&ah)
+                        .is_some_and(|d| d.pubkeys.binary_search(&pk).is_ok()));
+            if !is_expected_signer {
+                continue;
+            }
             if verify_signature(&pk, &sighash, &sig).is_err() {
                 continue;
             }
@@ -6092,6 +6216,7 @@ impl PartialTx {
             }
             let addr_hex = hex::encode(ah);
             let pk_hex = hex::encode(pk);
+            self.prune_extraneous_partial_sigs();
             self.signatures.retain(|s| {
                 !(s.addr_hash_hex.trim().eq_ignore_ascii_case(&addr_hex)
                     && s.pubkey_hex.trim().eq_ignore_ascii_case(&pk_hex))
@@ -6102,9 +6227,7 @@ impl PartialTx {
         Ok(added)
     }
 
-    /// Return `(formatted_address, valid_distinct_signature_count, required_threshold)` for
-    /// each unique address spent by this `PartialTx`.
-    pub fn signature_progress(&self) -> Result<Vec<(String, usize, usize)>, WalletError> {
+    fn signature_progress_detailed(&self) -> Result<DetailedSignatureProgress, WalletError> {
         let sighash = self.sighash()?;
         let mut desc_map: BTreeMap<Hash32, &MultisigDescriptor> = BTreeMap::new();
         for d in &self.multisig_descriptors {
@@ -6121,6 +6244,7 @@ impl PartialTx {
             .filter_map(decode_partial_sig)
             .collect();
         let mut out = Vec::with_capacity(required.len());
+        let mut valid_signer_pubkeys: HashSet<String> = HashSet::new();
         for (ver, hash) in required {
             if ver == ADDR_VERSION_MULTISIG_SQISIGN_L1 {
                 let mut valid_idxs: BTreeSet<u8> = BTreeSet::new();
@@ -6135,6 +6259,7 @@ impl PartialTx {
                                 && verify_signature(&pk, &sighash, &sig).is_ok()
                             {
                                 valid_idxs.insert(idx);
+                                valid_signer_pubkeys.insert(hex::encode(pk));
                             }
                         }
                     }
@@ -6142,16 +6267,199 @@ impl PartialTx {
                 } else {
                     0
                 };
-                out.push((format_address(ver, &hash), valid_idxs.len(), needed));
+                out.push((ver, hash, valid_idxs.len(), needed));
             } else {
-                let has_valid = parsed_sigs.iter().any(|&(ah, pk, sig)| {
-                    ah == hash
+                let mut has_valid = false;
+                for &(ah, pk, sig) in &parsed_sigs {
+                    if ah == hash
                         && address_hash_from_pubkey(&pk) == hash
                         && verify_signature(&pk, &sighash, &sig).is_ok()
-                });
-                out.push((format_address(ver, &hash), usize::from(has_valid), 1));
+                    {
+                        has_valid = true;
+                        valid_signer_pubkeys.insert(hex::encode(pk));
+                        break;
+                    }
+                }
+                out.push((ver, hash, usize::from(has_valid), 1));
             }
         }
+        Ok((out, valid_signer_pubkeys))
+    }
+
+    /// Verify collected SQIsign signatures in a single pass and return both
+    /// `(formatted_address, valid_distinct_signature_count, required_threshold)` for each unique
+    /// address spent by this `PartialTx` AND the set of lowercase hex public keys that provided
+    /// valid signatures for any required spent input.
+    pub fn signature_progress_and_signers(
+        &self,
+    ) -> Result<SignatureProgressWithSigners, WalletError> {
+        let (detailed, signers) = self.signature_progress_detailed()?;
+        let progress = detailed
+            .into_iter()
+            .map(|(ver, hash, have, need)| (format_address(ver, &hash), have, need))
+            .collect();
+        Ok((progress, signers))
+    }
+
+    /// Return `(formatted_address, valid_distinct_signature_count, required_threshold)` for
+    /// each unique address spent by this `PartialTx`.
+    pub fn signature_progress(&self) -> Result<Vec<(String, usize, usize)>, WalletError> {
+        Ok(self.signature_progress_and_signers()?.0)
+    }
+
+    /// Format a human-readable inspection summary of this `PartialTx` displaying `txid`,
+    /// `sighash`, network, spent inputs, outputs (with full network Bech32m addresses, exact
+    /// amounts in XSL & grains, and `[vault change]` vs `[external]` tags), total input/output,
+    /// exact fee & fee rate (with a loud warning if fee > 5% of spend or > 0.01 XSL), and
+    /// current signature progress per input descriptor.
+    pub fn format_inspection_summary(
+        &self,
+        network: Network,
+        extra_vault_hashes: Option<&HashSet<Hash32>>,
+    ) -> Result<String, WalletError> {
+        use std::fmt::Write as _;
+
+        let sighash = self.sighash()?;
+        let txid = self.txid();
+        let exact_bytes = self.estimated_final_tx_bytes()?;
+        let (progress, _) = self.signature_progress_detailed()?;
+
+        let mut vault_hashes: HashSet<Hash32> = HashSet::new();
+        for desc in &self.multisig_descriptors {
+            if let Ok(h) = desc.addr_hash() {
+                vault_hashes.insert(h);
+            }
+        }
+        if let Some(extra) = extra_vault_hashes {
+            vault_hashes.extend(extra.iter().copied());
+        }
+
+        let fmt_xsl = |grains: u64| -> String {
+            format!(
+                "{SYMBOL}{}.{:08} {TICKER}",
+                grains / GRAINS_PER_SCRUPLE,
+                grains % GRAINS_PER_SCRUPLE
+            )
+        };
+        let net_name = match network {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+            Network::Devnet => "devnet",
+        };
+
+        let mut total_in: u64 = 0;
+        let mut total_out: u64 = 0;
+        let mut external_out: u64 = 0;
+
+        let mut out = String::new();
+        let _ = writeln!(out, "=== Multisig PartialTx Inspection ===");
+        let _ = writeln!(out, "  network:    {net_name} (Bech32m)");
+        let _ = writeln!(out, "  txid:       {}", hex::encode(txid));
+        let _ = writeln!(out, "  sighash:    {}", hex::encode(sighash));
+        let _ = writeln!(out, "  size:       {exact_bytes} bytes (finalized)");
+
+        let _ = writeln!(out, "  inputs ({}):", self.spent_inputs.len());
+        for (idx, inp) in self.spent_inputs.iter().enumerate() {
+            total_in = total_in
+                .checked_add(inp.utxo.output.amount)
+                .ok_or_else(|| WalletError::Msg("input sum overflow".into()))?;
+            let src_addr = format_address_bech32m(
+                network,
+                inp.utxo.output.addr_version,
+                &inp.utxo.output.addr_hash,
+            );
+            let _ = writeln!(
+                out,
+                "    [{idx}] {}:{}:{}  {} ({} grains)  from {src_addr}",
+                inp.outpoint.height,
+                inp.outpoint.tx_index,
+                inp.outpoint.out_index,
+                fmt_xsl(inp.utxo.output.amount),
+                inp.utxo.output.amount
+            );
+        }
+
+        let _ = writeln!(out, "  outputs ({}):", self.outputs.len());
+        for (idx, o) in self.outputs.iter().enumerate() {
+            total_out = total_out
+                .checked_add(o.amount)
+                .ok_or_else(|| WalletError::Msg("output sum overflow".into()))?;
+            let is_vault_change = o.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                && vault_hashes.contains(&o.addr_hash);
+            let tag = if is_vault_change {
+                "[vault change]"
+            } else {
+                external_out = external_out.saturating_add(o.amount);
+                "[external]"
+            };
+            let dst_addr = format_address_bech32m(network, o.addr_version, &o.addr_hash);
+            let _ = writeln!(
+                out,
+                "    [{idx}] {dst_addr}  {} ({} grains)  {tag}",
+                fmt_xsl(o.amount),
+                o.amount
+            );
+        }
+
+        let fee = total_in.saturating_sub(total_out);
+        let fee_rate = if exact_bytes == 0 {
+            0.0
+        } else {
+            fee as f64 / exact_bytes as f64
+        };
+        let _ = writeln!(
+            out,
+            "  total in:   {} ({total_in} grains)",
+            fmt_xsl(total_in)
+        );
+        let _ = writeln!(
+            out,
+            "  total out:  {} ({total_out} grains)",
+            fmt_xsl(total_out)
+        );
+        let _ = writeln!(
+            out,
+            "  fee:        {} ({fee} grains, {fee_rate:.2} gr/B)",
+            fmt_xsl(fee)
+        );
+
+        let spend_base = if external_out > 0 {
+            external_out
+        } else {
+            total_out
+        };
+        let over_abs = fee > HIGH_FEE_WARNING_GRAINS;
+        let over_pct = spend_base > 0
+            && u128::from(fee) * 100 > u128::from(spend_base) * u128::from(HIGH_FEE_WARNING_PCT);
+        if over_abs || over_pct {
+            let pct_display = if spend_base > 0 {
+                (fee as f64 / spend_base as f64) * 100.0
+            } else {
+                100.0
+            };
+            let mut reasons = Vec::new();
+            if over_pct {
+                reasons.push(format!(
+                    "{pct_display:.2}% of spend (> {HIGH_FEE_WARNING_PCT}%)"
+                ));
+            }
+            if over_abs {
+                reasons.push(format!("> {}", fmt_xsl(HIGH_FEE_WARNING_GRAINS)));
+            }
+            let _ = writeln!(
+                out,
+                "  [WARNING] HIGH FEE DETECTED: {} ({fee} grains) — {}! Verify all outputs before proceeding!",
+                fmt_xsl(fee),
+                reasons.join(" and ")
+            );
+        }
+
+        let _ = writeln!(out, "  signatures ({}):", progress.len());
+        for (ver, hash, have, need) in progress {
+            let addr = format_address_bech32m(network, ver, &hash);
+            let _ = writeln!(out, "    - {addr}: {have}/{need} signatures");
+        }
+        let _ = write!(out, "=====================================");
         Ok(out)
     }
 
@@ -6261,9 +6569,20 @@ impl PartialTx {
         write_file_atomic_0600(path, &json)
     }
 
-    /// Load and validate a `PartialTx` JSON file from disk.
+    /// Load and validate a `PartialTx` JSON file from disk (bounded to `MAX_PARTIAL_TX_FILE_BYTES`).
     pub fn load(path: &Path) -> Result<Self, WalletError> {
-        let data = fs::read_to_string(path)?;
+        let file = File::open(path)?;
+        let mut buf = Vec::new();
+        file.take((MAX_PARTIAL_TX_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_PARTIAL_TX_FILE_BYTES {
+            return Err(WalletError::Msg(format!(
+                "PartialTx file exceeds maximum allowed size of {} bytes",
+                MAX_PARTIAL_TX_FILE_BYTES
+            )));
+        }
+        let data = String::from_utf8(buf)
+            .map_err(|e| WalletError::Msg(format!("PartialTx file is not valid UTF-8: {e}")))?;
         let partial: Self = serde_json::from_str(&data)?;
         partial.validate()?;
         Ok(partial)
@@ -7780,5 +8099,231 @@ mod tests {
         assert!(tampered.recovery_mnemonic().is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec08_partial_tx_validate_bounds_and_load_file_cap() {
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (w3, _) = Wallet::create_new();
+        let (recip, _) = Wallet::create_new();
+        let desc = MultisigDescriptor::from_hex(
+            2,
+            &[
+                w1.keys[0].pubkey_hex.clone(),
+                w2.keys[0].pubkey_hex.clone(),
+                w3.keys[0].pubkey_hex.clone(),
+            ],
+        )
+        .unwrap();
+        let ms_hash = desc.addr_hash().unwrap();
+        let op = OutPoint {
+            height: 10,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let utxo = Utxo {
+            txid: [0x11u8; 32],
+            output: Output::new_v2(ms_hash, 100_000_000),
+            is_coinbase: false,
+        };
+        let recip_hash = recip.keys[0].addr_hash().unwrap();
+        let base = PartialTx::propose(
+            desc,
+            &[(op, utxo)],
+            ADDR_VERSION_SQISIGN_L1,
+            recip_hash,
+            40_000_000,
+            10_000,
+        )
+        .unwrap();
+
+        // 1. Oversized signatures array (> sum of required descriptor pubkeys = 3) is rejected.
+        let mut oversized = base.clone();
+        for i in 0..4u8 {
+            oversized.signatures.push(PartialSig {
+                addr_hash_hex: hex::encode(ms_hash),
+                pubkey_hex: hex::encode([i; PK_LEN]),
+                sig_hex: hex::encode([0xAAu8; SIG_LEN]),
+            });
+        }
+        let err = oversized
+            .validate()
+            .expect_err("oversized signatures must fail validate");
+        assert!(err.to_string().contains("exceeds maximum allowed"), "{err}");
+
+        // 2. Duplicate (addr_hash_hex, pubkey_hex) entries (including case differences) are rejected.
+        let mut dup = base.clone();
+        assert_eq!(dup.sign_with_wallet(&w1).unwrap(), 1);
+        let mut dup_entry = dup.signatures[0].clone();
+        dup_entry.addr_hash_hex = dup_entry.addr_hash_hex.to_uppercase();
+        dup_entry.pubkey_hex = format!("  {}  ", dup_entry.pubkey_hex.to_uppercase());
+        dup.signatures.push(dup_entry);
+        let dup_err = dup
+            .validate()
+            .expect_err("duplicate (addr_hash, pubkey) must fail validate");
+        assert!(dup_err.to_string().contains("duplicate"), "{dup_err}");
+
+        // 3. Single-pass `signature_progress_and_signers` returns exact progress and valid signer pubkeys.
+        let mut signed = base.clone();
+        assert_eq!(signed.sign_with_wallet(&w1).unwrap(), 1);
+        let (prog, signers) = signed.signature_progress_and_signers().unwrap();
+        assert_eq!(prog.len(), 1);
+        assert_eq!(prog[0].1, 1);
+        assert_eq!(prog[0].2, 2);
+        assert_eq!(signers.len(), 1);
+        assert!(signers.contains(&w1.keys[0].pubkey_hex));
+
+        // 4. `PartialTx::load` rejects files exceeding MAX_PARTIAL_TX_FILE_BYTES (4 MiB).
+        let dir = std::env::temp_dir().join(format!(
+            "scruple_sec08_load_cap_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let big_path = dir.join("oversized.json");
+        let big_bytes = vec![b' '; MAX_PARTIAL_TX_FILE_BYTES + 1];
+        fs::write(&big_path, &big_bytes).unwrap();
+        let load_err = PartialTx::load(&big_path).expect_err(">4 MiB PartialTx file must fail");
+        assert!(
+            load_err
+                .to_string()
+                .contains("exceeds maximum allowed size"),
+            "{load_err}"
+        );
+
+        // 5. Signing and merging a PartialTx pre-filled with `required_signer_slots` (3) distinct
+        //    valid-hex unrelated-signer entries prunes extraneous sigs cleanly so validate/finalize succeed.
+        let mut bogus_filled = base.clone();
+        for i in 0..3u8 {
+            bogus_filled.signatures.push(PartialSig {
+                addr_hash_hex: hex::encode([0xEEu8.wrapping_add(i); 32]),
+                pubkey_hex: hex::encode([0x10u8.wrapping_add(i); PK_LEN]),
+                sig_hex: hex::encode([0xAAu8; SIG_LEN]),
+            });
+        }
+        bogus_filled
+            .validate()
+            .expect("3 distinct entries fit within 3 signer slots");
+        assert_eq!(bogus_filled.sign_with_wallet(&w1).unwrap(), 1);
+        bogus_filled
+            .validate()
+            .expect("sign_with_wallet must prune extraneous entries so validate succeeds");
+        assert_eq!(bogus_filled.signatures.len(), 1);
+
+        // Also verify merge_signatures prunes unrelated entries before pushing.
+        let mut w2_signed = base;
+        assert_eq!(w2_signed.sign_with_wallet(&w2).unwrap(), 1);
+        let mut bogus_for_merge = bogus_filled.clone();
+        for i in 0..2u8 {
+            bogus_for_merge.signatures.push(PartialSig {
+                addr_hash_hex: hex::encode([0xDDu8.wrapping_add(i); 32]),
+                pubkey_hex: hex::encode([0x20u8.wrapping_add(i); PK_LEN]),
+                sig_hex: hex::encode([0xBBu8; SIG_LEN]),
+            });
+        }
+        assert_eq!(bogus_for_merge.signatures.len(), 3);
+        assert_eq!(bogus_for_merge.merge_signatures(&w2_signed).unwrap(), 1);
+        bogus_for_merge
+            .validate()
+            .expect("merge_signatures must prune extraneous entries so validate succeeds");
+        assert_eq!(bogus_for_merge.signatures.len(), 2);
+        let finalized = bogus_for_merge
+            .finalize()
+            .expect("finalization must succeed after pruning extraneous sigs");
+        assert_eq!(finalized.auth.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec05_partial_tx_inspection_summary_bech32m_tags_and_high_fee_warning() {
+        let (w1, _) = Wallet::create_new();
+        let (w2, _) = Wallet::create_new();
+        let (recip, _) = Wallet::create_new();
+        let desc = MultisigDescriptor::from_hex(
+            2,
+            &[w1.keys[0].pubkey_hex.clone(), w2.keys[0].pubkey_hex.clone()],
+        )
+        .unwrap();
+        let ms_hash = desc.addr_hash().unwrap();
+        let recip_hash = recip.keys[0].addr_hash().unwrap();
+        let op = OutPoint {
+            height: 7,
+            tx_index: 1,
+            out_index: 0,
+        };
+        let utxo = Utxo {
+            txid: [0x22u8; 32],
+            output: Output::new_v2(ms_hash, 100_000_000),
+            is_coinbase: false,
+        };
+
+        // Normal low fee: no high-fee warning, shows Bech32m addresses and [vault change] vs [external].
+        let mut normal = PartialTx::propose(
+            desc.clone(),
+            &[(op, utxo.clone())],
+            ADDR_VERSION_SQISIGN_L1,
+            recip_hash,
+            40_000_000,
+            5_000,
+        )
+        .unwrap();
+        normal.sign_with_wallet(&w1).unwrap();
+        let summary = normal
+            .format_inspection_summary(Network::Testnet, None)
+            .unwrap();
+        let expected_recip =
+            format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &recip_hash);
+        let expected_vault =
+            format_address_bech32m(Network::Testnet, ADDR_VERSION_MULTISIG_SQISIGN_L1, &ms_hash);
+        assert!(summary.contains("testnet"), "{summary}");
+        assert!(summary.contains(&hex::encode(normal.txid())), "{summary}");
+        assert!(
+            summary.contains(&hex::encode(normal.sighash().unwrap())),
+            "{summary}"
+        );
+        assert!(summary.contains("7:1:0"), "{summary}");
+        assert!(summary.contains(&expected_recip), "{summary}");
+        assert!(summary.contains(&expected_vault), "{summary}");
+        assert!(summary.contains("[external]"), "{summary}");
+        assert!(summary.contains("[vault change]"), "{summary}");
+        assert!(summary.contains("5000 grains"), "{summary}");
+        assert!(summary.contains("gr/B"), "{summary}");
+        assert!(summary.contains("1/2 signatures"), "{summary}");
+        assert!(!summary.contains("HIGH FEE"), "{summary}");
+
+        // High fee > 0.01 XSL (2,000,000 grains on 40,000,000 spend = 5%, > 0.01 XSL) triggers warning.
+        let high_abs = PartialTx::propose(
+            desc.clone(),
+            &[(op, utxo.clone())],
+            ADDR_VERSION_SQISIGN_L1,
+            recip_hash,
+            40_000_000,
+            2_000_000,
+        )
+        .unwrap();
+        let abs_summary = high_abs
+            .format_inspection_summary(Network::Mainnet, None)
+            .unwrap();
+        assert!(abs_summary.contains("HIGH FEE"), "{abs_summary}");
+
+        // High fee > 5% of spend (100,000 grains fee on 1,000,000 grains spend = 10%, < 0.01 XSL) triggers warning.
+        let high_pct = PartialTx::propose(
+            desc,
+            &[(op, utxo)],
+            ADDR_VERSION_SQISIGN_L1,
+            recip_hash,
+            1_000_000,
+            100_000,
+        )
+        .unwrap();
+        let pct_summary = high_pct
+            .format_inspection_summary(Network::Mainnet, None)
+            .unwrap();
+        assert!(pct_summary.contains("HIGH FEE"), "{pct_summary}");
+        assert!(pct_summary.contains("10.00%"), "{pct_summary}");
     }
 }

@@ -180,6 +180,10 @@ impl U256 {
         }
     }
 
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.sub_checked(rhs).unwrap_or(Self::ZERO)
+    }
+
     /// Exact unsigned 256-bit integer division (`self / rhs`).
     pub fn div_u256(self, rhs: Self) -> Self {
         assert!(!rhs.is_zero());
