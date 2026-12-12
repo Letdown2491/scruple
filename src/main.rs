@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,10 +21,10 @@ use scruple::paths::{default_data_dir, flatpak_default_wallet, running_in_flatpa
 use scruple::pool::{run_pool_miner, validate_pool_url, PoolMineConfig};
 use scruple::pow::{genesis_randomx_seed, RandomXEngine};
 use scruple::rpc::{
-    call_rpc, call_rpc_with_timeout, read_rpc_cookie_file, resolve_rpc_client_auth,
-    resolve_static_rpc_token, run_continuous_miner_with_payout, start_rpc_with_token,
-    write_rpc_cookie_file, ChainInfo, ContinuousMineConfig, ResolvedRpcAuth, SpendableUtxo,
-    MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
+    call_rpc, call_rpc_classified, call_rpc_with_timeout, read_rpc_cookie_file,
+    resolve_rpc_client_auth, resolve_static_rpc_token, run_continuous_miner_with_payout,
+    start_rpc_with_token, write_rpc_cookie_file, ChainInfo, ContinuousMineConfig, ResolvedRpcAuth,
+    RpcCallError, SpendableUtxo, MAX_ADDR_HASH_FILTER, RPC_COOKIE_FILENAME, RPC_TOKEN_ENV,
 };
 use scruple::types::{OutPoint, Transaction};
 use scruple::wallet::{
@@ -185,12 +185,21 @@ enum Commands {
         /// Explicit RPC cookie hex token or path to .cookie file (overrides --data-dir)
         #[arg(long, alias = "rpc-cookie")]
         cookie: Option<String>,
-        /// Wallet file (uses first address, or creates a new HD wallet if missing)
+        /// Wallet file (uses first address; if missing, requires --no-encrypt, a passphrase source, or an interactive passphrase prompt)
         #[arg(long)]
         wallet: Option<PathBuf>,
-        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer $SCRUPLE_PASSPHRASE or the prompt)
+        /// Wallet passphrase (discouraged: visible in `ps`/shell history; prefer --passphrase-file, --passphrase-env, $SCRUPLE_PASSPHRASE, or the prompt)
         #[arg(long)]
         passphrase: Option<String>,
+        /// Environment variable name holding the wallet passphrase (overrides default $SCRUPLE_PASSPHRASE)
+        #[arg(long)]
+        passphrase_env: Option<String>,
+        /// Read wallet passphrase from a file (first line, trimmed of trailing CR/LF)
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Explicitly allow auto-creating a new unencrypted mining wallet when --wallet does not exist
+        #[arg(long, default_value_t = false)]
+        no_encrypt: bool,
         /// Explicit reward address (Bech32m xsl1.../txsl1.../dxsl1... or legacy xsl1:/xsl2:) (overrides --wallet)
         #[arg(long, visible_alias = "address")]
         to: Option<String>,
@@ -302,6 +311,14 @@ enum Commands {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ByoeStdinKind {
+    Dice,
+    Coins,
+    Hex,
+    Text,
+}
+
 #[derive(Subcommand)]
 enum WalletAction {
     /// Create a new HD SQIsign wallet (prints 24-word BIP-39 mnemonic backup) or derive the next address if wallet exists
@@ -314,18 +331,21 @@ enum WalletAction {
         /// Encryption passphrase (discouraged: visible in `ps`/shell history; prefer --encrypt or $SCRUPLE_PASSPHRASE)
         #[arg(long)]
         passphrase: Option<String>,
-        /// Bring-Your-Own-Entropy from 6-sided dice rolls ('1'-'6', whitespace ignored; >= 99 rolls if --no-mix-os-rng)
+        /// Bring-Your-Own-Entropy from 6-sided dice rolls ('1'-'6', whitespace ignored; >= 99 rolls if --no-mix-os-rng; pass `-` to read from stdin/prompt)
         #[arg(long)]
         entropy_dice: Option<String>,
-        /// Bring-Your-Own-Entropy from coin flips ('0'/'1'/'H'/'T', whitespace ignored; >= 256 flips if --no-mix-os-rng)
+        /// Bring-Your-Own-Entropy from coin flips ('0'/'1'/'H'/'T', whitespace ignored; >= 256 flips if --no-mix-os-rng; pass `-` to read from stdin/prompt)
         #[arg(long)]
         entropy_coins: Option<String>,
-        /// Bring-Your-Own-Entropy from exact 64-character hex (32 bytes)
+        /// Bring-Your-Own-Entropy from exact 64-character hex (32 bytes; pass `-` to read from stdin/prompt)
         #[arg(long)]
         entropy_hex: Option<String>,
-        /// Bring-Your-Own-Entropy from arbitrary text (>= 32 bytes if --no-mix-os-rng)
+        /// Bring-Your-Own-Entropy from arbitrary text (>= 32 bytes if --no-mix-os-rng; pass `-` to read from stdin/prompt)
         #[arg(long)]
         entropy_text: Option<String>,
+        /// Read Bring-Your-Own-Entropy from stdin (or no-echo prompt on TTY), keeping secrets off argv (`dice`, `coins`, `hex`, or `text`)
+        #[arg(long, value_enum)]
+        entropy_stdin: Option<ByoeStdinKind>,
         /// Disable mixing 32 bytes of OS RNG with BYOE entropy (pure deterministic user entropy)
         #[arg(long, default_value_t = false)]
         no_mix_os_rng: bool,
@@ -996,8 +1016,179 @@ fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>, String> {
     Ok(line)
 }
 
+const MAX_BYOE_STDIN_BYTES: usize = 1024 * 1024;
+
+fn warn_inline_passphrase() {
+    eprintln!(
+        "[warn] passing --passphrase inline exposes the secret in `ps`/shell history; prefer setting ${PASSPHRASE_ENV} or the interactive prompt"
+    );
+}
+
+fn warn_inline_byoe(flag: &str) {
+    eprintln!(
+        "[warn] passing {flag} inline exposes entropy in `ps`/shell history; prefer `{flag} -` or `--entropy-stdin <dice|coins|hex|text>` to read from stdin"
+    );
+}
+
+/// Read BYOE entropy input from stdin (echo-disabled prompt on a TTY, or bounded pipe read when
+/// non-interactive), keeping user-supplied entropy out of argv / `ps` / shell history.
+fn read_byoe_secret_input(label: &str) -> Result<Zeroizing<String>, String> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return read_secret_line(&format!("Enter {label} entropy: "));
+    }
+    let mut buf = Zeroizing::new(Vec::new());
+    let limit = (MAX_BYOE_STDIN_BYTES as u64).saturating_add(1);
+    stdin
+        .lock()
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} entropy from stdin: {e}"))?;
+    if buf.len() > MAX_BYOE_STDIN_BYTES {
+        return Err(format!(
+            "{label} entropy input on stdin exceeds maximum size ({MAX_BYOE_STDIN_BYTES} bytes)"
+        ));
+    }
+    let mut text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *buf))
+            .map_err(|_| format!("{label} entropy on stdin is not valid UTF-8"))?,
+    );
+    while text.ends_with('\n') || text.ends_with('\r') {
+        text.pop();
+    }
+    if text.is_empty() {
+        return Err(format!("no {label} entropy received on stdin"));
+    }
+    Ok(text)
+}
+
+fn resolve_byoe_input(flag: &str, label: &str, raw: String) -> Result<Zeroizing<String>, String> {
+    if raw == "-" {
+        read_byoe_secret_input(label)
+    } else {
+        warn_inline_byoe(flag);
+        Ok(Zeroizing::new(raw))
+    }
+}
+
+fn read_passphrase_file(path: &Path) -> Result<Zeroizing<String>, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                eprintln!(
+                    "[warn] passphrase file {} has permissive mode {:04o}; recommend `chmod 600 {}`",
+                    path.display(),
+                    mode,
+                    path.display()
+                );
+            }
+        }
+    }
+    let raw = Zeroizing::new(
+        fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --passphrase-file {}: {e}", path.display()))?,
+    );
+    let first_line = raw.lines().next().unwrap_or("");
+    let trimmed = first_line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Err(format!("passphrase file {} is empty", path.display()));
+    }
+    Ok(Zeroizing::new(trimmed.to_string()))
+}
+
+fn resolve_mine_explicit_passphrase(
+    passphrase_arg: Option<String>,
+    passphrase_env: Option<&str>,
+    passphrase_file: Option<&Path>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let explicit_sources = usize::from(passphrase_arg.is_some())
+        + usize::from(passphrase_env.is_some())
+        + usize::from(passphrase_file.is_some());
+    if explicit_sources > 1 {
+        return Err(
+            "specify at most one of --passphrase, --passphrase-env, or --passphrase-file".into(),
+        );
+    }
+    if let Some(arg) = passphrase_arg {
+        warn_inline_passphrase();
+        if arg.is_empty() {
+            return Err("passphrase cannot be empty".into());
+        }
+        return Ok(Some(Zeroizing::new(arg)));
+    }
+    if let Some(file) = passphrase_file {
+        return Ok(Some(read_passphrase_file(file)?));
+    }
+    if let Some(var_name) = passphrase_env {
+        let val = std::env::var(var_name)
+            .map_err(|_| format!("--passphrase-env variable ${var_name} is not set"))?;
+        if val.is_empty() {
+            return Err(format!("--passphrase-env variable ${var_name} is empty"));
+        }
+        return Ok(Some(Zeroizing::new(val)));
+    }
+    Ok(std::env::var(PASSPHRASE_ENV)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(Zeroizing::new))
+}
+
+/// Resolve the passphrase for auto-creating a new mining wallet when `--wallet` does not exist.
+/// Refuses silent plaintext wallet auto-creation unless `--no-encrypt` is explicitly passed.
+fn resolve_mine_new_wallet_passphrase(
+    path: &Path,
+    passphrase_arg: Option<String>,
+    passphrase_env: Option<&str>,
+    passphrase_file: Option<&Path>,
+    no_encrypt: bool,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let explicit =
+        resolve_mine_explicit_passphrase(passphrase_arg, passphrase_env, passphrase_file)?;
+    if let Some(pass) = explicit {
+        if no_encrypt {
+            return Err(
+                "cannot combine --no-encrypt with an encryption passphrase (--passphrase, --passphrase-env, --passphrase-file, or $SCRUPLE_PASSPHRASE)"
+                    .into(),
+            );
+        }
+        return Ok(Some(pass));
+    }
+    if no_encrypt {
+        return Ok(None);
+    }
+    if std::io::stdin().is_terminal() {
+        eprintln!(
+            "Mining wallet {} does not exist. Enter a passphrase to create an encrypted HD wallet (or Ctrl-C and re-run with --no-encrypt or --to <address>):",
+            path.display()
+        );
+        let first = read_secret_line("New mining wallet passphrase: ")?;
+        if first.is_empty() {
+            return Err(
+                "passphrase cannot be empty (pass --no-encrypt explicitly to create an unencrypted wallet)"
+                    .into(),
+            );
+        }
+        let second = read_secret_line("Confirm passphrase: ")?;
+        if *first != *second {
+            return Err("passphrases do not match".into());
+        }
+        return Ok(Some(first));
+    }
+    Err(format!(
+        "refusing to silently auto-create an unencrypted mining wallet at {}; pass an existing --wallet, --to <address>, --passphrase-file / --passphrase-env / ${PASSPHRASE_ENV}, explicit --no-encrypt, or create one first with `scruple wallet new --wallet {} --encrypt`",
+        path.display(),
+        path.display()
+    ))
+}
+
 /// Passphrase supplied explicitly via `--passphrase` or `$SCRUPLE_PASSPHRASE` (never prompts).
 fn explicit_passphrase(arg: Option<String>) -> Option<Zeroizing<String>> {
+    if arg.is_some() {
+        warn_inline_passphrase();
+    }
     arg.map(Zeroizing::new).or_else(|| {
         std::env::var(PASSPHRASE_ENV)
             .ok()
@@ -1232,9 +1423,9 @@ where
 /// Load an existing wallet, obtaining the passphrase from `--passphrase`/`$SCRUPLE_PASSPHRASE`
 /// or (for encrypted files) an echo-free prompt. Returns the wallet plus the passphrase to use
 /// when saving it back, so an encrypted wallet is never re-saved in plaintext.
-fn load_existing_wallet(
+fn load_existing_wallet_with_resolved_pass(
     path: &Path,
-    passphrase_arg: Option<String>,
+    explicit_pass: Option<Zeroizing<String>>,
 ) -> Result<(Wallet, bool, Option<Zeroizing<String>>), String> {
     if !path.exists() {
         return Err(format!(
@@ -1244,7 +1435,7 @@ fn load_existing_wallet(
         ));
     }
     let encrypted = Wallet::is_encrypted_file(path).map_err(|e| e.to_string())?;
-    let passphrase = match explicit_passphrase(passphrase_arg) {
+    let passphrase = match explicit_pass {
         Some(p) => Some(p),
         None if encrypted => Some(read_secret_line(&format!(
             "Passphrase for {}: ",
@@ -1254,6 +1445,13 @@ fn load_existing_wallet(
     };
     let wallet = Wallet::load(path, pass_str(&passphrase)).map_err(|e| e.to_string())?;
     Ok((wallet, encrypted, passphrase))
+}
+
+fn load_existing_wallet(
+    path: &Path,
+    passphrase_arg: Option<String>,
+) -> Result<(Wallet, bool, Option<Zeroizing<String>>), String> {
+    load_existing_wallet_with_resolved_pass(path, explicit_passphrase(passphrase_arg))
 }
 
 fn main() {
@@ -1387,31 +1585,101 @@ fn run() -> Result<(), String> {
                 entropy_coins,
                 entropy_hex,
                 entropy_text,
+                entropy_stdin,
                 no_mix_os_rng,
             } => {
                 let byoe_count = usize::from(entropy_dice.is_some())
                     + usize::from(entropy_coins.is_some())
                     + usize::from(entropy_hex.is_some())
-                    + usize::from(entropy_text.is_some());
+                    + usize::from(entropy_text.is_some())
+                    + usize::from(entropy_stdin.is_some());
                 if byoe_count > 1 {
                     return Err(
-                        "specify at most one of --entropy-dice, --entropy-coins, --entropy-hex, or --entropy-text"
+                        "specify at most one of --entropy-dice, --entropy-coins, --entropy-hex, --entropy-text, or --entropy-stdin"
                             .into(),
                     );
                 }
                 if no_mix_os_rng && byoe_count == 0 {
                     return Err(
-                        "--no-mix-os-rng requires one of --entropy-dice, --entropy-coins, --entropy-hex, or --entropy-text"
+                        "--no-mix-os-rng requires one of --entropy-dice, --entropy-coins, --entropy-hex, --entropy-text, or --entropy-stdin"
                             .into(),
                     );
                 }
                 let _wallet_lock = WalletFileLock::acquire(&wallet).map_err(|e| e.to_string())?;
                 if !wallet.exists() {
                     let mix_os_rng = !no_mix_os_rng;
-                    let (w, mnemonic, entropy_note) = if let Some(rolls) = entropy_dice.as_deref() {
+                    let (w, mnemonic, entropy_note) = if let Some(kind) = entropy_stdin {
+                        match kind {
+                            ByoeStdinKind::Dice => {
+                                let rolls = read_byoe_secret_input("dice")?;
+                                let (cnt, bits) = estimate_dice_entropy_bits(&rolls)
+                                    .map_err(|e| e.to_string())?;
+                                let ent = entropy_from_dice_rolls(&rolls, mix_os_rng)
+                                    .map_err(|e| e.to_string())?;
+                                let (w, m) = Wallet::create_from_entropy_32(ent)
+                                    .map_err(|e| e.to_string())?;
+                                let mix_lbl = if mix_os_rng {
+                                    "mixed with 32 B OS RNG"
+                                } else {
+                                    "pure BYOE"
+                                };
+                                (
+                                    w,
+                                    m,
+                                    Some(format!("dice ({cnt} rolls, {bits:.1} bits, {mix_lbl})")),
+                                )
+                            }
+                            ByoeStdinKind::Coins => {
+                                let flips = read_byoe_secret_input("coin flip")?;
+                                let (cnt, bits) = estimate_coin_entropy_bits(&flips)
+                                    .map_err(|e| e.to_string())?;
+                                let ent = entropy_from_coin_flips(&flips, mix_os_rng)
+                                    .map_err(|e| e.to_string())?;
+                                let (w, m) = Wallet::create_from_entropy_32(ent)
+                                    .map_err(|e| e.to_string())?;
+                                let mix_lbl = if mix_os_rng {
+                                    "mixed with 32 B OS RNG"
+                                } else {
+                                    "pure BYOE"
+                                };
+                                (
+                                    w,
+                                    m,
+                                    Some(format!("coins ({cnt} flips, {bits:.1} bits, {mix_lbl})")),
+                                )
+                            }
+                            ByoeStdinKind::Hex => {
+                                let hx = read_byoe_secret_input("hex")?;
+                                let ent =
+                                    entropy_from_hex(&hx, mix_os_rng).map_err(|e| e.to_string())?;
+                                let (w, m) = Wallet::create_from_entropy_32(ent)
+                                    .map_err(|e| e.to_string())?;
+                                let mix_lbl = if mix_os_rng {
+                                    "mixed with 32 B OS RNG"
+                                } else {
+                                    "pure 256-bit hex"
+                                };
+                                (w, m, Some(format!("hex ({mix_lbl})")))
+                            }
+                            ByoeStdinKind::Text => {
+                                let txt = read_byoe_secret_input("text")?;
+                                let ent = entropy_from_text(&txt, mix_os_rng)
+                                    .map_err(|e| e.to_string())?;
+                                let (w, m) = Wallet::create_from_entropy_32(ent)
+                                    .map_err(|e| e.to_string())?;
+                                let mix_lbl = if mix_os_rng {
+                                    "mixed with 32 B OS RNG"
+                                } else {
+                                    "pure BYOE"
+                                };
+                                (w, m, Some(format!("text ({} bytes, {mix_lbl})", txt.len())))
+                            }
+                        }
+                    } else if let Some(raw_rolls) = entropy_dice {
+                        let rolls = resolve_byoe_input("--entropy-dice", "dice", raw_rolls)?;
                         let (cnt, bits) =
-                            estimate_dice_entropy_bits(rolls).map_err(|e| e.to_string())?;
-                        let ent = entropy_from_dice_rolls(rolls, mix_os_rng)
+                            estimate_dice_entropy_bits(&rolls).map_err(|e| e.to_string())?;
+                        let ent = entropy_from_dice_rolls(&rolls, mix_os_rng)
                             .map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
@@ -1425,10 +1693,11 @@ fn run() -> Result<(), String> {
                             m,
                             Some(format!("dice ({cnt} rolls, {bits:.1} bits, {mix_lbl})")),
                         )
-                    } else if let Some(flips) = entropy_coins.as_deref() {
+                    } else if let Some(raw_flips) = entropy_coins {
+                        let flips = resolve_byoe_input("--entropy-coins", "coin flip", raw_flips)?;
                         let (cnt, bits) =
-                            estimate_coin_entropy_bits(flips).map_err(|e| e.to_string())?;
-                        let ent = entropy_from_coin_flips(flips, mix_os_rng)
+                            estimate_coin_entropy_bits(&flips).map_err(|e| e.to_string())?;
+                        let ent = entropy_from_coin_flips(&flips, mix_os_rng)
                             .map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
@@ -1442,8 +1711,9 @@ fn run() -> Result<(), String> {
                             m,
                             Some(format!("coins ({cnt} flips, {bits:.1} bits, {mix_lbl})")),
                         )
-                    } else if let Some(hx) = entropy_hex.as_deref() {
-                        let ent = entropy_from_hex(hx, mix_os_rng).map_err(|e| e.to_string())?;
+                    } else if let Some(raw_hx) = entropy_hex {
+                        let hx = resolve_byoe_input("--entropy-hex", "hex", raw_hx)?;
+                        let ent = entropy_from_hex(&hx, mix_os_rng).map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
                         let mix_lbl = if mix_os_rng {
@@ -1452,8 +1722,9 @@ fn run() -> Result<(), String> {
                             "pure 256-bit hex"
                         };
                         (w, m, Some(format!("hex ({mix_lbl})")))
-                    } else if let Some(txt) = entropy_text.as_deref() {
-                        let ent = entropy_from_text(txt, mix_os_rng).map_err(|e| e.to_string())?;
+                    } else if let Some(raw_txt) = entropy_text {
+                        let txt = resolve_byoe_input("--entropy-text", "text", raw_txt)?;
+                        let ent = entropy_from_text(&txt, mix_os_rng).map_err(|e| e.to_string())?;
                         let (w, m) =
                             Wallet::create_from_entropy_32(ent).map_err(|e| e.to_string())?;
                         let mix_lbl = if mix_os_rng {
@@ -1534,7 +1805,12 @@ fn run() -> Result<(), String> {
                     ));
                 }
                 let mnemonic = match mnemonic {
-                    Some(m) => Zeroizing::new(m),
+                    Some(m) => {
+                        eprintln!(
+                            "[warn] passing --mnemonic inline exposes the recovery phrase in `ps`/shell history; omit --mnemonic to enter it via stdin/prompt"
+                        );
+                        Zeroizing::new(m)
+                    }
                     None => read_secret_line("Enter 24-word recovery phrase: ")?,
                 };
                 let w = Wallet::from_mnemonic(&mnemonic, gap_limit).map_err(|e| e.to_string())?;
@@ -1573,20 +1849,18 @@ fn run() -> Result<(), String> {
                 let rpc_cookie = resolve_rpc_cookie(cookie.as_deref(), &data_dir)?;
                 let (mut w, _was_encrypted, save_pass) = load_existing_wallet(&wallet, passphrase)?;
                 let summary = w
-                    .rescan_with_seen_query(
+                    .try_rescan_with_seen_query(
                         gap_limit,
                         |hashes: &[Hash32]| {
                             let hex_hashes: Vec<String> = hashes.iter().map(hex::encode).collect();
-                            let list = rpc_fetch_utxos_chunked(&rpc, &rpc_cookie, &hex_hashes)
-                                .map_err(WalletError::Msg)?;
-                            Ok(list.into_iter().map(|s| (s.outpoint, s.utxo)).collect())
+                            let list = rpc_fetch_utxos_chunked(&rpc, &rpc_cookie, &hex_hashes)?;
+                            Ok::<_, String>(
+                                list.into_iter().map(|s| (s.outpoint, s.utxo)).collect(),
+                            )
                         },
                         |hashes: &[Hash32]| {
-                            let seen = rpc_fetch_seen_addresses_chunked(&rpc, &rpc_cookie, hashes)
-                                .map_err(WalletError::Msg)?;
-                            Ok(seen
-                                .map(|set| set.into_iter().collect())
-                                .unwrap_or_default())
+                            let seen = rpc_fetch_seen_addresses_chunked(&rpc, &rpc_cookie, hashes)?;
+                            Ok::<_, String>(seen.unwrap_or_default())
                         },
                     )
                     .map_err(|e| e.to_string())?;
@@ -2237,6 +2511,9 @@ fn run() -> Result<(), String> {
             cookie,
             wallet,
             passphrase,
+            passphrase_env,
+            passphrase_file,
+            no_encrypt,
             to,
             blocks,
             continuous,
@@ -2260,7 +2537,13 @@ fn run() -> Result<(), String> {
                     let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
                     let wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
                     let addr = if !path.exists() {
-                        let save_pass = new_wallet_passphrase(passphrase, false)?;
+                        let save_pass = resolve_mine_new_wallet_passphrase(
+                            &path,
+                            passphrase,
+                            passphrase_env.as_deref(),
+                            passphrase_file.as_deref(),
+                            no_encrypt,
+                        )?;
                         let (w, mnemonic) = Wallet::create_new();
                         let mnemonic = Zeroizing::new(mnemonic);
                         let hash = w
@@ -2283,7 +2566,13 @@ fn run() -> Result<(), String> {
                         print_mnemonic_backup(&mnemonic);
                         addr
                     } else {
-                        let (w, _, _) = load_existing_wallet(&path, passphrase)?;
+                        let explicit_pass = resolve_mine_explicit_passphrase(
+                            passphrase,
+                            passphrase_env.as_deref(),
+                            passphrase_file.as_deref(),
+                        )?;
+                        let (w, _, _) =
+                            load_existing_wallet_with_resolved_pass(&path, explicit_pass)?;
                         let k = w
                             .keys
                             .iter()
@@ -2351,12 +2640,18 @@ fn run() -> Result<(), String> {
                 (rpc_auth, addr, None)
             } else {
                 let path = wallet.unwrap_or_else(|| PathBuf::from("./wallet.json"));
-                // Acquire exclusive wallet lock BEFORE reading the RPC cookie so concurrent
-                // access is always reported cleanly even if the node cookie is absent.
+                // Acquire exclusive wallet lock BEFORE checking existence or reading the RPC cookie
+                // so concurrent access is always reported cleanly even if the node cookie is absent.
                 let wallet_lock = WalletFileLock::acquire(&path).map_err(|e| e.to_string())?;
-                let rpc_auth = resolve_rpc_auth(cookie.as_deref(), &data_dir)?;
                 if !path.exists() {
-                    let save_pass = new_wallet_passphrase(passphrase, false)?;
+                    let save_pass = resolve_mine_new_wallet_passphrase(
+                        &path,
+                        passphrase,
+                        passphrase_env.as_deref(),
+                        passphrase_file.as_deref(),
+                        no_encrypt,
+                    )?;
+                    let rpc_auth = resolve_rpc_auth(cookie.as_deref(), &data_dir)?;
                     let (mut w, mnemonic) = Wallet::create_new();
                     let mnemonic = Zeroizing::new(mnemonic);
                     let (addr, _derived) =
@@ -2384,8 +2679,14 @@ fn run() -> Result<(), String> {
                         }),
                     )
                 } else {
+                    let rpc_auth = resolve_rpc_auth(cookie.as_deref(), &data_dir)?;
+                    let explicit_pass = resolve_mine_explicit_passphrase(
+                        passphrase,
+                        passphrase_env.as_deref(),
+                        passphrase_file.as_deref(),
+                    )?;
                     let (mut w, _was_encrypted, save_pass) =
-                        load_existing_wallet(&path, passphrase)?;
+                        load_existing_wallet_with_resolved_pass(&path, explicit_pass)?;
                     let (addr, derived) =
                         resolve_unused_mining_address_rpc(&mut w, &rpc, &rpc_auth.token)?;
                     if derived {
@@ -2828,7 +3129,8 @@ fn run() -> Result<(), String> {
             }
 
             // Persist pending spend & derived change key BEFORE broadcasting so a crash
-            // right after broadcast cannot lose the double-spend lock; roll back on RPC error.
+            // right after broadcast cannot lose the double-spend lock; roll back ONLY when
+            // the RPC call failed pre-transmit or was explicitly rejected by the server.
             let prev_pending = w.pending_spent.clone();
             let prev_raw = w.pending_tx_raw.clone();
             let prev_history_len = w.tx_history.len();
@@ -2843,20 +3145,38 @@ fn run() -> Result<(), String> {
                     format!("failed to persist pending spend to wallet before broadcast: {e}")
                 })?;
 
+            let txid_hex = hex::encode(tx.txid());
             let raw = tx.to_bytes();
-            let res = match call_rpc(
+            let res = match call_rpc_classified(
                 &rpc,
                 "submit_tx",
                 serde_json::json!({ "tx_hex": hex::encode(&raw), "fast_fluff": fast_fluff }),
                 Some(&rpc_cookie),
             ) {
                 Ok(r) => r,
-                Err(e) => {
+                Err(RpcCallError::PreTransmit(e)) | Err(RpcCallError::ServerRejected(e)) => {
                     w.pending_spent = prev_pending;
                     w.pending_tx_raw = prev_raw;
                     w.tx_history.truncate(prev_history_len);
-                    let _ = w.save_with_passphrase(&wallet, pass_str(&save_pass));
+                    if let Err(save_err) = w.save_with_passphrase(&wallet, pass_str(&save_pass)) {
+                        return Err(format!(
+                            "broadcast failed ({e}); additionally failed to roll back pending spend in {}: {save_err}",
+                            wallet.display()
+                        ));
+                    }
                     return Err(e);
+                }
+                Err(RpcCallError::AmbiguousPostTransmit(e)) => {
+                    eprintln!(
+                        "[warn] RPC submit_tx status is AMBIGUOUS after transmit for txid {txid_hex}: {e}"
+                    );
+                    eprintln!(
+                        "[warn] Keeping pending_spent lock in {} to prevent accidental double-spend; verify node status for {txid_hex} before retrying (or run `scruple wallet clear-pending` only if confirmed absent).",
+                        wallet.display()
+                    );
+                    return Err(format!(
+                        "ambiguous broadcast result for txid {txid_hex} (pending spend lock preserved): {e}"
+                    ));
                 }
             };
 
@@ -2971,21 +3291,39 @@ fn run() -> Result<(), String> {
                     format!("failed to persist RBF fee bump to wallet before broadcast: {e}")
                 })?;
 
+            let bump_txid_hex = hex::encode(bump.tx.txid());
             let bump_raw = bump.to_bytes();
-            let res = match call_rpc(
+            let res = match call_rpc_classified(
                 &rpc,
                 "bump_tx",
                 serde_json::json!({ "bump_hex": hex::encode(&bump_raw) }),
                 Some(&rpc_cookie),
             ) {
                 Ok(r) => r,
-                Err(e) => {
+                Err(RpcCallError::PreTransmit(e)) | Err(RpcCallError::ServerRejected(e)) => {
                     w.pending_spent = prev_pending;
                     w.pending_tx_raw = prev_raw;
                     w.tx_statuses = prev_statuses;
                     w.tx_history.truncate(prev_history_len);
-                    let _ = w.save_with_passphrase(&wallet, pass_str(&save_pass));
+                    if let Err(save_err) = w.save_with_passphrase(&wallet, pass_str(&save_pass)) {
+                        return Err(format!(
+                            "RBF bump failed ({e}); additionally failed to roll back pending state in {}: {save_err}",
+                            wallet.display()
+                        ));
+                    }
                     return Err(e);
+                }
+                Err(RpcCallError::AmbiguousPostTransmit(e)) => {
+                    eprintln!(
+                        "[warn] RPC bump_tx status is AMBIGUOUS after transmit for replacement txid {bump_txid_hex}: {e}"
+                    );
+                    eprintln!(
+                        "[warn] Keeping pending_spent lock in {} to prevent accidental double-spend; verify node status for {bump_txid_hex} (and original {txid_norm}) before retrying.",
+                        wallet.display()
+                    );
+                    return Err(format!(
+                        "ambiguous bump_tx result for replacement txid {bump_txid_hex} (pending spend lock preserved): {e}"
+                    ));
                 }
             };
 

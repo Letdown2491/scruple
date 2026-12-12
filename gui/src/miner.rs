@@ -33,12 +33,32 @@ pub struct SavedPoolEntry {
     pub custom_address: String,
 }
 
+/// Load saved pools from `pools.json`, dropping any entry whose URL fails
+/// [`validate_pool_url`] (e.g. hand-edited `http://` or malformed URLs), so every
+/// loaded entry is a normalized `ws://`/`wss://` URL that the plaintext-warning and
+/// miner paths agree on.
 pub fn load_saved_pools(data_dir: &Path) -> Vec<SavedPoolEntry> {
     let path = data_dir.join(POOLS_FILENAME);
-    match fs::read_to_string(&path) {
+    let parsed = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<Vec<SavedPoolEntry>>(&raw).unwrap_or_default(),
         Err(_) => Vec::new(),
-    }
+    };
+    parsed
+        .into_iter()
+        .filter_map(|mut entry| match validate_pool_url(&entry.url) {
+            Ok(normalized) => {
+                entry.url = normalized;
+                Some(entry)
+            }
+            Err(e) => {
+                eprintln!(
+                    "[gui] ignoring saved pool with invalid URL: {}",
+                    scruple::pool::sanitize_pool_display_str(&e, 160)
+                );
+                None
+            }
+        })
+        .collect()
 }
 
 pub fn save_pools_atomic(data_dir: &Path, pools: &[SavedPoolEntry]) -> Result<(), String> {
@@ -771,6 +791,37 @@ mod tests {
         }];
         save_pools_atomic(&dir, &entries).unwrap();
         assert_eq!(load_saved_pools(&dir), entries);
+
+        // SEC-24: hand-edited / legacy entries with http:// or malformed URLs are dropped,
+        // and surviving URLs are normalized.
+        let mixed = vec![
+            SavedPoolEntry {
+                name: "Plain HTTP".into(),
+                url: "http://pool.example.com/ws".into(),
+                worker: String::new(),
+                custom_address: String::new(),
+            },
+            SavedPoolEntry {
+                name: "Garbage".into(),
+                url: "wss://bad host/ws".into(),
+                worker: String::new(),
+                custom_address: String::new(),
+            },
+            SavedPoolEntry {
+                name: "Padded".into(),
+                url: "  ws://pool.example.com:8334/ws  ".into(),
+                worker: String::new(),
+                custom_address: String::new(),
+            },
+        ];
+        save_pools_atomic(&dir, &mixed).unwrap();
+        let loaded = load_saved_pools(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Padded");
+        assert_eq!(loaded[0].url, "ws://pool.example.com:8334/ws");
+        assert!(scruple::pool::is_unencrypted_remote_pool_url(
+            &loaded[0].url
+        ));
         let _ = fs::remove_dir_all(&dir);
 
         // Regression test: an invalid reward address causes run_pool_miner_with_telemetry to

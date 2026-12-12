@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::chain::{ChainError, ChainState, MempoolTxPreflight, RbfBumpPreflight};
 use crate::codec::Decoder;
 use crate::crypto::Hash32;
-use crate::params::{MAX_BLOCK_SIZE, MAX_TX_SIZE, P2P_MAGIC};
+use crate::params::{Network, MAX_BLOCK_SIZE, MAX_TX_SIZE, P2P_MAGIC};
 use crate::pow::RandomXEngine;
 use crate::types::{
     Block, BlockHeader, DoubleSpendProof, Transaction, TxBump, MAX_RBF_SHRINK_PROOFS,
@@ -79,6 +79,8 @@ pub const MAX_HEADERS_PER_MSG: usize = 512;
 pub const MAX_LOCATOR_HASHES: usize = 64;
 pub const MAX_PEERS_PER_MSG: usize = 64;
 pub const MAX_KNOWN_ADDRS: usize = 1_024;
+/// Maximum number of non-seed entries stored in `known_addrs` per `/16` IPv4 or `/32` IPv6 bucket.
+pub const MAX_KNOWN_ADDRS_PER_SUBNET: usize = 16;
 pub const PEERS_FILENAME: &str = "peers.json";
 pub const MAX_PERSISTED_PEERS: usize = 256;
 pub const MAX_INFLIGHT_BLOCKS_PER_PEER: usize = 16;
@@ -137,9 +139,11 @@ pub const SCORE_PRE_HELLO_MSG: u32 = 25;
 pub const SCORE_ORPHAN_HEADER_SPAM: u32 = 20;
 pub const SCORE_BLOCK_STALL: u32 = 25;
 
-/// Dandelion++ defaults (10-minute epoch, 20-second embargo).
+/// Dandelion++ defaults (10-minute epoch, randomized 10–30s embargo centered at 20s).
 pub const DEFAULT_DANDELION_EPOCH: Duration = Duration::from_secs(600);
 pub const DEFAULT_DANDELION_EMBARGO: Duration = Duration::from_secs(20);
+pub const DEFAULT_DANDELION_EMBARGO_MIN: Duration = Duration::from_secs(10);
+pub const DEFAULT_DANDELION_EMBARGO_MAX: Duration = Duration::from_secs(30);
 pub const DEFAULT_DANDELION_STEM_PROB: f64 = 0.85;
 
 // ---------------------------------------------------------------------------
@@ -208,6 +212,23 @@ pub struct DandelionConfig {
     pub epoch_duration: Duration,
     pub embargo_duration: Duration,
     pub stem_probability: f64,
+}
+
+impl DandelionConfig {
+    /// Sample a randomized per-transaction embargo duration uniformly from
+    /// `[embargo_duration / 2, embargo_duration + embargo_duration / 2]` (i.e. `10..=30s`
+    /// for the default `20s` embargo) so observers cannot correlate origination timestamps
+    /// against a deterministic fixed embargo delay.
+    pub fn sample_embargo_duration(&self) -> Duration {
+        let base_ms = self.embargo_duration.as_millis() as u64;
+        if base_ms == 0 {
+            return self.embargo_duration;
+        }
+        let min_ms = base_ms / 2;
+        let max_ms = base_ms.saturating_add(base_ms / 2).max(min_ms);
+        let sampled_ms = rand::thread_rng().gen_range(min_ms..=max_ms);
+        Duration::from_millis(sampled_ms)
+    }
 }
 
 impl Default for DandelionConfig {
@@ -710,6 +731,20 @@ pub fn resolve_dns_seed(seed: &str) -> Result<Vec<SocketAddr>, String> {
     Ok(out)
 }
 
+/// Resolve a DNS seed (`host:port`) and filter out non-globally-routable IPs (RFC-1918,
+/// loopback, link-local, CGNAT, ULA, etc.) on Mainnet and Testnet to prevent DNS-poisoned
+/// seeds from steering outbound dials to local/internal services.
+pub fn resolve_dns_seed_for_network(
+    seed: &str,
+    network: Network,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut addrs = resolve_dns_seed(seed)?;
+    if matches!(network, Network::Mainnet | Network::Testnet) {
+        addrs.retain(|sa| is_globally_routable_ip(sa.ip()));
+    }
+    Ok(addrs)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedPeers {
     version: u32,
@@ -1060,6 +1095,7 @@ struct BanEntry {
 struct KnownAddrInfo {
     is_seed: bool,
     is_dns_seed: bool,
+    tried: bool,
     failures: u32,
     next_retry: Instant,
     last_added: Instant,
@@ -1197,6 +1233,7 @@ fn pick_random_peer(sessions: &HashMap<u64, PeerSession>, exclude: Option<u64>) 
 }
 
 struct P2pState {
+    network: Network,
     effective_listen_addr: String,
     external_addr: Option<String>,
     external_sock_addrs: Vec<SocketAddr>,
@@ -1829,16 +1866,73 @@ impl P2pState {
             }
             return false;
         }
+        if !is_seed {
+            if let Some(sub) = addr
+                .parse::<SocketAddr>()
+                .ok()
+                .and_then(|sa| peer_subnet_key(sa.ip()))
+            {
+                let mut subnet_count = 0usize;
+                let mut subnet_victim: Option<(String, u32, Instant)> = None;
+                for (k, info) in &self.known_addrs {
+                    if info.is_seed {
+                        continue;
+                    }
+                    let same_sub = k
+                        .parse::<SocketAddr>()
+                        .ok()
+                        .and_then(|sa| peer_subnet_key(sa.ip()))
+                        == Some(sub);
+                    if !same_sub {
+                        continue;
+                    }
+                    subnet_count += 1;
+                    // Only evict unproven entries with failures inside a full subnet bucket.
+                    if !info.tried && info.failures > 0 {
+                        let replace = match &subnet_victim {
+                            None => true,
+                            Some((_, vf, vl)) => {
+                                info.failures > *vf
+                                    || (info.failures == *vf && info.last_added < *vl)
+                            }
+                        };
+                        if replace {
+                            subnet_victim = Some((k.clone(), info.failures, info.last_added));
+                        }
+                    }
+                }
+                if subnet_count >= MAX_KNOWN_ADDRS_PER_SUBNET {
+                    match subnet_victim {
+                        Some((vk, _, _)) => {
+                            self.known_addrs.remove(&vk);
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
         if self.known_addrs.len() >= MAX_KNOWN_ADDRS {
-            // Prefer evicting non-seed addresses with dial failures, then oldest non-seed.
+            // Prefer evicting unproven (`!tried`) non-seed addresses before `tried` peers,
+            // prioritizing entries with dial failures, then oldest `last_added`.
+            // Unproven gossip cannot evict healthy (`failures == 0`) `tried` peers.
             let victim = self
                 .known_addrs
                 .iter()
-                .filter(|(_, info)| !info.is_seed)
+                .filter(|(_, info)| !info.is_seed && !info.tried)
                 .max_by(|a, b| {
                     a.1.failures
                         .cmp(&b.1.failures)
                         .then_with(|| b.1.last_added.cmp(&a.1.last_added))
+                })
+                .or_else(|| {
+                    self.known_addrs
+                        .iter()
+                        .filter(|(_, info)| !info.is_seed && (is_seed || info.failures > 0))
+                        .max_by(|a, b| {
+                            a.1.failures
+                                .cmp(&b.1.failures)
+                                .then_with(|| b.1.last_added.cmp(&a.1.last_added))
+                        })
                 })
                 .map(|(k, _)| k.clone());
             match victim {
@@ -1853,6 +1947,7 @@ impl P2pState {
             KnownAddrInfo {
                 is_seed,
                 is_dns_seed: is_dns_seed && !is_seed,
+                tried: false,
                 failures: 0,
                 next_retry: now,
                 last_added: now,
@@ -1882,6 +1977,7 @@ impl P2pState {
 
     fn record_dial_success(&mut self, addr: &str) {
         if let Some(info) = self.known_addrs.get_mut(addr) {
+            info.tried = true;
             info.failures = 0;
             info.next_retry = Instant::now();
         }
@@ -2004,6 +2100,7 @@ impl NodeContext {
 
     pub fn new_with_config(chain: ChainState, config: NodeContextConfig) -> Arc<Self> {
         let p2p_magic = chain.params.p2p_magic;
+        let network = chain.params.network;
         let listen_addr = config.listen_addr;
         let seed_mode = config.seed_mode;
         let default_max_in = if seed_mode {
@@ -2037,6 +2134,7 @@ impl NodeContext {
         }
 
         let mut state = P2pState {
+            network,
             effective_listen_addr: listen_addr.clone(),
             external_addr,
             external_sock_addrs,
@@ -2156,9 +2254,13 @@ impl NodeContext {
     /// community peers are connected). Returns the number of newly added candidate addresses.
     pub fn enqueue_resolved_dns_addrs(&self, addrs: &[SocketAddr]) -> usize {
         let mut st = self.state.lock().unwrap();
+        let require_routable = matches!(st.network, Network::Mainnet | Network::Testnet);
         let mut added = 0usize;
         for &sa in addrs {
             if sa.port() == 0 || sa.ip().is_unspecified() || sa.ip().is_multicast() {
+                continue;
+            }
+            if require_routable && !is_globally_routable_ip(sa.ip()) {
                 continue;
             }
             let addr_str = sa.to_string();
@@ -2209,9 +2311,9 @@ impl NodeContext {
         // Resolve hostname external_addr first so we never self-dial our own DNS A/AAAA record.
         self.resolve_external_addr_hostname();
 
-        let seeds = {
+        let (seeds, network) = {
             let st = self.state.lock().unwrap();
-            st.dns_seeds.clone()
+            (st.dns_seeds.clone(), st.network)
         };
         if seeds.is_empty() {
             return 0;
@@ -2222,7 +2324,7 @@ impl NodeContext {
             if self.is_shutdown() {
                 break;
             }
-            match resolve_dns_seed(&seed) {
+            match resolve_dns_seed_for_network(&seed, network) {
                 Ok(addrs) => {
                     let added = self.enqueue_resolved_dns_addrs(&addrs);
                     total_added += added;
@@ -2802,7 +2904,7 @@ impl NodeContext {
                 None
             };
             if let Some(tid) = target_id {
-                let embargo = dandelion.config.embargo_duration;
+                let embargo = dandelion.config.sample_embargo_duration();
                 dandelion.stem_pool.entry(txid).or_insert(StemEntry {
                     tx: tx.clone(),
                     embargo_deadline: now + embargo,
@@ -2816,7 +2918,7 @@ impl NodeContext {
             }
             // No connected peers yet during local origination: keep in stem pool so embargo fluffs once connected.
             if exclude_sender.is_none() && can_queue_stem {
-                let embargo = dandelion.config.embargo_duration;
+                let embargo = dandelion.config.sample_embargo_duration();
                 dandelion.stem_pool.entry(txid).or_insert(StemEntry {
                     tx: tx.clone(),
                     embargo_deadline: now + embargo,
@@ -2931,19 +3033,27 @@ impl NodeContext {
     /// Periodically expire stale mempool entries (TTL) and rebroadcast unconfirmed transactions
     /// so transactions originated during temporary isolation or dropped by busy peers converge.
     fn maintain_mempool_and_rebroadcast(&self) {
+        let (has_peers, stem_txids) = {
+            let st = self.state.lock().unwrap();
+            let has_peers = !st.sessions.is_empty();
+            let stem_txids: HashSet<Hash32> = if has_peers {
+                st.dandelion.stem_pool.keys().copied().collect()
+            } else {
+                HashSet::new()
+            };
+            (has_peers, stem_txids)
+        };
         let txs_to_rebroadcast: Vec<Transaction> = {
             let mut chain = self.chain.lock().unwrap();
             let _ = chain.prune_expired_mempool();
+            if !has_peers {
+                return;
+            }
             let now = Instant::now();
             // Only rebroadcast txs that have been sitting in mempool for at least 60s
-            // (avoids interfering with fresh Dandelion++ stem phases).
-            chain
-                .mempool_entries()
-                .into_iter()
-                .filter(|e| now.duration_since(e.received_at) >= Duration::from_secs(60))
-                .take(64)
-                .map(|e| e.tx)
-                .collect()
+            // (avoids interfering with fresh Dandelion++ stem phases), excluding stem-pool
+            // txids BEFORE taking the oldest-rebroadcast 64 entries and cloning ONLY those.
+            chain.take_mempool_rebroadcast_batch(now, Duration::from_secs(60), &stem_txids, 64)
         };
         if txs_to_rebroadcast.is_empty() {
             return;
@@ -4196,7 +4306,12 @@ fn handle_frame(
                 .unwrap_or(false);
             if is_inbound {
                 // Hairpin-NAT self-connection check: if an active outbound session on this node
-                // sent this exact 64-bit random PING nonce, we connected back to our own listener.
+                // sent this exact 64-bit random PING nonce AND the inbound connection came from
+                // the same IP as that outbound session, we connected back to our own listener.
+                // Requiring IP equality prevents an off-IP peer reflecting an outbound nonce from
+                // blacklisting `external_sock_addrs`, pruning `known_addrs`, or dropping an
+                // unrelated outbound peer.
+                let canon_remote = canonical_ip(remote_ip);
                 let self_peer = st
                     .sessions
                     .values()
@@ -4204,6 +4319,7 @@ fn handle_frame(
                         s.id != session_id
                             && s.direction == PeerDirection::Outbound
                             && s.pending_ping.map(|(expected, _)| expected) == Some(nonce)
+                            && canonical_ip(s.remote_addr.ip()) == canon_remote
                     })
                     .map(|s| (s.id, s.remote_addr, s.dial_addr.clone()));
                 if let Some((other_id, other_remote, other_dial)) = self_peer {
@@ -5390,8 +5506,9 @@ mod tests {
         // Before embargo expires, tick_dandelion does not fluff.
         assert_eq!(ctx.tick_dandelion(), 0);
 
-        // Simulate black-hole stem peer: wait past embargo, tick_dandelion fluffs to ALL peers!
-        thread::sleep(Duration::from_millis(100));
+        // Simulate black-hole stem peer: wait past max randomized embargo (1.5 * 80ms = 120ms),
+        // tick_dandelion fluffs to ALL peers!
+        thread::sleep(Duration::from_millis(135));
         assert_eq!(ctx.tick_dandelion(), 1);
         assert_eq!(ctx.dandelion_stem_pool_len(), 0);
         assert!(ctx.dandelion_is_fluffed(&txid));
@@ -7508,9 +7625,11 @@ mod tests {
         let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
 
         // Simulate a hairpin-NAT self-connection where the pre-connect self-IP check didn't match
-        // (e.g. EC2 private VPC IP vs Elastic public IP) by registering an outbound session to our
-        // own listener under a simulated public SocketAddr with an initial random PING nonce.
-        let simulated_public: SocketAddr = "203.0.113.88:18333".parse().unwrap();
+        // (different external port mapped to our listener on the same IP) by registering an outbound
+        // session to our own listener under a distinct port with an initial random PING nonce.
+        let simulated_port = if bound.port() == 18333 { 18334 } else { 18333 };
+        let simulated_public: SocketAddr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), simulated_port);
         ctx.state
             .lock()
             .unwrap()
@@ -8860,5 +8979,386 @@ mod tests {
         assert!(!ctx.is_banned(lo6));
         assert!(ctx.ban_list().is_empty());
         assert!(!ctx.unban_key("not-an-ip"));
+    }
+
+    #[test]
+    fn sec17_maintain_mempool_and_rebroadcast_excludes_stem_and_rotates_all_txs() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+
+        // Attach a mock peer session channel with a background drainer (mirroring the real writer
+        // thread that decrements `queued_frames`/`queued_bytes`) to observe rebroadcasted frames.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let laddr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(laddr).unwrap();
+        let _server = listener.accept().unwrap();
+        let (tx_ch, rx_ch) = mpsc::sync_channel::<Frame>(256);
+        let queued_frames = Arc::new(AtomicUsize::new(0));
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let qf_drain = Arc::clone(&queued_frames);
+        let qb_drain = Arc::clone(&queued_bytes);
+        let (obs_tx, obs_rx) = mpsc::channel::<Frame>();
+        let drainer = thread::spawn(move || {
+            while let Ok((kind, payload)) = rx_ch.recv() {
+                qf_drain.fetch_sub(1, Ordering::Relaxed);
+                qb_drain.fetch_sub(payload.len(), Ordering::Relaxed);
+                let _ = obs_tx.send((kind, payload));
+            }
+        });
+        let now = Instant::now();
+        {
+            let mut st = ctx.state.lock().unwrap();
+            st.sessions.insert(
+                1,
+                PeerSession {
+                    id: 1,
+                    remote_addr: laddr,
+                    dial_addr: None,
+                    advertised_addr: None,
+                    hello_received: true,
+                    peers_received: 0,
+                    direction: PeerDirection::Outbound,
+                    is_dns_seed: false,
+                    served_peers: false,
+                    last_sync_served: None,
+                    tx: tx_ch,
+                    queued_frames,
+                    queued_bytes,
+                    get_block_window: (now, 0),
+                    get_block_bytes_window: (now, 0),
+                    recent_served_blocks: HashMap::new(),
+                    unsolicited_block_window: (now, 0),
+                    get_headers_window: (now, 0),
+                    get_peers_window: (now, 0),
+                    headers_window: (now, 0),
+                    tx_window: (now, 0),
+                    shutdown_stream: client,
+                    claimed_height: 0,
+                    verified_height: 0,
+                    best_hash: [0u8; 32],
+                    connected_at: now,
+                    last_seen: now,
+                    pending_ping: None,
+                    last_rtt_ms: None,
+                    inflight_blocks: HashMap::new(),
+                    inflight_timeouts: 0,
+                    consecutive_inflight_timeouts: 0,
+                    blocks_delivered: 0,
+                },
+            );
+        }
+
+        // Seed 70 older stem-pool txs + 30 eligible txs aged > 60s into mempool.
+        // Using 30 eligible txs stays under `PEER_SEND_BACKPRESSURE_FRAMES` (32) so all 30 are
+        // delivered deterministically in one burst without thread-scheduling flakiness, while the
+        // 70 older stem-pool txs prove stem exclusion happens BEFORE taking the batch of 64.
+        let mut stem_txids = HashSet::new();
+        let mut eligible_txids = HashSet::new();
+        let old_time = Instant::now() - Duration::from_secs(180);
+        {
+            let mut chain = ctx.chain.lock().unwrap();
+            let mut st = ctx.state.lock().unwrap();
+            for i in 0u64..70 {
+                let tx = Transaction::new_coinbase(100 + i, [0x11; 32], 10_000 + i);
+                let txid = tx.txid();
+                stem_txids.insert(txid);
+                st.dandelion.stem_pool.insert(
+                    txid,
+                    StemEntry {
+                        tx: tx.clone(),
+                        embargo_deadline: Instant::now() + Duration::from_secs(60),
+                    },
+                );
+                chain.test_insert_mempool_entry(tx, old_time - Duration::from_secs(60));
+            }
+            for i in 0u64..30 {
+                let tx = Transaction::new_coinbase(500 + i, [0x22; 32], 20_000 + i);
+                let txid = tx.txid();
+                eligible_txids.insert(txid);
+                chain.test_insert_mempool_entry(tx, old_time);
+            }
+        }
+
+        // Single tick must emit all 30 eligible txs and ZERO of the 70 older stem-pool txs!
+        ctx.maintain_mempool_and_rebroadcast();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if ctx.state.lock().unwrap().sessions[&1]
+                .queued_frames
+                .load(Ordering::Relaxed)
+                == 0
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        ctx.state.lock().unwrap().sessions.clear();
+        drainer.join().unwrap();
+
+        let mut seen = HashSet::new();
+        while let Ok((kind, payload)) = obs_rx.try_recv() {
+            assert_eq!(kind, MSG_TX_FLUFF);
+            let tx = Transaction::from_bytes(&payload).unwrap();
+            let txid = tx.txid();
+            assert!(
+                !stem_txids.contains(&txid),
+                "stem-pool tx must never be rebroadcast via maintain_mempool_and_rebroadcast"
+            );
+            seen.insert(txid);
+        }
+        assert_eq!(seen, eligible_txids);
+
+        // Also confirm `last_rebroadcast_at` was updated for eligible txs and left `None` for stem txs.
+        let entries = ctx.chain.lock().unwrap().mempool_entries();
+        for e in entries {
+            let id = e.tx.txid();
+            if eligible_txids.contains(&id) {
+                assert!(e.last_rebroadcast_at.is_some());
+            } else if stem_txids.contains(&id) {
+                assert!(e.last_rebroadcast_at.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn sec19_off_ip_reflected_ping_nonce_does_not_disconnect_or_blacklist_outbound() {
+        let params = NetworkParams::for_network(Network::Devnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let bound = start_p2p_with_addr(Arc::clone(&ctx)).unwrap();
+
+        // Register an outbound session to an external peer IP (`203.0.113.88:18333`) with a
+        // known pending PING nonce.
+        let target_remote: SocketAddr = "203.0.113.88:18333".parse().unwrap();
+        ctx.state
+            .lock()
+            .unwrap()
+            .add_known_addr(target_remote.to_string(), false);
+        let outbound_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outbound_sock = outbound_listener.local_addr().unwrap();
+        let outbound_stream = TcpStream::connect(outbound_sock).unwrap();
+        let (_outbound_peer_side, _) = outbound_listener.accept().unwrap();
+        let self_nonce: u64 = 0xDEAD_BEEF_1122_3344;
+        let outbound_id = register_session(
+            Arc::clone(&ctx),
+            outbound_stream,
+            target_remote,
+            PeerDirection::Outbound,
+            Some(target_remote.to_string()),
+            vec![(MSG_PING, self_nonce.to_le_bytes().to_vec())],
+        )
+        .unwrap();
+
+        // An inbound peer from a DIFFERENT IP (127.0.0.1 != 203.0.113.88) connects and reflects
+        // the exact pre-HELLO `MSG_PING(self_nonce)`.
+        let mut attacker = TcpStream::connect(bound).unwrap();
+        attacker
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write_frame_with_magic(
+            &mut attacker,
+            params.p2p_magic,
+            MSG_PING,
+            &self_nonce.to_le_bytes(),
+        )
+        .unwrap();
+
+        // Node MUST treat it as a normal PING (returning MSG_PONG after its initial MSG_HELLO)
+        // and NOT drop/blacklist the outbound session on `203.0.113.88:18333`.
+        let mut got_pong = false;
+        for _ in 0..4 {
+            let (kind, payload) = read_frame_with_magic(&mut attacker, params.p2p_magic).unwrap();
+            if kind == MSG_PONG {
+                assert_eq!(payload, self_nonce.to_le_bytes().to_vec());
+                got_pong = true;
+                break;
+            }
+        }
+        assert!(got_pong, "off-IP reflected PING should receive normal PONG");
+
+        let st = ctx.state.lock().unwrap();
+        assert!(
+            st.sessions.contains_key(&outbound_id),
+            "off-IP reflected PING must NOT disconnect unrelated outbound session"
+        );
+        assert!(
+            !st.external_sock_addrs.contains(&target_remote),
+            "off-IP reflected PING must NOT record target in external_sock_addrs"
+        );
+        assert!(
+            st.known_addrs.contains_key(&target_remote.to_string()),
+            "off-IP reflected PING must NOT prune target from known_addrs"
+        );
+        drop(st);
+        ctx.shutdown();
+    }
+
+    #[test]
+    fn sec20_known_addrs_tried_eviction_priority_and_per_subnet_bucket_cap() {
+        let params = NetworkParams::for_network(Network::Mainnet);
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(params),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+
+        let mut st = ctx.state.lock().unwrap();
+
+        // 1. Per-/16 IPv4 bucket cap in `known_addrs`: flooding 64 addresses in 198.51.0.0/16
+        //    must cap at MAX_KNOWN_ADDRS_PER_SUBNET.
+        let mut v4_added = 0usize;
+        for i in 1u8..=64u8 {
+            if st.add_known_addr(format!("198.51.1.{i}:18333"), false) {
+                v4_added += 1;
+            }
+        }
+        assert_eq!(v4_added, MAX_KNOWN_ADDRS_PER_SUBNET);
+
+        // 2. Per-/32 IPv6 bucket cap in `known_addrs`: flooding 64 addresses in 2001:db8::/32
+        //    must cap at MAX_KNOWN_ADDRS_PER_SUBNET.
+        let mut v6_added = 0usize;
+        for i in 1u16..=64u16 {
+            if st.add_known_addr(format!("[2001:db8::{i:x}]:18333"), false) {
+                v6_added += 1;
+            }
+        }
+        assert_eq!(v6_added, MAX_KNOWN_ADDRS_PER_SUBNET);
+
+        // 3. Add 12 handshaked `tried` peers across distinct /16 subnets, then flood 2,048
+        //    unproven gossiped addresses across diverse /16 subnets.
+        let mut tried_addrs = Vec::new();
+        for a in 1u8..=12u8 {
+            let addr = format!("45.{a}.1.1:18333");
+            assert!(st.add_known_addr(addr.clone(), false));
+            st.record_dial_success(&addr);
+            assert!(st.known_addrs[&addr].tried);
+            tried_addrs.push(addr);
+        }
+
+        for hi in 50u8..=180u8 {
+            for lo in 1u8..=16u8 {
+                let _ = st.add_known_addr(format!("{hi}.{lo}.1.1:18333"), false);
+            }
+        }
+        assert!(st.known_addrs.len() <= MAX_KNOWN_ADDRS);
+        for addr in &tried_addrs {
+            assert!(
+                st.known_addrs.contains_key(addr),
+                "flooding unproven addresses must NEVER evict tried peer {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn sec21_dns_seed_filters_non_globally_routable_ips_on_mainnet_and_testnet() {
+        // Direct network-aware DNS seed resolution rejects loopback on Mainnet/Testnet,
+        // allows loopback on Devnet, and allows globally routable IPs on all networks.
+        assert!(
+            resolve_dns_seed_for_network("127.0.0.1:18333", Network::Mainnet)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            resolve_dns_seed_for_network("127.0.0.1:28333", Network::Testnet)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            resolve_dns_seed_for_network("127.0.0.1:18333", Network::Devnet).unwrap(),
+            vec!["127.0.0.1:18333".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve_dns_seed_for_network("198.51.100.10:18333", Network::Mainnet).unwrap(),
+            vec!["198.51.100.10:18333".parse::<SocketAddr>().unwrap()]
+        );
+
+        let mixed: Vec<SocketAddr> = vec![
+            "10.0.0.1:18333".parse().unwrap(),
+            "172.16.0.1:18333".parse().unwrap(),
+            "192.168.1.5:18333".parse().unwrap(),
+            "169.254.169.254:18333".parse().unwrap(),
+            "100.64.0.1:18333".parse().unwrap(),
+            "127.0.0.1:18333".parse().unwrap(),
+            "[::1]:18333".parse().unwrap(),
+            "[fe80::1]:18333".parse().unwrap(),
+            "[fc00::1]:18333".parse().unwrap(),
+            "[::ffff:192.168.1.1]:18333".parse().unwrap(),
+            "198.51.100.42:18333".parse().unwrap(),
+            "[2001:db8::42]:18333".parse().unwrap(),
+        ];
+
+        for net in [Network::Mainnet, Network::Testnet] {
+            let ctx = NodeContext::new(
+                ChainState::new_in_memory(NetworkParams::for_network(net)),
+                "127.0.0.1:0".into(),
+                vec![],
+            );
+            let added = ctx.enqueue_resolved_dns_addrs(&mixed);
+            assert_eq!(added, 2, "only globally routable IPs allowed on {net:?}");
+            let peers = ctx.peer_list();
+            assert!(peers.contains(&"198.51.100.42:18333".to_string()));
+            assert!(peers.contains(&"[2001:db8::42]:18333".to_string()));
+            assert!(!peers.contains(&"10.0.0.1:18333".to_string()));
+            assert!(!peers.contains(&"169.254.169.254:18333".to_string()));
+            assert!(!peers.contains(&"127.0.0.1:18333".to_string()));
+        }
+    }
+
+    #[test]
+    fn sec33_dandelion_embargo_duration_is_randomized_within_10_to_30s() {
+        let cfg = DandelionConfig::default();
+        assert_eq!(cfg.embargo_duration, Duration::from_secs(20));
+
+        let mut distinct = HashSet::new();
+        for _ in 0..128 {
+            let d = cfg.sample_embargo_duration();
+            assert!(
+                d >= DEFAULT_DANDELION_EMBARGO_MIN && d <= DEFAULT_DANDELION_EMBARGO_MAX,
+                "sampled embargo {d:?} outside 10..=30s"
+            );
+            distinct.insert(d.as_millis());
+        }
+        assert!(
+            distinct.len() >= 20,
+            "expected varied randomized embargo durations, got only {} distinct values",
+            distinct.len()
+        );
+
+        // Also verify distinct txs entering stem_pool receive varied deadlines within 10..=30s.
+        let ctx = NodeContext::new(
+            ChainState::new_in_memory(NetworkParams::for_network(Network::Devnet)),
+            "127.0.0.1:0".into(),
+            vec![],
+        );
+        let t0 = Instant::now();
+        for i in 0u64..32 {
+            let tx = Transaction::new_coinbase(1_000 + i, [0x33; 32], 50_000 + i);
+            ctx.relay_tx(&tx, true);
+        }
+        let st = ctx.state.lock().unwrap();
+        assert_eq!(st.dandelion.stem_pool.len(), 32);
+        let mut min_dl = None;
+        let mut max_dl = None;
+        for entry in st.dandelion.stem_pool.values() {
+            let rel = entry.embargo_deadline.saturating_duration_since(t0);
+            assert!(rel >= Duration::from_secs(9) && rel <= Duration::from_secs(32));
+            min_dl = Some(min_dl.map_or(entry.embargo_deadline, |m: Instant| {
+                m.min(entry.embargo_deadline)
+            }));
+            max_dl = Some(max_dl.map_or(entry.embargo_deadline, |m: Instant| {
+                m.max(entry.embargo_deadline)
+            }));
+        }
+        assert!(
+            max_dl.unwrap().duration_since(min_dl.unwrap()) > Duration::from_secs(1),
+            "stem_pool deadlines must be randomized across distinct transactions"
+        );
     }
 }
