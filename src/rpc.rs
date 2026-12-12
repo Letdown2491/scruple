@@ -1506,7 +1506,10 @@ fn dispatch_rpc(
                 }
                 Err(e) => return err_resp(e),
             };
-            let seen = ctx.chain.lock().unwrap().seen_addresses(&filter);
+            let seen = match ctx.chain.lock().unwrap().try_seen_addresses(&filter) {
+                Ok(v) => v,
+                Err(e) => return err_resp(format!("failed to query seen addresses: {e}")),
+            };
             let out: Vec<String> = seen.into_iter().map(hex::encode).collect();
             ok_resp(serde_json::to_value(out).unwrap())
         }
@@ -1529,8 +1532,11 @@ fn dispatch_rpc(
             let c = ctx.chain.lock().unwrap();
             let next_h = c.height() + 1;
             let maturity = c.params.coinbase_maturity;
-            let list: Vec<SpendableUtxo> = c
-                .utxos_for_addresses(&filter)
+            let utxos = match c.try_utxos_for_addresses(&filter) {
+                Ok(v) => v,
+                Err(e) => return err_resp(format!("failed to query UTXOs: {e}")),
+            };
+            let list: Vec<SpendableUtxo> = utxos
                 .into_iter()
                 .map(|(op, u)| {
                     let mature = !u.is_coinbase || next_h >= op.height.saturating_add(maturity);

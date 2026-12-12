@@ -957,7 +957,8 @@ impl ScrupleApp {
                 let before_pending = aw.wallet.pending_spent.len();
                 let before_unconfirmed =
                     aw.wallet.tx_history.iter().filter(|e| !e.confirmed).count();
-                aw.wallet.reconcile_with_owned_outpoints(live_outpoints);
+                aw.wallet
+                    .reconcile_with_owned_outpoints_at_height(live_outpoints, Some(snap_height));
                 let after_unconfirmed =
                     aw.wallet.tx_history.iter().filter(|e| !e.confirmed).count();
                 if aw.wallet.pending_spent.len() != before_pending
