@@ -2122,6 +2122,44 @@ fn dispatch_rpc(
 // Minimal std-only HTTP JSON-RPC client
 // ---------------------------------------------------------------------------
 
+/// Classified JSON-RPC client failure distinguishing whether the server could
+/// have received and processed the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcCallError {
+    /// Failed before transmitting any request bytes to the server (DNS/TCP connect,
+    /// socket setup, JSON serialization, or initial write failure with 0 bytes sent).
+    /// Safe for callers to roll back local pending state.
+    PreTransmit(String),
+    /// Server explicitly responded with a valid JSON-RPC error (`ok == false`).
+    /// Safe for callers to roll back local pending state because the node rejected it.
+    ServerRejected(String),
+    /// Request bytes were written/flushed and the subsequent flush, response read,
+    /// or HTTP/JSON response decode failed (socket closed, timeout, malformed/truncated
+    /// response). The server may have accepted the request — callers must preserve
+    /// local double-spend locks until verified.
+    AmbiguousPostTransmit(String),
+}
+
+impl RpcCallError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::PreTransmit(m) | Self::ServerRejected(m) | Self::AmbiguousPostTransmit(m) => m,
+        }
+    }
+
+    pub fn is_ambiguous(&self) -> bool {
+        matches!(self, Self::AmbiguousPostTransmit(_))
+    }
+}
+
+impl std::fmt::Display for RpcCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for RpcCallError {}
+
 /// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token
 /// using the default 300-second read timeout.
 pub fn call_rpc(
@@ -2131,6 +2169,23 @@ pub fn call_rpc(
     cookie: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     call_rpc_with_timeout(
+        rpc_addr,
+        method,
+        params,
+        cookie,
+        Some(Duration::from_secs(300)),
+    )
+}
+
+/// Call a Scruple JSON-RPC endpoint with optional `.cookie` authentication token
+/// using the default 300-second read timeout, returning a classified [`RpcCallError`].
+pub fn call_rpc_classified(
+    rpc_addr: &str,
+    method: &str,
+    params: serde_json::Value,
+    cookie: Option<&str>,
+) -> Result<serde_json::Value, RpcCallError> {
+    call_rpc_with_timeout_classified(
         rpc_addr,
         method,
         params,
@@ -2164,33 +2219,49 @@ pub fn call_rpc_with_timeout(
     cookie: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<serde_json::Value, String> {
+    call_rpc_with_timeout_classified(rpc_addr, method, params, cookie, timeout)
+        .map_err(|e| e.to_string())
+}
+
+/// Classified variant of [`call_rpc_with_timeout`] distinguishing pre-transmit errors,
+/// explicit server rejections, and ambiguous post-transmit failures.
+pub fn call_rpc_with_timeout_classified(
+    rpc_addr: &str,
+    method: &str,
+    params: serde_json::Value,
+    cookie: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<serde_json::Value, RpcCallError> {
     let addr = rpc_addr
         .strip_prefix("http://")
         .unwrap_or(rpc_addr)
         .trim_end_matches('/');
 
     let mut stream = if let Ok(mut addrs) = addr.to_socket_addrs() {
-        let sock = addrs
-            .next()
-            .ok_or_else(|| format!("failed to resolve RPC address {addr}"))?;
-        TcpStream::connect_timeout(&sock, Duration::from_secs(5))
-            .map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+        let sock = addrs.next().ok_or_else(|| {
+            RpcCallError::PreTransmit(format!("failed to resolve RPC address {addr}"))
+        })?;
+        TcpStream::connect_timeout(&sock, Duration::from_secs(5)).map_err(|e| {
+            RpcCallError::PreTransmit(format!("failed to connect to node at {addr}: {e}"))
+        })?
     } else {
-        TcpStream::connect(addr).map_err(|e| format!("failed to connect to node at {addr}: {e}"))?
+        TcpStream::connect(addr).map_err(|e| {
+            RpcCallError::PreTransmit(format!("failed to connect to node at {addr}: {e}"))
+        })?
     };
 
     stream
         .set_read_timeout(timeout)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RpcCallError::PreTransmit(e.to_string()))?;
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| RpcCallError::PreTransmit(e.to_string()))?;
 
     let req = RpcRequest {
         method: method.to_string(),
         params,
     };
-    let body = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+    let body = serde_json::to_string(&req).map_err(|e| RpcCallError::PreTransmit(e.to_string()))?;
     let auth_line = match cookie {
         Some(c) => format!("X-Scruple-Cookie: {}\r\n", c.trim()),
         None => String::new(),
@@ -2200,24 +2271,50 @@ pub fn call_rpc_with_timeout(
         body.len(),
         body
     );
-    stream
-        .write_all(http.as_bytes())
-        .map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
 
-    let raw = read_rpc_response_bounded(&mut stream, MAX_RPC_CLIENT_RESPONSE_BYTES)?;
-    let (headers, json_body) = raw
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    let req_bytes = http.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => {
+                let msg = "failed to write whole RPC request (write zero)".to_string();
+                return Err(if written == 0 {
+                    RpcCallError::PreTransmit(msg)
+                } else {
+                    RpcCallError::AmbiguousPostTransmit(msg)
+                });
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(if written == 0 {
+                    RpcCallError::PreTransmit(e.to_string())
+                } else {
+                    RpcCallError::AmbiguousPostTransmit(e.to_string())
+                });
+            }
+        }
+    }
+    stream
+        .flush()
+        .map_err(|e| RpcCallError::AmbiguousPostTransmit(e.to_string()))?;
+
+    let raw = read_rpc_response_bounded(&mut stream, MAX_RPC_CLIENT_RESPONSE_BYTES)
+        .map_err(RpcCallError::AmbiguousPostTransmit)?;
+    let (headers, json_body) = raw.split_once("\r\n\r\n").ok_or_else(|| {
+        RpcCallError::AmbiguousPostTransmit("malformed HTTP response".to_string())
+    })?;
     let status_line = headers.lines().next().unwrap_or("");
-    let resp: RpcResponse = serde_json::from_str(json_body)
-        .map_err(|e| format!("bad RPC response JSON ({status_line}): {e}"))?;
+    let resp: RpcResponse = serde_json::from_str(json_body).map_err(|e| {
+        RpcCallError::AmbiguousPostTransmit(format!("bad RPC response JSON ({status_line}): {e}"))
+    })?;
     if resp.ok {
         Ok(resp.result.unwrap_or(serde_json::Value::Null))
     } else {
-        Err(resp
-            .error
-            .unwrap_or_else(|| format!("RPC error ({status_line})")))
+        Err(RpcCallError::ServerRejected(
+            resp.error
+                .unwrap_or_else(|| format!("RPC error ({status_line})")),
+        ))
     }
 }
 
